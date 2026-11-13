@@ -45,24 +45,7 @@ impl DirectFile {
     /// through `F_NOCACHE`, which asks no alignment of them. Other Unix platforms use ordinary
     /// buffered reads.
     pub fn open(path: &Path) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(file) = OpenOptions::new()
-                .read(true)
-                .custom_flags(O_DIRECT)
-                .open(path)
-            {
-                return Ok(DirectFile { file, direct: true });
-            }
-        }
         let file = OpenOptions::new().read(true).open(path)?;
-        // SAFETY: plain advice on an open descriptor. A file system that refuses it is read
-        // through the cache.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            fcntl(file.as_raw_fd(), F_NOCACHE, 1);
-        }
         Ok(DirectFile {
             file,
             direct: false,
@@ -86,18 +69,6 @@ impl DirectFile {
                 break;
             }
             filled += read;
-        }
-        #[cfg(target_os = "linux")]
-        if !self.direct {
-            // SAFETY: plain advice on an open descriptor.
-            unsafe {
-                posix_fadvise(
-                    self.file.as_raw_fd(),
-                    offset as i64,
-                    filled as i64,
-                    POSIX_FADV_DONTNEED,
-                );
-            }
         }
         Ok(filled)
     }
