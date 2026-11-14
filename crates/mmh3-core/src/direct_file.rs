@@ -45,7 +45,19 @@ impl DirectFile {
     /// through `F_NOCACHE`, which asks no alignment of them. Other Unix platforms use ordinary
     /// buffered reads.
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_buffered(path)
+    }
+
+    /// Opens path for buffered reads at any offset, which still leave the page
+    /// cache as the ordinary reads in open do where the platform lets them.
+    pub fn open_buffered(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).open(path)?;
+        // SAFETY: plain advice on an open descriptor. A file system that refuses it is read
+        // through the cache.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+        }
         Ok(DirectFile {
             file,
             direct: false,
