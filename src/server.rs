@@ -179,6 +179,9 @@ struct Job {
     queued: SystemTime,
     started: Option<Instant>,
     seconds: Option<f64>,
+    /// The id the client gave the request, so that a client which lost the answer can ask for
+    /// the generation it made.
+    client_id: Option<String>,
 }
 
 impl Job {
@@ -195,6 +198,7 @@ impl Job {
             "step": progress.map(|progress| progress.step),
             "steps": progress.map(|progress| progress.steps),
             "error": self.failure,
+            "client_id": self.client_id,
         })
     }
 }
@@ -351,6 +355,7 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         .route("/v1/generations", post(create).get(list))
         .route("/v1/images", post(create_image))
         .route("/v1/status", get(status))
+        .route("/v1/generations/by-client/{client_id}", get(by_client))
         .route("/v1/generations/{id}", get(describe).delete(forget))
         .route("/v1/generations/{id}/events", get(events))
         .route("/v1/generations/{id}/video", get(video))
@@ -422,21 +427,24 @@ async fn create(
     arguments.push("--out".to_owned());
     arguments.push(video.to_string_lossy().into_owned());
 
-    if let Err(failure) =
-        read_fields(&server, &mut form, &directory, &mut arguments, field_kind).await
+    let client_id = match read_fields(&server, &mut form, &directory, &mut arguments, field_kind)
+        .await
     {
-        // A refused request leaves nothing behind, not even the files it sent before the field
-        // that was refused.
-        let _ = tokio::fs::remove_dir_all(&directory).await;
-        return Err(failure);
-    }
+        Ok(client_id) => client_id,
+        Err(failure) => {
+            // A refused request leaves nothing behind, not even the files it sent before the field
+            // that was refused.
+            let _ = tokio::fs::remove_dir_all(&directory).await;
+            return Err(failure);
+        }
+    };
     // Last, since generate takes everything after --ffmpeg as ffmpeg's.
     if let Some(ffmpeg) = &server.ffmpeg {
         arguments.push("--ffmpeg".to_owned());
         arguments.extend(ffmpeg.iter().cloned());
     }
 
-    queue_job(&server, id, Output::Video, arguments, directory, video)
+    queue_job(&server, id, Output::Video, arguments, directory, video, client_id)
 }
 
 /// Takes a picture with MiniMax H3 Image, the way `create` takes a video: the form's fields are
@@ -453,7 +461,7 @@ async fn create_image(
     let mut arguments = server.image_defaults.clone();
     arguments.push("--out".to_owned());
     arguments.push(picture.to_string_lossy().into_owned());
-    if let Err(failure) = read_fields(
+    let client_id = match read_fields(
         &server,
         &mut form,
         &directory,
@@ -462,10 +470,13 @@ async fn create_image(
     )
     .await
     {
-        let _ = tokio::fs::remove_dir_all(&directory).await;
-        return Err(failure);
-    }
-    queue_job(&server, id, Output::Picture, arguments, directory, picture)
+        Ok(client_id) => client_id,
+        Err(failure) => {
+            let _ = tokio::fs::remove_dir_all(&directory).await;
+            return Err(failure);
+        }
+    };
+    queue_job(&server, id, Output::Picture, arguments, directory, picture, client_id)
 }
 
 /// Queues a job and answers with it.
@@ -476,7 +487,21 @@ fn queue_job(
     arguments: Vec<String>,
     directory: PathBuf,
     written: PathBuf,
+    client_id: Option<String>,
 ) -> Result<Response, Failure> {
+    let mut jobs = server.jobs.lock().expect("the jobs");
+    if let Some(client_id) = &client_id {
+        // The same request again is the generation it made, not a second one.
+        let existing = jobs
+            .iter()
+            .find(|(_, job)| job.client_id.as_deref() == Some(client_id.as_str()))
+            .map(|(existing, job)| job.describe(existing));
+        if let Some(described) = existing {
+            drop(jobs);
+            let _ = std::fs::remove_dir_all(&directory);
+            return Ok((StatusCode::OK, Json(described)).into_response());
+        }
+    }
     let job = Job {
         state: Stage::Queued,
         arguments,
@@ -487,13 +512,11 @@ fn queue_job(
         queued: SystemTime::now(),
         started: None,
         seconds: None,
+        client_id,
     };
     let described = job.describe(&id);
-    server
-        .jobs
-        .lock()
-        .expect("the jobs")
-        .insert(id.clone(), job);
+    jobs.insert(id.clone(), job);
+    drop(jobs);
     if server.queue.send(id.clone()).is_err() {
         return Err(Failure::gone("nothing is generating any more"));
     }
@@ -513,11 +536,31 @@ async fn read_fields(
     directory: &std::path::Path,
     arguments: &mut Vec<String>,
     kinds: fn(&str) -> Result<FieldKind, String>,
-) -> Result<(), Failure> {
+) -> Result<Option<String>, Failure> {
+    let mut client_id = None;
     while let Some(mut field) = form.next_field().await.map_err(Failure::form)? {
         let Some(name) = field.name().map(str::to_owned) else {
             return Err(Failure::asked("a form field with no name"));
         };
+        if name == CLIENT_ID_FIELD {
+            // Not an option of the command: the server keeps it with the generation.
+            let mut bytes = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(Failure::form)? {
+                if (bytes.len() + chunk.len()) as u64 > FIELD_BYTES {
+                    return Err(Failure::asked("a field longer than this takes"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Failure::asked("client-id is not text"))?;
+            if !valid_client_id(&text) {
+                return Err(Failure::asked(
+                    "client-id takes 1 to 128 letters, digits, '-' or '_'",
+                ));
+            }
+            client_id = Some(text);
+            continue;
+        }
         let kind = kinds(&name).map_err(|message| Failure::asked(&message))?;
         let value = match (kind, field.file_name().map(str::to_owned)) {
             // A file stands for the path it is written to, which is this job's own directory.
@@ -563,7 +606,7 @@ async fn read_fields(
         arguments.push(format!("--{name}"));
         arguments.push(value);
     }
-    Ok(())
+    Ok(client_id)
 }
 
 /// Takes a generation away, with whatever it wrote. A generation that is running is left alone:
@@ -673,6 +716,33 @@ async fn describe(
     let jobs = server.jobs.lock().expect("the jobs");
     let job = jobs.get(&id).ok_or_else(Failure::unknown)?;
     Ok(Json(job.describe(&id)).into_response())
+}
+
+/// The form field that gives a request's client id.
+const CLIENT_ID_FIELD: &str = "client-id";
+
+/// A client id is one to 128 letters, digits, `-` or `_`, the same rule the client keeps.
+fn valid_client_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// The generation that the request with this client id made. A client that lost the answer to
+/// its request asks here whether the server received it: an unknown id means it did not.
+async fn by_client(
+    State(server): State<Arc<Server>>,
+    Path(client_id): Path<String>,
+) -> Result<Response, Failure> {
+    let jobs = server.jobs.lock().expect("the jobs");
+    let described = jobs
+        .iter()
+        .find(|(_, job)| job.client_id.as_deref() == Some(client_id.as_str()))
+        .map(|(id, job)| job.describe(id))
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "unknown_client_id".to_owned()))?;
+    Ok(Json(described).into_response())
 }
 
 /// What a client watching one generation is watching.
