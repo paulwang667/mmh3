@@ -205,6 +205,11 @@ pub struct MetalDevice {
     answer_buffer: Mutex<VecDeque<LoaderAnswer>>,
     /// Experts recorded by `predict_prefetch`, for inspection and future use.
     predicted: Vec<ExpertId>,
+    /// Host-side mirror of each slot's staged weights. The regions hold the
+    /// bytes for the GPU; the mirror lets the CPU reference decoder compute
+    /// from the same expert without reading the checkpoint again. Set when an
+    /// upload is queued, so it always matches what was asked to be staged.
+    mirror: Vec<Option<ExpertWeights>>,
 }
 
 impl MetalDevice {
@@ -230,6 +235,7 @@ impl MetalDevice {
             loader: Loader::start(),
             answer_buffer: Mutex::new(VecDeque::new()),
             predicted: Vec::new(),
+            mirror: vec![None; slots],
         })
     }
 
@@ -321,6 +327,9 @@ impl Device for MetalDevice {
             ));
         }
         self.slots[slot].store(weights.id, 0);
+        // The mirror is set once the request is safely queued, so it never
+        // claims an upload that was rejected before queueing.
+        self.mirror[slot] = Some(weights.clone());
         debug_assert_eq!(self.slots[slot].generation, generation);
         Ok(generation)
     }
@@ -330,6 +339,10 @@ impl Device for MetalDevice {
     /// queued-but-unacknowledged upload reports `false`.
     fn ready(&self, slot: usize, generation: u64) -> bool {
         self.resolved.lock().unwrap().contains_key(&(slot, generation))
+    }
+
+    fn weights(&self, slot: usize) -> Option<&ExpertWeights> {
+        self.mirror[slot].as_ref()
     }
 
     /// Block until the loader has written `(slot, generation)`, then hand the

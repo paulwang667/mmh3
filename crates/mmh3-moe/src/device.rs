@@ -43,6 +43,14 @@ pub trait Device {
 
     /// Block until a copy completes.
     fn synchronize(&self, slot: usize, generation: u64) -> Result<(), DeviceError>;
+
+    /// The structured weights currently staged in `slot`, if it holds one.
+    ///
+    /// The CPU reference returns its own buffer. GPU devices keep a host-side
+    /// mirror of the bytes they staged, so the reference decoder can compute
+    /// from them; a GPU kernel path will read the device buffer directly
+    /// instead, at which point the mirror only feeds the CPU reference.
+    fn weights(&self, slot: usize) -> Option<&ExpertWeights>;
 }
 
 /// CPU reference device: slots are byte buffers in ordinary memory.
@@ -59,11 +67,6 @@ impl CpuDevice {
             slots,
             buffers: vec![None; count],
         }
-    }
-
-    /// Borrow the staged weights currently in a slot.
-    pub fn weights(&self, slot: usize) -> Option<&ExpertWeights> {
-        self.buffers[slot].as_ref()
     }
 }
 
@@ -97,6 +100,10 @@ impl Device for CpuDevice {
 
     fn synchronize(&self, _slot: usize, _generation: u64) -> Result<(), DeviceError> {
         Ok(())
+    }
+
+    fn weights(&self, slot: usize) -> Option<&ExpertWeights> {
+        self.buffers[slot].as_ref()
     }
 }
 

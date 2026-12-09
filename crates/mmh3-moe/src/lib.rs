@@ -36,7 +36,7 @@ pub mod weights;
 pub mod metal_device;
 
 pub use cache::{CachePolicy, Decision, LruCache, PredictiveCache};
-pub use decoder::{DecodeError, Decoder};
+pub use decoder::{DecodeError, Decoder, RefDecoder, RefStream};
 pub use generate::{GenerateOptions, chat_prompt, generate as generate_text};
 pub use sample::Sampler;
 pub use expert::{ExpertId, ExpertSlot, ExpertWeights};

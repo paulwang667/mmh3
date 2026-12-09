@@ -137,6 +137,16 @@ impl Device for ExpertDevice {
             Self::Cuda(d) => d.synchronize(slot, generation),
         }
     }
+
+    fn weights(&self, slot: usize) -> Option<&crate::expert::ExpertWeights> {
+        match self {
+            Self::Cpu(d) => d.weights(slot),
+            #[cfg(target_os = "macos")]
+            Self::Metal(d) => d.weights(slot),
+            #[cfg(target_os = "linux")]
+            Self::Cuda(d) => d.weights(slot),
+        }
+    }
 }
 
 #[cfg(test)]

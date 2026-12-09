@@ -1,6 +1,7 @@
 //! Text generation on top of the reference decoder.
 
 use crate::decoder::Decoder;
+use crate::device::Device;
 use crate::sample::{Sampler, stopped};
 use mmh3_core::tokenizer::Tokenizer;
 use std::collections::HashSet;
@@ -33,8 +34,11 @@ pub fn chat_prompt(user: &str) -> String {
 }
 
 /// Generate text. Returns the decoded output (excluding the prompt).
-pub fn generate(
-    decoder: &mut Decoder<'_>,
+///
+/// Generic over the expert device: the decoder computes on the CPU, while the
+/// device only supplies the routed experts, so any backend drives the same loop.
+pub fn generate<D: Device>(
+    decoder: &mut Decoder<'_, D>,
     tokenizer: &Tokenizer,
     options: &GenerateOptions,
 ) -> Result<String, String> {

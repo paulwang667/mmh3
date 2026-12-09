@@ -5,7 +5,7 @@
 //! produce the right expert in the right slot.
 
 use mmh3_moe::cache::LruCache;
-use mmh3_moe::device::CpuDevice;
+use mmh3_moe::device::{CpuDevice, Device};
 use mmh3_moe::expert::ExpertId;
 use mmh3_moe::gguf::{bytes_for, GgufFile, GgmlType};
 use mmh3_moe::model::Routing;

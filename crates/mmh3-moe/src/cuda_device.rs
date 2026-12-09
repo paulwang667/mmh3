@@ -268,6 +268,11 @@ pub struct CudaDevice {
     resolved: Mutex<HashMap<(usize, u64), Result<(), String>>>,
     /// Experts predicted as upcoming. Recorded only, like the Metal backend.
     predicted: Vec<ExpertId>,
+    /// Host-side mirror of each slot's staged weights. The device buffers hold
+    /// the bytes for the GPU kernels; the mirror lets the CPU reference decoder
+    /// compute from the same expert without re-reading the checkpoint. Set when
+    /// an upload is queued, so it always matches what was asked to be staged.
+    mirror: Vec<Option<ExpertWeights>>,
 }
 
 impl CudaDevice {
@@ -303,6 +308,7 @@ impl CudaDevice {
             answer_buffer: Mutex::new(VecDeque::new()),
             resolved: Mutex::new(HashMap::new()),
             predicted: Vec::new(),
+            mirror: vec![None; slots],
         })
     }
 
@@ -398,6 +404,9 @@ impl Device for CudaDevice {
             ));
         }
         self.slots[slot].store(weights.id, 0);
+        // The mirror is set once the request is safely queued, so it never
+        // claims an upload that was rejected before queueing.
+        self.mirror[slot] = Some(weights.clone());
         debug_assert_eq!(self.slots[slot].generation, generation);
         Ok(generation)
     }
@@ -407,6 +416,10 @@ impl Device for CudaDevice {
     /// queued-but-unacknowledged upload reports `false`.
     fn ready(&self, slot: usize, generation: u64) -> bool {
         self.resolved.lock().unwrap().contains_key(&(slot, generation))
+    }
+
+    fn weights(&self, slot: usize) -> Option<&ExpertWeights> {
+        self.mirror[slot].as_ref()
     }
 
     /// Block until the loader has copied `(slot, generation)` to the device.

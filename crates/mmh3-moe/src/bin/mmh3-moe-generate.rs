@@ -1,13 +1,17 @@
-//! Generate text with a Qwen3-MoE GGUF checkpoint using the CPU reference decoder.
+//! Generate text with a Qwen3-MoE GGUF checkpoint using a streaming expert device.
+//!
+//! The decoder computes on the CPU; the device backend (CPU, Metal on macOS,
+//! CUDA on Linux) supplies the routed experts through the streaming arena.
 //!
 //! ```
 //! mmh3-moe-generate --model Qwen3-30B-A3B-Q4_K_M.gguf --prompt "Hello" --max-tokens 32
+//! mmh3-moe-generate --model ... --device cpu   # force the CPU reference device
 //! ```
 
 use mmh3_core::tokenizer::Tokenizer;
 use mmh3_moe::cache::LruCache;
 use mmh3_moe::decoder::Decoder;
-use mmh3_moe::device::CpuDevice;
+use mmh3_moe::device_factory::{DeviceBackend, DeviceConfig, ExpertDevice};
 use mmh3_moe::gguf::GgufFile;
 use mmh3_moe::model::ModelConfig;
 use mmh3_moe::planner;
@@ -19,8 +23,8 @@ use std::collections::HashMap;
 fn usage() -> ! {
     eprintln!(
         "usage: mmh3-moe-generate --model FILE --prompt TEXT [--max-tokens N] \
-         [--slots N] [--temperature F] [--top-k N] [--top-p F] [--seed N] [--no-chat] \
-         [--budget-gib N]"
+         [--slots N] [--device cpu|metal|cuda] [--temperature F] [--top-k N] [--top-p F] \
+         [--seed N] [--no-chat] [--budget-gib N]"
     );
     std::process::exit(2);
 }
@@ -79,7 +83,25 @@ fn main() {
         mmh3_moe::dequant::Quant::Q4K,
         config.hidden * config.expert_intermediate,
     ).unwrap();
-    let device = CpuDevice::new(slots, expert_bytes);
+    let backend = match get(&args, "device", "").as_str() {
+        "" => DeviceBackend::default(),
+        "cpu" => DeviceBackend::Cpu,
+        #[cfg(target_os = "macos")]
+        "metal" => DeviceBackend::Metal,
+        #[cfg(target_os = "linux")]
+        "cuda" => DeviceBackend::Cuda,
+        other => {
+            eprintln!("unknown device '{other}' (expected cpu, metal on macOS, or cuda on Linux)");
+            std::process::exit(2);
+        }
+    };
+    let device = ExpertDevice::new(DeviceConfig {
+        backend,
+        slots,
+        slot_bytes: expert_bytes,
+    })
+    .unwrap_or_else(|error| panic!("device setup failed: {error}"));
+    eprintln!("using {backend:?} expert device: {slots} slots × {} KiB", expert_bytes / 1024);
     let stream = ExpertStream::new(&file, device, LruCache::new(slots), None)
         .unwrap_or_else(|error| panic!("{error}"));
     let mut decoder = Decoder::new(config, weights, stream);

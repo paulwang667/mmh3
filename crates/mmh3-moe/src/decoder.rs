@@ -14,6 +14,7 @@
 //!
 //! with GQA, QK-Norm, RoPE and top-8 softmax routing over 128 experts.
 
+use crate::device::{CpuDevice, Device};
 use crate::expert::{ExpertId, Matrix};
 use crate::model::{ModelConfig, Routing};
 use crate::stream::ExpertStream;
@@ -50,22 +51,30 @@ struct LayerCache {
     values: Vec<Vec<f32>>,
 }
 
-/// A decoder over a Qwen3-MoE checkpoint.
-pub struct Decoder<'a> {
+/// A decoder over a Qwen3-MoE checkpoint, generic over the expert device.
+///
+/// The decoder itself runs on the CPU: it owns the attention KV cache, the
+/// non-expert weights, and the expert math. The [`Device`] only supplies the
+/// routed experts, so the same decoder drives the CPU reference, the Metal
+/// unified-memory device, or the CUDA device unchanged.
+pub struct Decoder<'a, D: Device = CpuDevice> {
     config: ModelConfig,
     weights: Weights,
-    stream: ExpertStream<'a, crate::cache::LruCache, crate::device::CpuDevice>,
+    stream: ExpertStream<'a, crate::cache::LruCache, D>,
     cache: Vec<LayerCache>,
     rope_sin: Vec<f32>,
     rope_cos: Vec<f32>,
 }
 
 /// The stream type the reference decoder uses.
-pub type RefStream<'a> = ExpertStream<'a, crate::cache::LruCache, crate::device::CpuDevice>;
+pub type RefStream<'a> = ExpertStream<'a, crate::cache::LruCache, CpuDevice>;
 
-impl<'a> Decoder<'a> {
+/// The reference decoder over the CPU device.
+pub type RefDecoder<'a> = Decoder<'a, CpuDevice>;
+
+impl<'a, D: Device> Decoder<'a, D> {
     /// Build a decoder from loaded weights and an expert stream.
-    pub fn new(config: ModelConfig, weights: Weights, stream: RefStream<'a>) -> Self {
+    pub fn new(config: ModelConfig, weights: Weights, stream: ExpertStream<'a, crate::cache::LruCache, D>) -> Self {
         let layers = config.layers;
         let (sin, cos) = Self::rope_tables(config.head_dim, config.context);
         Self {
@@ -82,11 +91,11 @@ impl<'a> Decoder<'a> {
         &self.config
     }
 
-    pub fn stream(&self) -> &RefStream<'a> {
+    pub fn stream(&self) -> &ExpertStream<'a, crate::cache::LruCache, D> {
         &self.stream
     }
 
-    pub fn stream_mut(&mut self) -> &mut RefStream<'a> {
+    pub fn stream_mut(&mut self) -> &mut ExpertStream<'a, crate::cache::LruCache, D> {
         &mut self.stream
     }
 
