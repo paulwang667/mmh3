@@ -210,11 +210,15 @@ pub fn bytes_for(dtype: GgmlType, count: u64) -> Result<usize, String> {
         GgmlType::Q4_0 if count % 32 == 0 => count / 32 * 18,
         GgmlType::Q4_1 if count % 32 == 0 => count / 32 * 20,
         GgmlType::Q8_0 if count % 32 == 0 => count / 32 * 34,
-        GgmlType::Q5K | GgmlType::Q2K | GgmlType::Q3K if count % QK_K == 0 => {
-            return Err(format!(
-                "{dtype:?} needs a backend-specific block layout; only Q4_K/Q6_K/F16/F32 stream"
-            ));
-        }
+        GgmlType::Q4_1 if count % 32 == 0 => count / 32 * 20,
+        GgmlType::Q5_0 if count % 32 == 0 => count / 32 * 28,
+        GgmlType::Q5_1 if count % 32 == 0 => count / 32 * 32,
+        GgmlType::Q8_1 if count % 32 == 0 => count / 32 * 40,
+        // K-quants: exact block sizes from ggml-common.h.
+        GgmlType::Q2K if count % QK_K == 0 => count / QK_K * 84,
+        GgmlType::Q3K if count % QK_K == 0 => count / QK_K * 106,
+        GgmlType::Q5K if count % QK_K == 0 => count / QK_K * 176,
+        GgmlType::IQ4Nl if count % 32 == 0 => count / 32 * 18,
         _ => return Err(format!("unsupported GGML type {dtype:?}")),
     };
     Ok(bytes)
@@ -282,11 +286,23 @@ impl<'a> Cursor<'a> {
             6 => Value::F32(self.f32()?),
             7 => Value::Bool(self.u8()? != 0),
             8 => Value::String(self.str()?),
+            10 | 11 => {
+                let value = self.u64()?;
+                Value::U32(value as u32)
+            }
+            12 => {
+                let bytes = self.take(8)?;
+                Value::F32(f64::from_le_bytes(bytes.try_into().unwrap()) as f32)
+            }
             9 => {
+                // GGUF stores an array as: element type (u32), count (u64), then elements.
+                let element_type = self.u32()?;
                 let count = self.u64()? as usize;
+                if count > 16 << 20 {
+                    return Err("an implausibly large GGUF array".into());
+                }
                 let mut values = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
-                    let element_type = self.u32()?;
                     let value = self.value(element_type)?;
                     values.push(value.as_u32().unwrap_or(0));
                 }
@@ -302,20 +318,19 @@ impl<'a> Cursor<'a> {
             0 | 1 | 7 => 1,
             2 | 3 | 4 | 5 | 6 => 4,
             8 => 8 + self.u64()? as usize,
+            10 | 11 | 12 => 8,
             9 => {
-                let count = self.u64()? as usize;
                 let element = self.u32()?;
+                let count = self.u64()? as usize;
                 let element_size = match element {
                     0 | 1 | 7 => 1,
                     2 | 3 | 4 | 5 | 6 => 4,
                     10 | 11 | 12 => 8,
                     8 => return Err("nested arrays are not supported".into()),
-                    _ => return Err(format!("unsupported array element type {element}")),
+                    other => return Err(format!("unsupported array element type {other}")),
                 };
                 count * element_size
             }
-            10 => 16,
-            11 | 12 => 8,
             other => return Err(format!("unsupported GGUF metadata type {other}")),
         };
         self.take(size)?;
@@ -349,6 +364,8 @@ impl GgufFile {
         if version != VERSION {
             return Err(format!("GGUF version {version}, expected {VERSION}"));
         }
+        // GGUF header order is: magic, version, tensor_count, kv_count.
+        let tensor_count = cursor.u64()? as usize;
         let metadata_count = cursor.u64()? as usize;
         let mut metadata = HashMap::with_capacity(metadata_count.min(4096));
         for _ in 0..metadata_count {
@@ -357,7 +374,6 @@ impl GgufFile {
             let value = cursor.value(kind)?;
             metadata.insert(name, value);
         }
-        let tensor_count = cursor.u64()? as usize;
         let mut tensors = HashMap::with_capacity(tensor_count.min(4096));
         for _ in 0..tensor_count {
             let name = cursor.str()?;
@@ -449,6 +465,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
         for (name, value) in metadata {
             bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
@@ -456,7 +473,6 @@ mod tests {
             bytes.extend_from_slice(&4u32.to_le_bytes()); // type U32
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
         for (name, dtype, shape) in tensors {
             bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
             bytes.extend_from_slice(name.as_bytes());

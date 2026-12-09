@@ -16,6 +16,24 @@ mmh3's layer streaming but adapted to data-dependent routing. The first target i
 | `stream` | The pipeline: predict → prefetch → resolve. A wrong prediction costs a synchronous read but never changes the output. |
 | `device` | Backend boundary; a CPU reference device is provided. Metal can use zero-copy unified memory; CUDA can reuse `mmh3_cuda::streaming`'s events. |
 | `planner` | Size the expert arena for a device budget and context length. |
+| `decoder` | CPU reference Qwen3-MoE decoder: GQA, QK-Norm, RoPE, top-k routing, SwiGLU, KV cache. |
+| `sample` | Temperature, top-k and top-p sampling with a reproducible PRNG. |
+| `generate` | Chat template, prefill, generation loop and tokenizer integration. |
+
+## Running text generation
+
+```sh
+cargo run -p mmh3-moe --release --bin mmh3-moe-generate -- \
+  --model models/moe/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --prompt "What is a mixture of experts?" --max-tokens 32
+```
+
+Other tools: `mmh3-moe-info FILE.gguf` prints a checkpoint's metadata and tensor shapes;
+`mmh3-moe-plan --budget-gib 16 --context 4096` sizes the arena.
+
+The GGUF reader has been validated against a real 1.2 GB `Qwen3.5-2B-MoE-A1.3B-Q4_K_M.gguf`
+from Hugging Face: it parses 440 tensors and 72 packed expert tensors. That model's hybrid
+SSM/attention layers are not supported by the plain Qwen3 decoder; use a `qwen3moe` checkpoint.
 
 ## How it differs from layer streaming
 
@@ -51,14 +69,18 @@ and `O_DIRECT` / `posix_fadvise(DONTNEED)` on Linux, so streaming does not doubl
 
 ## Status and limitations
 
-This is the **engine core**, not yet a complete text-generation binary:
-
-- A full Qwen3 decoder (RMSNorm, GQA with RoPE, SwiGLU, sampling, tokenizer) is not included;
-  `mmh3-core` only has the Qwen2/Qwen3 tokenizer used by the text encoder.
-- The Metal and CUDA devices are not yet implemented; `CpuDevice` is a correctness reference.
-- Q4_K and Q6_K are supported; other K-quants and I-quants are recognized but not streamed.
-- Reads are synchronous within `prefetch()`; the background loader thread and CUDA event overlap
+- The Metal and CUDA devices are not yet implemented; `CpuDevice` is a correctness reference. To
+  add Metal zero-copy, expose `mmh3_metal::Region`/`Device::wrap` and implement `device::Device`
+  over a page-aligned slot arena; CUDA can reuse `mmh3_cuda::streaming`'s events.
+- The decoder targets plain `qwen3moe` checkpoints. Hybrid models (`qwen35moe`) with SSM layers,
+  fused QKV, shared experts or Q8_0 expert matrices need additional layers.
+- Expert matrices in Q4_K and Q6_K stream; other K-quants and I-quants are recognized in headers
+  but not dequantized. Q8_0 reads are available for header parsing only.
+- Reads within `prefetch()` are synchronous; the background loader thread and CUDA event overlap
   from `mmh3_cuda::streaming` will be wired in next.
+- The CPU decoder is a correctness reference: it dequantizes experts into f32 and uses scalar
+  matvec, so it is far too slow for interactive 30B generation. It exists to verify routing and
+  numerics before a GPU backend is attached.
 
 ## Tests
 

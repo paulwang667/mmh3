@@ -16,17 +16,25 @@
 //! expert into device tensors; the CPU implementation is a correctness reference.
 
 pub mod cache;
+pub mod decoder;
 pub mod dequant;
+pub mod sample;
 pub mod device;
 pub mod expert;
+pub mod generate;
 pub mod gguf;
 pub mod model;
 pub mod planner;
 pub mod predict;
 pub mod stream;
+pub mod weights;
 
 pub use cache::{CachePolicy, Decision, LruCache, PredictiveCache};
+pub use decoder::{DecodeError, Decoder};
+pub use generate::{GenerateOptions, chat_prompt, generate as generate_text};
+pub use sample::Sampler;
 pub use expert::{ExpertId, ExpertSlot, ExpertWeights};
 pub use model::{ModelConfig, Routing};
 pub use planner::{Footprint, Plan, plan as plan_memory};
 pub use stream::{ExpertStream, PrefetchRequest, StreamStats};
+pub use weights::Weights;

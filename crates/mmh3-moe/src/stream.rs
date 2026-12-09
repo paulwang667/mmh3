@@ -294,7 +294,8 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
         // Wait for the copies the layer needs, oldest first. Unneeded copies are left alone until
         // their slot is reused, which lets the next token benefit from a lucky prediction.
         let needed: HashSet<ExpertId> = unique.iter().copied().collect();
-        let mut ready = Vec::with_capacity(unique.len());
+        // Slot 0 is a valid slot, so `None` marks "not resolved yet".
+        let mut ready: Vec<Option<usize>> = vec![None; unique.len()];
         let mut deferred = VecDeque::new();
         while let Some(request) = self.pending.pop_front() {
             if needed.contains(&request.id) {
@@ -305,10 +306,7 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
                     .iter()
                     .position(|&id| id == request.id)
                     .expect("the request is needed");
-                if ready.len() <= index {
-                    ready.resize(index + 1, 0);
-                }
-                ready[index] = request.slot;
+                ready[index] = Some(request.slot);
                 self.cache.observe(request.id, self.step);
             } else {
                 deferred.push_back(request);
@@ -317,18 +315,15 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
         self.pending = deferred;
         // Cached experts without a pending copy have a slot already.
         for (index, &id) in unique.iter().enumerate() {
-            if ready.get(index).copied().unwrap_or_default() == 0 {
+            if ready[index].is_none() {
                 let slot = (0..self.device.slots())
                     .find(|&slot| self.device.slot(slot).holds(id))
                     .ok_or_else(|| format!("{id:?}: no slot holds this expert"))?;
-                if ready.len() <= index {
-                    ready.resize(index + 1, 0);
-                }
-                ready[index] = slot;
+                ready[index] = Some(slot);
                 self.cache.observe(id, self.step);
             }
         }
-        Ok(ready)
+        Ok(ready.into_iter().map(|slot| slot.expect("resolved above")).collect())
     }
 
     /// Pick any slot not holding a needed expert, preferably empty.

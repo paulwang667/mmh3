@@ -25,6 +25,13 @@ fn build_gguf(path: &std::path::Path, layers: usize, experts: usize) {
         ("qwen3.expert_count", experts as u32),
         ("general.alignment", 32),
     ];
+    let mut names = Vec::new();
+    for layer in 0..layers {
+        for suffix in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+            names.push(format!("blk.{layer}.{suffix}.weight"));
+        }
+    }
+    header.extend_from_slice(&(names.len() as u64).to_le_bytes()); // tensor count
     header.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
     for (name, value) in metadata {
         header.extend_from_slice(&(name.len() as u64).to_le_bytes());
@@ -32,13 +39,7 @@ fn build_gguf(path: &std::path::Path, layers: usize, experts: usize) {
         header.extend_from_slice(&4u32.to_le_bytes()); // U32
         header.extend_from_slice(&value.to_le_bytes());
     }
-    let mut names = Vec::new();
-    for layer in 0..layers {
-        for suffix in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
-            names.push(format!("blk.{layer}.{suffix}.weight"));
-        }
-    }
-    header.extend_from_slice(&(names.len() as u64).to_le_bytes());
+
     let mut offset = 0u64;
     for name in &names {
         header.extend_from_slice(&(name.len() as u64).to_le_bytes());
