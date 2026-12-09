@@ -144,6 +144,8 @@ struct LoaderRequest {
     gated: bool,
     slot: usize,
     generation: u64,
+    /// If true, read from GGUF file; if false, data is already in pinned memory.
+    read_from_file: bool,
 }
 
 /// Background loader thread: reads from disk → pinned memory → async copy to GPU region.
@@ -216,9 +218,12 @@ impl Loader {
         let start = request.halves[0] * region_bytes;
         let staged = &mut pinned.as_mut_slice()[start..start + request.unit.bytes()];
 
-        reader
-            .read(&request.unit, staged)
-            .map_err(|e| e.to_string())?;
+        if request.read_from_file {
+            reader
+                .read(&request.unit, staged)
+                .map_err(|e| e.to_string())?;
+        }
+        // If read_from_file is false, data is already in pinned memory (copied by upload)
 
         unsafe {
             if request.gated {
@@ -488,6 +493,7 @@ impl Device for CudaDevice {
                 gated: false,
                 slot,
                 generation,
+                read_from_file: true,
             };
             self.loader.send(request).map_err(|e| DeviceError::Copy(e))?;
 
@@ -501,9 +507,42 @@ impl Device for CudaDevice {
 
             Ok(generation)
         } else {
-            // Resident expert: just update the buffer
-            // For simplicity, we don't implement hot-expert buffer updates yet
-            Err(DeviceError::Copy("resident expert buffer update not implemented".into()))
+            // Resident expert: update the existing DeviceBuffer
+            let buffer = self.resident_regions.get_mut(&slot)
+                .ok_or_else(|| DeviceError::Copy(format!("no resident buffer for slot {slot}")))?;
+
+            // Copy weights to pinned memory
+            let region = &mut self.loader.pinned;
+            let mut offset = 0;
+            for matrix_bytes in [&weights.gate, &weights.up, &weights.down] {
+                let len = matrix_bytes.len();
+                if offset + len > self.slot_bytes {
+                    return Err(DeviceError::OutOfMemory);
+                }
+                region.as_mut_slice()[offset..offset + len].copy_from_slice(matrix_bytes);
+                offset += len;
+            }
+
+            // Submit async copy to GPU
+            let destination = buffer.pointer();
+            let unit = Unit::new(&format!("expert_{}", slot));
+            let generation = self.slots[slot].generation + 1;
+            let request = LoaderRequest {
+                unit,
+                destination: Destination(destination),
+                halves: &[0, 1, 2], // Full buffer copy (3 regions)
+                gated: false,
+                slot,
+                generation,
+                read_from_file: false, // Data already in pinned memory
+            };
+            self.loader.send(request).map_err(|e| DeviceError::Copy(e))?;
+
+            self.slots[slot].generation = generation;
+            self.slots[slot].resident = Some(weights.id);
+            self.slots[slot].last_used = self.step;
+
+            Ok(generation)
         }
     }
 
