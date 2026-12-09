@@ -31,6 +31,16 @@ impl ExpertId {
     pub fn index(&self, experts_per_layer: usize) -> usize {
         self.layer * experts_per_layer + self.expert
     }
+
+    /// Returns the expert index within the layer (0 to experts_per_layer-1).
+    pub fn slot(&self) -> usize {
+        self.expert
+    }
+
+    /// Returns the layer index.
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
 }
 
 /// One expert's weights, staged in host memory ready for a device copy.

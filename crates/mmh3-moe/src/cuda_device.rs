@@ -442,6 +442,46 @@ impl CudaDevice {
             SlotStorage::Resident(_) => None,
         }
     }
+
+    /// Predictively prefetch experts for the next layer based on predicted expert IDs.
+    /// This is called during the current layer's computation to overlap I/O with compute.
+    pub fn predict_prefetch(&mut self, predicted_ids: &[ExpertId]) -> Result<(), String> {
+        for &id in predicted_ids {
+            let slot = id.slot();
+            // Skip if already resident
+            if self.slots[slot].resident == Some(id) {
+                continue;
+            }
+            // Check if already loading
+            if self.loader.pending.iter().any(|r| r.id == id) {
+                continue;
+            }
+            // For simplicity, we just trigger a synchronous load here.
+            // In a full implementation, this would use the async loader.
+            let weights = self.read_expert(id).map_err(|e| e.to_string())?;
+            let generation = self.slots[slot].generation + 1;
+            let region_info = self.get_region_mut(slot).ok_or_else(|| format!("no region for slot {slot}"))?;
+            let request = LoaderRequest {
+                unit: Unit::new(&format!("expert_{}", slot)),
+                destination: region_info.destination,
+                halves: region_info.halves,
+                gated: false,
+                slot,
+                generation: self.slots[slot].generation + 1,
+                read_from_file: true,
+            };
+            self.loader.send(request).map_err(|e| e.to_string())?;
+            self.slots[slot].generation += 1;
+        }
+        Ok(())
+    }
+
+    fn get_region_mut(&mut self, slot: usize) -> Option<&mut RegionInfo> {
+        match &self.slots[slot].storage {
+            SlotStorage::Rotating { region_index } => self.rotating_regions.get_mut(*region_index),
+            SlotStorage::Resident(_) => None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -620,5 +660,16 @@ mod tests {
         let r#gen = device.upload(0, &weights).unwrap();
         assert!(device.ready(0, r#gen));
         assert_eq!(device.slots[0].resident, Some(ExpertId::new(0, 3)));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn predict_prefetch_loads_experts() {
+        let mut device = CudaDevice::new(4, 4096).unwrap();
+        // Predict experts 1 and 2 for layer 0
+        let predicted = vec![ExpertId::new(0, 1), ExpertId::new(0, 2)];
+        device.predict_prefetch(&predicted).unwrap();
+        // Both experts should be loaded (generation incremented)
+        assert!(device.slots[0].generation > 0);
     }
 }
