@@ -154,7 +154,7 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
 
     /// Stage the experts for layer `layer` ahead of time.
     ///
-    /// `wanted` is the predicted list. A later call to [`Self::resolve`] with the real routing
+    /// `wanted` is the predicted list. A later call to [`Self::enter`] with the real routing
     /// reads any missing experts synchronously; correctness never depends on the guess.
     pub fn prefetch(&mut self, wanted: &[ExpertId]) -> Result<Decision, String> {
         let decision = self.cache.decide(wanted, self.step);

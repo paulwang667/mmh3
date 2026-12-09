@@ -142,6 +142,8 @@ struct LoaderRequest {
     destination: Destination,
     halves: &'static [usize],
     gated: bool,
+    slot: usize,
+    generation: u64,
 }
 
 /// Background loader thread: reads from disk → pinned memory → async copy to GPU region.
@@ -153,7 +155,7 @@ struct Loader {
     region_bytes: usize,
     files: usize,
     requests: Option<Sender<LoaderRequest>>,
-    answers: Receiver<Result<(), String>>,
+    answers: Receiver<Result<(usize, u64), String>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -165,7 +167,7 @@ impl Loader {
         let mut pinned = PinnedBuffer::new(3 * region_bytes).map_err(|e| e.to_string())?;
         let mut reader = UnitReader::new(files).map_err(|e| e.to_string())?;
         let (requests, received) = channel::<LoaderRequest>();
-        let (answer, answers) = channel::<Result<(), String>>();
+        let (answer, answers) = channel::<Result<(usize, u64), String>>();
 
         let handles = Arc::clone(&handles);
         let thread = std::thread::Builder::new()
@@ -178,7 +180,9 @@ impl Loader {
                     let result = selected.clone().and_then(|()| {
                         Self::load_expert(&handles, &mut reader, &mut pinned, region_bytes, &request)
                     });
-                    if answer.send(result).is_err() {
+                    // Send back slot and generation with the result
+                    let answer_result = result.map(|_| (request.slot, request.generation));
+                    if answer.send(answer_result).is_err() {
                         break;
                     }
                 }
@@ -249,9 +253,9 @@ impl Loader {
             .map_err(|_| "loader channel closed".into())
     }
 
-    fn answer(&self) -> Result<(), String> {
+    fn answer(&self) -> Result<(usize, u64), String> {
         match self.answers.recv() {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok((slot, generation))) => Ok((slot, generation)),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("loader channel closed".into()),
         }
@@ -461,12 +465,8 @@ impl Device for CudaDevice {
             // For simplicity, we assume the slot is not currently in use
             // In a full implementation, we'd check events
 
-            // Upload weights to pinned memory, then async copy to GPU region
-            let region = &mut self.loader.pinned;
-            // Wait for any previous copy to this region to complete
-            // (simplified - in full impl, check events)
-
             // Copy weights to pinned memory
+            let region = &mut self.loader.pinned;
             let mut offset = 0;
             for matrix_bytes in [&weights.gate, &weights.up, &weights.down] {
                 let len = matrix_bytes.len();
@@ -477,25 +477,27 @@ impl Device for CudaDevice {
                 offset += len;
             }
 
-            // Submit async copy to GPU
+            // Submit async copy to GPU (non-blocking)
             let destination = region_info.destination.0;
             let unit = Unit::new(&format!("expert_{}", slot));
+            let generation = self.slots[slot].generation + 1;
             let request = LoaderRequest {
                 unit,
                 destination: Destination(destination),
                 halves: region_info.halves,
                 gated: false,
+                slot,
+                generation,
             };
             self.loader.send(request).map_err(|e| DeviceError::Copy(e))?;
-            self.loader.answer().map_err(|e| DeviceError::Copy(e))?;
 
-            let generation = self.slots[slot].generation + 1;
+            // Return generation immediately (async - copy happens in background)
             self.slots[slot].generation = generation;
             self.slots[slot].resident = Some(weights.id);
             self.slots[slot].last_used = self.step;
 
             // Promote to resident if it's a hot expert
-            self.slots[slot].storage = SlotStorage::Resident(DeviceBuffer::new(slot_bytes).unwrap());
+            self.slots[slot].storage = SlotStorage::Resident(DeviceBuffer::new(self.slot_bytes).unwrap());
 
             Ok(generation)
         } else {
@@ -509,9 +511,18 @@ impl Device for CudaDevice {
         self.slots[slot].generation == generation
     }
 
-    fn synchronize(&self, _slot: usize, _generation: u64) -> Result<(), DeviceError> {
-        // Wait for loader to complete
-        self.loader.handles.wait_stream().map_err(|e| DeviceError::Copy(e))
+    fn synchronize(&self, slot: usize, generation: u64) -> Result<(), DeviceError> {
+        // Wait for the specific generation to complete
+        // The loader processes requests in order, so we need to wait for answers
+        // until the requested generation is complete for this slot
+        while self.slots[slot].generation < generation {
+            // Wait for the next loader answer and update the slot's generation
+            let (completed_slot, completed_generation) = self.loader.answer().map_err(|e| DeviceError::Copy(e))?;
+            if completed_slot < self.slots.len() {
+                self.slots[completed_slot].generation = completed_generation;
+            }
+        }
+        Ok(())
     }
 }
 
