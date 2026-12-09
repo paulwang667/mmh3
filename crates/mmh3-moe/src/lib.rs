@@ -29,6 +29,9 @@ pub mod predict;
 pub mod stream;
 pub mod weights;
 
+#[cfg(target_os = "macos")]
+pub mod metal_device;
+
 pub use cache::{CachePolicy, Decision, LruCache, PredictiveCache};
 pub use decoder::{DecodeError, Decoder};
 pub use generate::{GenerateOptions, chat_prompt, generate as generate_text};
@@ -38,3 +41,6 @@ pub use model::{ModelConfig, Routing};
 pub use planner::{Footprint, Plan, plan as plan_memory};
 pub use stream::{ExpertStream, PrefetchRequest, StreamStats};
 pub use weights::Weights;
+
+#[cfg(target_os = "macos")]
+pub use metal_device::MetalDevice;

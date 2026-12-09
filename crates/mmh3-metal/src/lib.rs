@@ -239,17 +239,17 @@ fn reserve(bytes: usize) -> Result<()> {
 }
 
 /// The pages of Apple silicon, which a buffer over host memory starts on and spans whole.
-pub(crate) const PAGE: usize = 16 << 10;
+pub const PAGE: usize = 16 << 10;
 
 /// Host memory the GPU reads where it lies, through the buffers `Device::wrap` makes over it.
 /// It is whole pages, and it counts against the device only while a buffer is over it.
-pub(crate) struct Region {
+pub struct Region {
     pointer: NonNull<u8>,
     bytes: usize,
 }
 
 impl Region {
-    pub(crate) fn new(bytes: usize) -> Result<Arc<Self>> {
+    pub fn new(bytes: usize) -> Result<Arc<Self>> {
         let bytes = bytes.max(1).next_multiple_of(PAGE);
         let layout = std::alloc::Layout::from_size_align(bytes, PAGE)
             .map_err(|error| Error::new(error.to_string()))?;
@@ -261,12 +261,12 @@ impl Region {
     }
 
     /// Whether nothing else holds the region, so that it may be written.
-    pub(crate) fn unused(region: &Arc<Self>) -> bool {
+    pub fn unused(region: &Arc<Self>) -> bool {
         Arc::strong_count(region) == 1
     }
 
     /// The region's bytes, to write while nothing else holds it.
-    pub(crate) fn bytes_mut(region: &mut Arc<Self>) -> Option<&mut [u8]> {
+    pub fn bytes_mut(region: &mut Arc<Self>) -> Option<&mut [u8]> {
         let region = Arc::get_mut(region)?;
         // SAFETY: the allocation holds `bytes` bytes, and no buffer or other reference is over it.
         Some(unsafe { std::slice::from_raw_parts_mut(region.pointer.as_ptr(), region.bytes) })
@@ -412,7 +412,7 @@ impl Device {
     /// A buffer over `bytes` of `region`, `offset` bytes in, which the GPU reads where they lie.
     /// The buffer holds the region, so the region is `Region::unused` again only once Metal has
     /// let go of every buffer over it, which is after the last command that reads one completes.
-    pub(crate) fn wrap(&self, region: &Arc<Region>, offset: usize, bytes: usize) -> Result<Buffer> {
+    pub fn wrap(&self, region: &Arc<Region>, offset: usize, bytes: usize) -> Result<Buffer> {
         // Metal takes whole pages, so a buffer's length runs to the end of its last page.
         let length = bytes.next_multiple_of(PAGE);
         if bytes == 0 || !offset.is_multiple_of(PAGE) || offset + length > region.bytes {
@@ -524,10 +524,10 @@ impl Drop for Allocation {
 }
 
 #[derive(Clone)]
-pub(crate) struct Buffer(Arc<Allocation>);
+pub struct Buffer(Arc<Allocation>);
 impl Buffer {
     /// Copies `bytes` of `source`, `from` bytes in, to `into` bytes into this one.
-    pub(crate) fn copy_range(
+    pub fn copy_range(
         &self,
         source: &Buffer,
         from: usize,
@@ -547,7 +547,7 @@ impl Buffer {
     }
 
     /// The bytes this buffer holds, which is how a region reaches the host memory a peer reads.
-    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.0.device.synchronize()?;
         let mut data = vec![0u8; self.0.bytes];
         // SAFETY: the destination covers the entire allocation. Commands have completed.
@@ -561,7 +561,7 @@ impl Buffer {
         Ok(data)
     }
 
-    pub(crate) fn to_f32(&self) -> Result<Vec<f32>> {
+    pub fn to_f32(&self) -> Result<Vec<f32>> {
         self.0.device.synchronize()?;
         let mut data = vec![0.0; self.0.bytes / 4];
         // SAFETY: the destination covers the entire allocation. Commands have completed.

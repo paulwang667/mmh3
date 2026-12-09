@@ -69,9 +69,11 @@ and `O_DIRECT` / `posix_fadvise(DONTNEED)` on Linux, so streaming does not doubl
 
 ## Status and limitations
 
-- The Metal and CUDA devices are not yet implemented; `CpuDevice` is a correctness reference. To
-  add Metal zero-copy, expose `mmh3_metal::Region`/`Device::wrap` and implement `device::Device`
-  over a page-aligned slot arena; CUDA can reuse `mmh3_cuda::streaming`'s events.
+- Metal zero-copy device implemented: `mmh3_metal::Region` / `Device::wrap` exposed; `MetalDevice`
+  in `mmh3-moe` uses page-aligned regions with 3-region ping-pong for cold experts and resident
+  regions for hot experts. `Device::wrap` creates zero-copy Metal buffers over host pages; writes
+  use `Region::bytes_mut` for mutable access. CUDA device still pending; can reuse
+  `mmh3_cuda::streaming`'s events.
 - The decoder targets plain `qwen3moe` checkpoints. Hybrid models (`qwen35moe`) with SSM layers,
   fused QKV, shared experts or Q8_0 expert matrices need additional layers.
 - Expert matrices in Q4_K and Q6_K stream; other K-quants and I-quants are recognized in headers
