@@ -26,6 +26,7 @@ pub mod gguf;
 pub mod model;
 pub mod planner;
 pub mod predict;
+pub mod cuda_device;
 pub mod stream;
 pub mod weights;
 
@@ -44,3 +45,5 @@ pub use weights::Weights;
 
 #[cfg(target_os = "macos")]
 pub use metal_device::MetalDevice;
+#[cfg(target_os = "linux")]
+pub use cuda_device::CudaDevice;
