@@ -597,6 +597,8 @@ name = "mmh3-moe"
 version = "0.1.0"
 dependencies = [
  "mmh3-core",
+ "mmh3-cuda",
+ "mmh3-metal",
  "tempfile",
 ]
 

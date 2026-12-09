@@ -125,7 +125,7 @@ impl fmt::Display for CudaError {
 
 impl std::error::Error for CudaError {}
 
-pub(crate) fn check(code: c_int) -> Result<(), CudaError> {
+pub fn check(code: c_int) -> Result<(), CudaError> {
     if code == 0 {
         return Ok(());
     }

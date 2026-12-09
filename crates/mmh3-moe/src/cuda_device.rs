@@ -1,284 +1,39 @@
 //! CUDA expert-weight streaming device for MoE.
 //!
-//! Adapts `mmh3_cuda::streaming`'s double-buffered ping-pong for expert slots:
+//! Mirrors the Metal backend's ownership model, adapted to discrete GPU
+//! memory: every slot owns one [`DeviceBuffer`] and one completion event.
+//! A background loader thread stages serialized expert bytes through pinned
+//! memory and copies them to the slot's buffer on its own stream, so loads
+//! overlap with computation on other slots.
 //!
-//! - Resident experts: each has its own `DeviceBuffer` (kept on GPU)
-//! - Cold experts: 3 regions ping-pong (one being read, one copying to GPU, one GPU reading)
-//! - Background loader thread reads expert weights from GGUF into pinned memory, then async copies to GPU regions
-//! - Events synchronize: `loaded` events signal copy complete, `done` events signal GPU read complete
+//! ## Honesty contract
 //!
-//! This enables I/O–compute overlap: while GPU processes expert N, loader fetches expert N+1.
+//! `upload` queues a request and returns immediately; the loader answers
+//! only once the bytes are actually on the device (it waits for the event
+//! recorded after the copy). `ready` reports true only for generations whose
+//! answer has been consumed, so a queued-but-unacknowledged upload reports
+//! `false`. `synchronize` is idempotent: answers are consumed in loader
+//! order, out-of-order answers are buffered, and repeated calls return the
+//! recorded outcome instead of blocking forever.
+//!
+//! `predict_prefetch` records predictions without touching slot state —
+//! uploads carry their own bytes, so there is nothing to prefetch yet, and
+//! claiming a generation that was never loaded would make `ready` lie.
 
-#[cfg(target_os = "linux")]
 use crate::device::{Device, DeviceError};
-#[cfg(target_os = "linux")]
-use crate::expert::{ExpertSlot, ExpertWeights};
-#[cfg(target_os = "linux")]
-use mmh3_core::streaming::{Files, Unit, UnitReader};
-#[cfg(target_os = "linux")]
-use mmh3_cuda::{CudaError, DeviceBuffer, PinnedBuffer, check, free_bytes, current_device, streaming};
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
-#[cfg(target_os = "linux")]
+use crate::expert::{ExpertId, ExpertSlot, ExpertWeights};
+use mmh3_cuda::loader::PinnedBuffer;
+use mmh3_cuda::{DeviceBuffer, check};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
-#[cfg(target_os = "linux")]
-use std::os::raw::c_int;
-#[cfg(target_os = "linux")]
-use std::ops::Range;
-#[cfg(target_os = "linux")]
-use std::ptr;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-#[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 
-#[cfg(target_os = "linux")]
-/// One expert slot's GPU buffer or rotating region.
-#[derive(Clone, Debug)]
-enum SlotStorage {
-    /// Hot expert: permanently resident in a `DeviceBuffer`.
-    Resident(DeviceBuffer),
-    /// Cold expert: reads into one of the rotating regions.
-    Rotating { region_index: usize },
-}
-
-/// A CUDA stream + events for async copy/compute overlap (mirrors `mmh3_cuda::streaming::Handles`).
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct CudaHandles {
-    stream: *mut c_void,
-    loaded: [*mut c_void; 3], // 3 regions for ping-pong
-    done: [*mut c_void; 3],
-}
-
-#[cfg(target_os = "linux")]
-unsafe impl Send for CudaHandles {}
-#[cfg(target_os = "linux")]
-unsafe impl Sync for CudaHandles {}
-
-#[cfg(target_os = "linux")]
-impl CudaHandles {
-    fn new() -> Result<Self, CudaError> {
-        let mut handles = CudaHandles {
-            stream: ptr::null_mut(),
-            loaded: [ptr::null_mut(); 3],
-            done: [ptr::null_mut(); 3],
-        };
-        unsafe {
-            check(mmh3_cuda_stream_create(&mut handles.stream))?;
-            for event in handles.loaded.iter_mut().chain(&mut handles.done) {
-                check(mmh3_cuda_event_create(event))?;
-            }
-        }
-        Ok(handles)
-    }
-
-    fn wait_loaded(&self, region: usize) -> Result<(), String> {
-        unsafe {
-            check(mmh3_cuda_event_synchronize(self.loaded[region]))
-                .map_err(|e| e.to_string())
-        }
-    }
-
-    fn wait_done(&self, region: usize) -> Result<(), String> {
-        unsafe {
-            check(mmh3_cuda_event_synchronize(self.done[region]))
-                .map_err(|e| e.to_string())
-        }
-    }
-
-    fn record_loaded(&self, region: usize) -> Result<(), String> {
-        unsafe {
-            check(mmh3_cuda_event_record(self.loaded[region], self.stream))
-                .map_err(|e| e.to_string())
-        }
-    }
-
-    fn record_done(&self, region: usize) -> Result<(), String> {
-        unsafe {
-            check(mmh3_cuda_event_record(self.done[region], ptr::null_mut()))
-                .map_err(|e| e.to_string())
-        }
-    }
-
-    fn wait_stream(&self) -> Result<(), String> {
-        unsafe {
-            check(mmh3_cuda_stream_synchronize(self.stream))
-                .map_err(|e| e.to_string())
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for CudaHandles {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.stream.is_null() {
-                mmh3_cuda_stream_synchronize(self.stream);
-            }
-            for &event in self.loaded.iter().chain(&self.done) {
-                if !event.is_null() {
-                    mmh3_cuda_event_destroy(event);
-                }
-            }
-            if !self.stream.is_null() {
-                mmh3_cuda_stream_destroy(self.stream);
-            }
-        }
-    }
-}
-
-/// Destination for a loader copy.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct Destination(*mut c_void);
-
-/// Request for the loader thread.
-#[cfg(target_os = "linux")]
-struct LoaderRequest {
-    unit: Unit,
-    destination: Destination,
-    halves: &'static [usize],
-    gated: bool,
-    slot: usize,
-    generation: u64,
-    /// If true, read from GGUF file; if false, data is already in pinned memory.
-    read_from_file: bool,
-}
-
-/// Background loader thread: reads from disk → pinned memory → async copy to GPU region.
-#[cfg(target_os = "linux")]
-struct Loader {
-    handles: Arc<CudaHandles>,
-    pinned: PinnedBuffer,
-    reader: UnitReader,
-    region_bytes: usize,
-    files: usize,
-    requests: Option<Sender<LoaderRequest>>,
-    answers: Receiver<Result<(usize, u64), String>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-#[cfg(target_os = "linux")]
-impl Loader {
-    fn start(files: &Files, region_bytes: usize) -> Result<Self, String> {
-        let handles = Arc::new(CudaHandles::new().map_err(|e| e.to_string())?);
-        let device = current_device().map_err(|e| e.to_string())?;
-        let mut pinned = PinnedBuffer::new(3 * region_bytes).map_err(|e| e.to_string())?;
-        let mut reader = UnitReader::new(files).map_err(|e| e.to_string())?;
-        let (requests, received) = channel::<LoaderRequest>();
-        let (answer, answers) = channel::<Result<(usize, u64), String>>();
-
-        let handles = Arc::clone(&handles);
-        let thread = std::thread::Builder::new()
-            .name("cuda-moe-weights".to_owned())
-            .spawn(move || {
-                // SAFETY: plain device selection for this thread.
-                let selected = check(unsafe { mmh3_cuda_set_device(device as c_int) })
-                    .map_err(|e| e.to_string());
-                for request in received {
-                    let result = selected.clone().and_then(|()| {
-                        Self::load_expert(&handles, &mut reader, &mut pinned, region_bytes, &request)
-                    });
-                    // Send back slot and generation with the result
-                    let answer_result = result.map(|_| (request.slot, request.generation));
-                    if answer.send(answer_result).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-
-        Ok(Loader {
-            handles,
-            pinned,
-            reader,
-            region_bytes,
-            files: files.paths().len(),
-            requests: Some(requests),
-            answers,
-            thread: Some(thread),
-        })
-    }
-
-    fn load_expert(
-        handles: &Arc<CudaHandles>,
-        reader: &mut UnitReader,
-        pinned: &mut PinnedBuffer,
-        region_bytes: usize,
-        request: &LoaderRequest,
-    ) -> Result<(), String> {
-        // Wait for any previous copies into these regions to complete
-        for &half in request.halves {
-            handles.wait_loaded(half)?;
-        }
-
-        let start = request.halves[0] * region_bytes;
-        let staged = &mut pinned.as_mut_slice()[start..start + request.unit.bytes()];
-
-        if request.read_from_file {
-            reader
-                .read(&request.unit, staged)
-                .map_err(|e| e.to_string())?;
-        }
-        // If read_from_file is false, data is already in pinned memory (copied by upload)
-
-        unsafe {
-            if request.gated {
-                // Wait for GPU to finish reading these regions before overwriting
-                for &half in request.halves {
-                    handles.wait_done(half)?;
-                }
-            }
-
-            // Async copy to GPU
-            check(mmh3_cuda_copy_to_device_async(
-                request.destination.0,
-                staged.as_ptr().cast(),
-                request.unit.bytes(),
-                handles.stream,
-            ))
-            .map_err(|e| e.to_string())?;
-
-            // Signal copy complete
-            for &half in request.halves {
-                handles.record_loaded(half)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn send(&self, request: LoaderRequest) -> Result<(), String> {
-        self.requests
-            .as_ref()
-            .expect("loader still alive")
-            .send(request)
-            .map_err(|_| "loader channel closed".into())
-    }
-
-    fn answer(&self) -> Result<(usize, u64), String> {
-        match self.answers.recv() {
-            Ok(Ok((slot, generation))) => Ok((slot, generation)),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("loader channel closed".into()),
-        }
-    }
-
-    fn shutdown(mut self) {
-        self.requests = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn mmh3_cuda_stream_create(stream: *mut *mut c_void) -> c_int;
     fn mmh3_cuda_stream_destroy(stream: *mut c_void) -> c_int;
     fn mmh3_cuda_stream_synchronize(stream: *mut c_void) -> c_int;
-    fn mmh3_cuda_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> c_int;
     fn mmh3_cuda_event_create(event: *mut *mut c_void) -> c_int;
     fn mmh3_cuda_event_destroy(event: *mut c_void) -> c_int;
     fn mmh3_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> c_int;
@@ -293,383 +48,551 @@ unsafe extern "C" {
     fn mmh3_cuda_set_device(device: c_int) -> c_int;
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct SlotState {
-    storage: SlotStorage,
-    resident: Option<ExpertId>,
-    generation: u64,
-    bytes: Range<usize>,
-    last_used: u64,
+// ---------------------------------------------------------------------------
+// Loader protocol
+// ---------------------------------------------------------------------------
+
+/// The device side of one slot: where its bytes land and the event that
+/// marks them there.
+#[derive(Clone, Copy)]
+struct SlotHandles {
+    destination: *mut c_void,
+    loaded: *mut c_void,
 }
 
-#[cfg(target_os = "linux")]
-impl SlotState {
-    fn new(index: usize, bytes: Range<usize>) -> Self {
-        Self {
-            storage: SlotStorage::Rotating { region_index: index },
-            resident: None,
-            generation: 0,
-            bytes,
-            last_used: 0,
+// SAFETY: device addresses and event handles name context-wide resources,
+// not thread-local state; the CUDA runtime accepts calls on them from any
+// thread. Only the loader thread touches them, and it is the sole writer of
+// the bytes and the sole recorder of the event.
+unsafe impl Send for SlotHandles {}
+unsafe impl Sync for SlotHandles {}
+
+/// A request to the background loader thread: copy `data` into slot `slot`'s
+/// device buffer and answer once the bytes are on the device.
+struct LoaderRequest {
+    slot: usize,
+    generation: u64,
+    handles: SlotHandles,
+    /// Serialized expert bytes (gate ‖ up ‖ down).
+    data: Vec<u8>,
+}
+
+/// A response from the background loader thread.
+struct LoaderAnswer {
+    slot: usize,
+    generation: u64,
+    error: Option<String>,
+}
+
+/// The copy stream every load travels on.
+///
+/// A CUDA stream belongs to the device context, not to a thread: the runtime
+/// accepts calls on it from any thread. This one is created on the main
+/// thread and used only by the loader thread, which outlives every request
+/// enqueued on it, so moving it into that thread is safe.
+struct Stream(*mut c_void);
+
+// SAFETY: see above.
+unsafe impl Send for Stream {}
+
+impl Stream {
+    fn new() -> Result<Self, String> {
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: `stream` is a valid out pointer.
+        check(unsafe { mmh3_cuda_stream_create(&mut stream) })
+            .map_err(|error| error.to_string())?;
+        Ok(Stream(stream))
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: the stream was created here and is destroyed once, after
+        // every load has been answered, so no copy is left in flight.
+        unsafe {
+            mmh3_cuda_stream_synchronize(self.0);
+            mmh3_cuda_stream_destroy(self.0);
+        }
+    }
+}
+
+/// Background loader thread for CUDA expert streaming.
+///
+/// Stages each request through pinned memory and copies it to the device on
+/// its own stream, so a load overlaps with computation elsewhere. The stream
+/// and pinned buffer live entirely on the loader thread; this handle only
+/// owns the channels and the thread.
+struct Loader {
+    /// `None` after shutdown: the channel's send half is dropped, the loader
+    /// thread drains what is queued and exits.
+    requests: Option<Sender<LoaderRequest>>,
+    answers: Receiver<LoaderAnswer>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Loader {
+    fn start(slot_bytes: usize) -> Result<Self, String> {
+        let mut device = 0;
+        // SAFETY: `device` is a valid out pointer.
+        check(unsafe { mmh3_cuda_get_device(&mut device) })
+            .map_err(|error| error.to_string())?;
+        let stream = Stream::new()?;
+        let mut pinned = PinnedBuffer::new(slot_bytes).map_err(|error| error.to_string())?;
+        let (requests, received) = channel::<LoaderRequest>();
+        let (answer_tx, answer_rx) = channel();
+        let thread = std::thread::Builder::new()
+            .name("moe-cuda-loader".to_owned())
+            .spawn(move || {
+                // SAFETY: plain device selection for this thread.
+                let selected = check(unsafe { mmh3_cuda_set_device(device) })
+                    .map_err(|error| error.to_string());
+                for request in received {
+                    // A device-selection failure applies to every request;
+                    // otherwise load_expert returns the load outcome.
+                    let error = match selected.clone() {
+                        Ok(()) => load_expert(&stream, &mut pinned, &request),
+                        Err(error) => Some(error),
+                    };
+                    let answer = LoaderAnswer {
+                        slot: request.slot,
+                        generation: request.generation,
+                        error,
+                    };
+                    if answer_tx.send(answer).is_err() {
+                        break;
+                    }
+                }
+                // `stream` and `pinned` drop here, after every queued request
+                // has been answered: the stream is synchronized and destroyed.
+            })
+            .map_err(|error| format!("spawn cuda expert loader thread: {error}"))?;
+        Ok(Self {
+            requests: Some(requests),
+            answers: answer_rx,
+            thread: Some(thread),
+        })
+    }
+
+    /// Queue a request, returning it to the caller if the loader is gone.
+    fn send(&self, request: LoaderRequest) -> Result<(), LoaderRequest> {
+        match self.requests.as_ref() {
+            Some(requests) => requests.send(request).map_err(|err| err.0),
+            None => Err(request),
         }
     }
 
-    fn holds(&self, id: ExpertId) -> bool {
-        self.resident == Some(id)
+    /// Wait for the next answer. `None` means the loader thread has exited.
+    fn answer(&self) -> Option<LoaderAnswer> {
+        self.answers.recv().ok()
     }
 
-    fn mark_resident(&mut self, id: ExpertId, buffer: DeviceBuffer, step: u64) {
-        self.storage = SlotStorage::Resident(buffer);
-        self.resident = Some(id);
-        self.generation += 1;
-        self.last_used = step;
+    /// Drop the send half so the loader drains its queue and exits, then wait
+    /// for it. Takes `&mut self` so `Drop` can call it.
+    fn shutdown(&mut self) {
+        drop(self.requests.take());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
-/// CUDA backend for MoE expert-weight streaming.
+/// Stages one expert through pinned memory and copies it to the device,
+/// waiting until the bytes are there before returning.
+///
+/// The answer promises completion, so this waits for the event recorded
+/// after the copy rather than answering on enqueue. The pinned buffer is
+/// idle here: the previous load waited for its own copy the same way.
+fn load_expert(
+    stream: &Stream,
+    pinned: &mut PinnedBuffer,
+    request: &LoaderRequest,
+) -> Option<String> {
+    let bytes = request.data.len();
+    let available = pinned.as_mut_slice().len();
+    let Some(staged) = pinned.as_mut_slice().get_mut(..bytes) else {
+        return Some(format!(
+            "expert needs {bytes} bytes, pinned buffer holds {available}"
+        ));
+    };
+    // SAFETY: the staged slice covers the request's bytes; the destination
+    // buffer holds `slot_bytes` and upload rejects larger experts; the
+    // stream and event belong to handles that outlive this call.
+    let result = unsafe {
+        staged.copy_from_slice(&request.data);
+        check(mmh3_cuda_copy_to_device_async(
+            request.handles.destination,
+            staged.as_ptr().cast(),
+            bytes,
+            stream.0,
+        ))
+        .and_then(|()| check(mmh3_cuda_event_record(request.handles.loaded, stream.0)))
+        .and_then(|()| check(mmh3_cuda_event_synchronize(request.handles.loaded)))
+    };
+    result.err().map(|error| error.to_string())
+}
+
+/// Maps a loader result onto a device error.
+fn to_device_error(result: &Result<(), String>) -> Result<(), DeviceError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(message) => Err(DeviceError::Copy(message.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CUDA device
+// ---------------------------------------------------------------------------
+
+/// One slot's device memory and its completion event.
+struct SlotGpu {
+    buffer: DeviceBuffer,
+    /// Recorded on the copy stream once the buffer holds the loaded expert.
+    loaded: *mut c_void,
+}
+
+/// CUDA device that streams expert weights into per-slot device buffers.
+///
+/// Each slot owns one [`DeviceBuffer`] and one event. `upload` serializes
+/// the expert and queues a request on the background loader; the loader
+/// stages the bytes through pinned memory and copies them to the buffer on
+/// its own stream, answering only once the bytes are on the device.
 pub struct CudaDevice {
-    /// Internal slot state (storage, resident expert, generation, etc.)
-    slots: Vec<SlotState>,
-    /// Public-facing ExpertSlot view for the Device trait.
-    pub_slots: Vec<ExpertSlot>,
-    /// 3 rotating regions for cold-expert ping-pong.
-    rotating_regions: Vec<RegionInfo>,
-    /// Resident expert buffers.
-    resident_regions: HashMap<usize, DeviceBuffer>,
-    /// Loader for cold experts.
+    /// Public per-slot bookkeeping, as in every device.
+    slots: Vec<ExpertSlot>,
+    /// Per-slot device state, parallel to `slots`.
+    gpu: Vec<SlotGpu>,
     loader: Loader,
-    /// Files the loader reads from.
-    files: Files,
-    /// Bytes per slot.
-    slot_bytes: usize,
-    /// Current step for LRU.
-    step: u64,
+    /// Out-of-order answers waiting for a matching `synchronize`.
+    answer_buffer: Mutex<VecDeque<LoaderAnswer>>,
+    /// Recorded loader outcomes, so `synchronize` is idempotent.
+    resolved: Mutex<HashMap<(usize, u64), Result<(), String>>>,
+    /// Experts predicted as upcoming. Recorded only, like the Metal backend.
+    predicted: Vec<ExpertId>,
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct RegionInfo {
-    /// Destination pointer in the shared device buffer.
-    destination: Destination,
-    /// Which halves this region uses (0, 1, or both).
-    halves: &'static [usize],
-    /// Whether this region currently holds a valid expert.
-    holds: Option<ExpertId>,
-}
-
-#[cfg(target_os = "linux")]
 impl CudaDevice {
-    /// Create a new CUDA device with `slots` expert slots.
-    ///
-    /// Each slot needs `slot_bytes` bytes (rounded up to 256-byte alignment for UNIT_ALIGNMENT).
+    /// Build a device with `slots` expert slots of `slot_bytes` bytes each.
     pub fn new(slots: usize, slot_bytes: usize) -> Result<Self, String> {
         if slots == 0 {
             return Err("CudaDevice needs at least one slot".into());
         }
-
-        // Align slot size to 256 bytes (UNIT_ALIGNMENT)
-        let slot_bytes = slot_bytes.div_ceil(256) * 256;
-
-        let device = current_device().map_err(|e| e.to_string())?;
-        // 3 regions for ping-pong
-        let region_bytes = slot_bytes;
-        let mut rotating_regions = Vec::with_capacity(3);
-        for i in 0..3 {
-            rotating_regions.push(RegionInfo {
-                destination: Destination(std::ptr::null_mut()), // will be set after buffer allocation
-                halves: match i {
-                    0 => &[0],
-                    1 => &[1],
-                    _ => &[0, 1], // third region spans both halves for large experts
-                },
-                holds: None,
+        if slot_bytes == 0 {
+            return Err("CudaDevice slots need at least one byte".into());
+        }
+        let mut slot_states = Vec::with_capacity(slots);
+        let mut gpu = Vec::with_capacity(slots);
+        for index in 0..slots {
+            slot_states.push(ExpertSlot::new(index, 0..slot_bytes));
+            let mut loaded = std::ptr::null_mut();
+            // SAFETY: `loaded` is a valid out pointer; the event is
+            // destroyed once in `Drop`, after the loader has exited.
+            check(unsafe { mmh3_cuda_event_create(&mut loaded) })
+                .map_err(|error| error.to_string())?;
+            gpu.push(SlotGpu {
+                buffer: DeviceBuffer::new(slot_bytes).map_err(|error| error.to_string())?,
+                loaded,
             });
         }
-
-        let files = Files::default(); // will be set later
-        let loader = Loader::start(&files, region_bytes).map_err(|e| e.to_string())?;
-
-        // Allocate shared device buffer for rotating regions (3 * slot_bytes)
-        let device_buffer = DeviceBuffer::new(3 * region_bytes).map_err(|e| e.to_string())?;
-        
-        // Set up region destinations
-        for i in 0..3 {
-            rotating_regions[i].destination = Destination(
-                unsafe { device_buffer.pointer_at(i * region_bytes) }
-            );
-        }
-
-        let num_slots = slots;
-        let mut slot_states = Vec::with_capacity(num_slots);
-        let mut pub_slots = Vec::with_capacity(num_slots);
-        for index in 0..num_slots {
-            let bytes = index * slot_bytes..(index + 1) * slot_bytes;
-            slot_states.push(SlotState::new(index, bytes.clone()));
-            pub_slots.push(ExpertSlot::new(index, bytes));
-        }
-
+        // Start the loader last: if buffer or event setup fails above, no
+        // thread has been spawned yet.
+        let loader = Loader::start(slot_bytes)?;
         Ok(Self {
             slots: slot_states,
-            pub_slots,
-            rotating_regions,
-            resident_regions: HashMap::new(),
+            gpu,
             loader,
-            files,
-            slot_bytes,
-            step: 0,
+            answer_buffer: Mutex::new(VecDeque::new()),
+            resolved: Mutex::new(HashMap::new()),
+            predicted: Vec::new(),
         })
     }
 
-    /// Set the GGUF files for the loader.
-    pub fn set_files(&mut self, files: Files) {
-        self.files = files.clone();
-        // Re-create loader with new files
-        self.loader = Loader::start(&files, self.slot_bytes).unwrap();
+    /// Whether the load of `(slot, generation)` is still in flight: its
+    /// answer has neither been consumed nor buffered yet.
+    fn load_pending(&self, slot: usize, generation: u64) -> bool {
+        let key = (slot, generation);
+        if self.resolved.lock().unwrap().contains_key(&key) {
+            return false;
+        }
+        !self
+            .answer_buffer
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|answer| answer.slot == slot && answer.generation == generation)
     }
 
-    fn get_region(&mut self, slot: usize) -> Option<&mut RegionInfo> {
-        match &self.slots[slot].storage {
-            SlotStorage::Rotating { region_index } => self.rotating_regions.get_mut(*region_index),
-            SlotStorage::Resident(_) => None,
-        }
-    }
-
-    fn get_region_const(&self, slot: usize) -> Option<&RegionInfo> {
-        match &self.slots[slot].storage {
-            SlotStorage::Rotating { region_index } => self.rotating_regions.get(*region_index),
-            SlotStorage::Resident(_) => None,
-        }
-    }
-
-    /// Predictively prefetch experts for the next layer based on predicted expert IDs.
-    /// This is called during the current layer's computation to overlap I/O with compute.
-    pub fn predict_prefetch(&mut self, predicted_ids: &[ExpertId]) -> Result<(), String> {
-        for &id in predicted_ids {
-            let slot = id.slot();
-            // Skip if already resident
-            if self.slots[slot].resident == Some(id) {
-                continue;
-            }
-            // Check if already loading
-            if self.loader.pending.iter().any(|r| r.id == id) {
-                continue;
-            }
-            // For simplicity, we just trigger a synchronous load here.
-            // In a full implementation, this would use the async loader.
-            let weights = self.read_expert(id).map_err(|e| e.to_string())?;
-            let generation = self.slots[slot].generation + 1;
-            let region_info = self.get_region_mut(slot).ok_or_else(|| format!("no region for slot {slot}"))?;
-            let request = LoaderRequest {
-                unit: Unit::new(&format!("expert_{}", slot)),
-                destination: region_info.destination,
-                halves: region_info.halves,
-                gated: false,
-                slot,
-                generation: self.slots[slot].generation + 1,
-                read_from_file: true,
-            };
-            self.loader.send(request).map_err(|e| e.to_string())?;
-            self.slots[slot].generation += 1;
-        }
+    /// Record a set of experts predicted to be needed soon.
+    ///
+    /// Like the Metal backend this is a stub for future file-based
+    /// prefetching: predictions are recorded only and never touch slot
+    /// state, because uploads carry their own bytes and there is nothing to
+    /// read ahead of them.
+    pub fn predict_prefetch(&mut self, experts: &[ExpertId]) -> Result<(), DeviceError> {
+        self.predicted.extend(experts.iter().copied());
         Ok(())
     }
 
-    fn get_region_mut(&mut self, slot: usize) -> Option<&mut RegionInfo> {
-        match &self.slots[slot].storage {
-            SlotStorage::Rotating { region_index } => self.rotating_regions.get_mut(*region_index),
-            SlotStorage::Resident(_) => None,
+    /// Take a matching answer out of the buffer, if one is there.
+    fn drain_matching(&self, slot: usize, generation: u64) -> Option<Result<(), String>> {
+        let mut buffer = self.answer_buffer.lock().unwrap();
+        if let Some(position) = buffer
+            .iter()
+            .position(|answer| answer.slot == slot && answer.generation == generation)
+        {
+            let answer = buffer.remove(position).expect("position found");
+            return Some(match answer.error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            });
         }
+        None
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Device for CudaDevice {
     fn slots(&self) -> usize {
         self.slots.len()
     }
 
     fn slot(&self, index: usize) -> &ExpertSlot {
-        &self.pub_slots[index]
+        &self.slots[index]
     }
 
     fn upload(&mut self, slot: usize, weights: &ExpertWeights) -> Result<u64, DeviceError> {
-        self.step += 1;
-        let slot_bytes = self.slot_bytes;
+        let Some(slot_bytes) = self.slots.get(slot).map(|slot| slot.bytes.end) else {
+            return Err(DeviceError::Copy(format!("no slot {slot}")));
+        };
 
-        // Check if slot is currently rotating or resident
-        let is_rotating = matches!(self.slots[slot].storage, SlotStorage::Rotating { .. });
-
-        if is_rotating {
-            // Cold expert: upload to rotating region
-            let region_info = self.get_region(slot)
-                .ok_or_else(|| DeviceError::Copy(format!("no region for slot {slot}")))?;
-
-            // Check if region is free (not in use by GPU)
-            // For simplicity, we assume the slot is not currently in use
-            // In a full implementation, we'd check events
-
-            // Copy weights to pinned memory
-            let region = &mut self.loader.pinned;
-            let mut offset = 0;
-            for matrix_bytes in [&weights.gate, &weights.up, &weights.down] {
-                let len = matrix_bytes.len();
-                if offset + len > self.slot_bytes {
-                    return Err(DeviceError::OutOfMemory);
-                }
-                region.as_mut_slice()[offset..offset + len].copy_from_slice(matrix_bytes);
-                offset += len;
-            }
-
-            // Submit async copy to GPU (non-blocking)
-            let destination = region_info.destination.0;
-            let unit = Unit::new(&format!("expert_{}", slot));
-            let generation = self.slots[slot].generation + 1;
-            let request = LoaderRequest {
-                unit,
-                destination: Destination(destination),
-                halves: region_info.halves,
-                gated: false,
-                slot,
-                generation,
-                read_from_file: true,
-            };
-            self.loader.send(request).map_err(|e| DeviceError::Copy(e))?;
-
-            // Return generation immediately (async - copy happens in background)
-            self.slots[slot].generation = generation;
-            self.slots[slot].resident = Some(weights.id);
-            self.slots[slot].last_used = self.step;
-
-            // Promote to resident if it's a hot expert
-            self.slots[slot].storage = SlotStorage::Resident(DeviceBuffer::new(self.slot_bytes).unwrap());
-
-            Ok(generation)
-        } else {
-            // Resident expert: update the existing DeviceBuffer
-            let buffer = self.resident_regions.get_mut(&slot)
-                .ok_or_else(|| DeviceError::Copy(format!("no resident buffer for slot {slot}")))?;
-
-            // Copy weights to pinned memory
-            let region = &mut self.loader.pinned;
-            let mut offset = 0;
-            for matrix_bytes in [&weights.gate, &weights.up, &weights.down] {
-                let len = matrix_bytes.len();
-                if offset + len > self.slot_bytes {
-                    return Err(DeviceError::OutOfMemory);
-                }
-                region.as_mut_slice()[offset..offset + len].copy_from_slice(matrix_bytes);
-                offset += len;
-            }
-
-            // Submit async copy to GPU
-            let destination = buffer.pointer();
-            let unit = Unit::new(&format!("expert_{}", slot));
-            let generation = self.slots[slot].generation + 1;
-            let request = LoaderRequest {
-                unit,
-                destination: Destination(destination),
-                halves: &[0, 1, 2], // Full buffer copy (3 regions)
-                gated: false,
-                slot,
-                generation,
-                read_from_file: false, // Data already in pinned memory
-            };
-            self.loader.send(request).map_err(|e| DeviceError::Copy(e))?;
-
-            self.slots[slot].generation = generation;
-            self.slots[slot].resident = Some(weights.id);
-            self.slots[slot].last_used = self.step;
-
-            Ok(generation)
+        // If the slot's previous load is still in flight, wait for it before
+        // reusing the slot: the new copy must not race that load, and the
+        // device buffer holds the old expert until then.
+        let current = self.slots[slot].generation;
+        if current > 0 && self.load_pending(slot, current) {
+            self.synchronize(slot, current)?;
         }
+
+        let mut data = Vec::with_capacity(weights.bytes());
+        data.extend_from_slice(&weights.gate);
+        data.extend_from_slice(&weights.up);
+        data.extend_from_slice(&weights.down);
+        if data.len() > slot_bytes {
+            return Err(DeviceError::OutOfMemory);
+        }
+
+        // The load will complete under `generation + 1`. The slot's
+        // bookkeeping is only updated once the request is queued, so a
+        // failed send leaves the slot exactly as it was.
+        let generation = self.slots[slot].generation + 1;
+        let gpu = &self.gpu[slot];
+        if let Err(_request) = self.loader.send(LoaderRequest {
+            slot,
+            generation,
+            handles: SlotHandles {
+                destination: gpu.buffer.pointer(),
+                loaded: gpu.loaded,
+            },
+            data,
+        }) {
+            return Err(DeviceError::Copy(
+                "the expert loader is not running".into(),
+            ));
+        }
+        self.slots[slot].store(weights.id, 0);
+        debug_assert_eq!(self.slots[slot].generation, generation);
+        Ok(generation)
     }
 
+    /// Whether the load of `(slot, generation)` has completed. Honest: a
+    /// generation is ready only once its answer has been consumed, so a
+    /// queued-but-unacknowledged upload reports `false`.
     fn ready(&self, slot: usize, generation: u64) -> bool {
-        self.slots[slot].generation == generation
+        self.resolved.lock().unwrap().contains_key(&(slot, generation))
     }
 
+    /// Block until the loader has copied `(slot, generation)` to the device.
+    ///
+    /// Answers come back in loader order. An answer for another slot is
+    /// buffered and drained by a later matching `synchronize`; an answer for
+    /// an already-resolved generation is never seen again, so repeated calls
+    /// return the recorded outcome instead of blocking forever.
     fn synchronize(&self, slot: usize, generation: u64) -> Result<(), DeviceError> {
-        // Wait for the specific generation to complete
-        // The loader processes requests in order, so we need to wait for answers
-        // until the requested generation is complete for this slot
-        while self.slots[slot].generation < generation {
-            // Wait for the next loader answer and update the slot's generation
-            let (completed_slot, completed_generation) = self.loader.answer().map_err(|e| DeviceError::Copy(e))?;
-            if completed_slot < self.slots.len() {
-                self.slots[completed_slot].generation = completed_generation;
-            }
+        let key = (slot, generation);
+        if let Some(result) = self.resolved.lock().unwrap().get(&key) {
+            return to_device_error(result);
         }
-        Ok(())
+        if let Some(result) = self.drain_matching(slot, generation) {
+            self.resolved.lock().unwrap().insert(key, result.clone());
+            return to_device_error(&result);
+        }
+        loop {
+            let answer = self.loader.answer().ok_or_else(|| {
+                DeviceError::Copy("the expert loader stopped before answering".into())
+            })?;
+            if answer.slot == slot && answer.generation == generation {
+                let result = match answer.error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+                self.resolved.lock().unwrap().insert(key, result.clone());
+                return to_device_error(&result);
+            }
+            self.answer_buffer.lock().unwrap().push_back(answer);
+        }
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for CudaDevice {
     fn drop(&mut self) {
-        if let Some(thread) = self.loader.thread.take() {
-            let _ = thread.join();
+        // Stop the loader first: it may still be copying into the buffers,
+        // and the buffers are freed below.
+        self.loader.shutdown();
+        // Destroy the per-slot events. The copy stream lives inside the
+        // loader and is destroyed with it, after this join, so no copy is
+        // left in flight on any event.
+        for slot in &mut self.gpu {
+            if !slot.loaded.is_null() {
+                // SAFETY: the event was created here and is destroyed once,
+                // after the loader has exited.
+                unsafe { mmh3_cuda_event_destroy(slot.loaded) };
+                slot.loaded = std::ptr::null_mut();
+            }
         }
+        // The DeviceBuffers free themselves.
     }
 }
 
-#[cfg(target_os = "linux")]
-impl CudaDevice {
-    /// Wait for a specific region's copy to complete.
-    pub fn wait_region_copy(&self, region_index: usize) -> Result<(), String> {
-        self.loader.handles.wait_loaded(region_index)
-    }
-
-    /// Wait for a specific region's GPU read to complete.
-    pub fn wait_region_gpu(&self, region_index: usize) -> Result<(), String> {
-        self.loader.handles.wait_done(region_index)
-    }
-
-    /// Record that GPU is done with a region.
-    pub fn record_region_gpu_done(&self, region_index: usize) -> Result<(), String> {
-        self.loader.handles.record_done(region_index)
-    }
-}
-
-#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dequant::Quant;
-    use crate::expert::ExpertId;
+    use std::time::{Duration, Instant};
+
+    fn weights(id: ExpertId, byte: u8) -> ExpertWeights {
+        ExpertWeights {
+            id,
+            quant: Quant::Q4K,
+            gate: vec![byte; 144],
+            up: vec![byte; 144],
+            down: vec![byte; 144],
+        }
+    }
 
     #[test]
     #[ignore = "requires CUDA device"]
     fn cuda_device_creates_with_slots() {
         let device = CudaDevice::new(4, 1024).unwrap();
         assert_eq!(device.slots(), 4);
+        for slot in device.slots.iter() {
+            assert_eq!(slot.generation, 0);
+            assert!(slot.resident.is_none());
+        }
     }
 
     #[test]
     #[ignore = "requires CUDA device"]
     fn uploads_expert_and_ready() {
         let mut device = CudaDevice::new(2, 4096).unwrap();
-        let weights = ExpertWeights {
-            id: ExpertId::new(0, 3),
-            quant: Quant::Q4K,
-            gate: vec![0; 144],
-            up: vec![0; 144],
-            down: vec![0; 144],
-        };
-        let r#gen = device.upload(0, &weights).unwrap();
-        assert!(device.ready(0, r#gen));
-        assert_eq!(device.slots[0].resident, Some(ExpertId::new(0, 3)));
+        let id = ExpertId::new(0, 1);
+        let generation = device.upload(0, &weights(id, 7)).unwrap();
+        assert_eq!(generation, 1);
+        assert!(device.slot(0).holds(id));
+        // Queued, but not yet acknowledged: ready stays false until the load
+        // completes and synchronize consumes the answer.
+        assert!(!device.ready(0, generation));
+        device.synchronize(0, generation).unwrap();
+        assert!(device.ready(0, generation));
     }
 
     #[test]
     #[ignore = "requires CUDA device"]
-    fn predict_prefetch_loads_experts() {
+    fn upload_is_non_blocking_for_fresh_slots() {
         let mut device = CudaDevice::new(4, 4096).unwrap();
-        // Predict experts 1 and 2 for layer 0
-        let predicted = vec![ExpertId::new(0, 1), ExpertId::new(0, 2)];
-        device.predict_prefetch(&predicted).unwrap();
-        // Both experts should be loaded (generation incremented)
-        assert!(device.slots[0].generation > 0);
+        let start = Instant::now();
+        for slot in 0..4 {
+            device
+                .upload(slot, &weights(ExpertId::new(0, slot), slot as u8))
+                .unwrap();
+        }
+        // Four uploads to four distinct slots queue without waiting.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        for slot in 0..4 {
+            // Every slot's first upload completes under generation 1: each
+            // slot starts at 0 and the upload bumps it once.
+            device.synchronize(slot, 1).unwrap();
+            assert!(device.ready(slot, 1));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn out_of_order_synchronize_buffers_answers() {
+        let mut device = CudaDevice::new(2, 4096).unwrap();
+        device
+            .upload(0, &weights(ExpertId::new(0, 0), 1))
+            .unwrap();
+        device
+            .upload(1, &weights(ExpertId::new(0, 1), 2))
+            .unwrap();
+        // Synchronize slot 1 first; slot 0's answer arrives out of order and
+        // must be buffered, not lost.
+        device.synchronize(1, 1).unwrap();
+        assert!(device.ready(1, 1));
+        device.synchronize(0, 1).unwrap();
+        assert!(device.ready(0, 1));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn reusing_a_slot_waits_for_its_in_flight_load() {
+        let mut device = CudaDevice::new(1, 4096).unwrap();
+        let first = ExpertId::new(0, 0);
+        let second = ExpertId::new(0, 1);
+        device.upload(0, &weights(first, 1)).unwrap();
+        // No synchronize in between: the second upload must wait for the
+        // first load to be answered, then overwrite the slot.
+        let generation = device.upload(0, &weights(second, 2)).unwrap();
+        assert_eq!(generation, 2);
+        assert!(device.slot(0).holds(second));
+        device.synchronize(0, generation).unwrap();
+        assert!(device.ready(0, generation));
+        // The first request's answer was consumed by the reuse wait; asking
+        // for it again returns its recorded outcome instead of blocking.
+        device.synchronize(0, 1).unwrap();
+        assert!(device.ready(0, 1));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn predict_prefetch_records_without_loading() {
+        let mut device = CudaDevice::new(2, 4096).unwrap();
+        let experts = vec![ExpertId::new(0, 0), ExpertId::new(0, 1)];
+        device.predict_prefetch(&experts).unwrap();
+        // Predictions never touch slot state: no phantom generations, and
+        // no slot has a load in flight.
+        assert_eq!(device.predicted.len(), 2);
+        assert_eq!(device.slots[0].generation, 0);
+        assert_eq!(device.slots[1].generation, 0);
+        assert!(!device.load_pending(0, 1));
+        assert!(!device.load_pending(1, 1));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn oversized_expert_is_rejected() {
+        let mut device = CudaDevice::new(1, 16384).unwrap();
+        // Weights past the slot's allocation are rejected instead of
+        // overflowing the device buffer.
+        let weights = ExpertWeights {
+            id: ExpertId::new(0, 0),
+            quant: Quant::Q4K,
+            gate: vec![1; 8192],
+            up: vec![2; 8192],
+            down: vec![3; 8192],
+        };
+        let result = device.upload(0, &weights);
+        assert_eq!(result, Err(DeviceError::OutOfMemory));
+        // The slot is untouched.
+        assert_eq!(device.slots[0].generation, 0);
+        assert!(device.slots[0].resident.is_none());
     }
 }

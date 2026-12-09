@@ -26,6 +26,7 @@ pub mod gguf;
 pub mod model;
 pub mod planner;
 pub mod predict;
+#[cfg(target_os = "linux")]
 pub mod cuda_device;
 pub mod device_factory;
 pub mod stream;

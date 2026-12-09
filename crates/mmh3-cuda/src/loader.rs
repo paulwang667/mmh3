@@ -69,7 +69,7 @@ struct Upload {
 }
 
 /// Pinned host memory freed on drop.
-pub(crate) struct PinnedBuffer {
+pub struct PinnedBuffer {
     pointer: *mut c_void,
     bytes: usize,
 }
@@ -78,14 +78,14 @@ pub(crate) struct PinnedBuffer {
 unsafe impl Send for PinnedBuffer {}
 
 impl PinnedBuffer {
-    pub(crate) fn new(bytes: usize) -> Result<Self, CudaError> {
+    pub fn new(bytes: usize) -> Result<Self, CudaError> {
         let mut pointer = ptr::null_mut();
         // SAFETY: pointer is a valid out pointer.
         check(unsafe { mmh3_cuda_host_alloc(&mut pointer, bytes) })?;
         Ok(PinnedBuffer { pointer, bytes })
     }
 
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: the allocation holds `bytes` bytes and lives as long as self.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.cast(), self.bytes) }
     }
