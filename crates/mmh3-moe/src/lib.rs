@@ -27,6 +27,7 @@ pub mod model;
 pub mod planner;
 pub mod predict;
 pub mod cuda_device;
+pub mod device_factory;
 pub mod stream;
 pub mod weights;
 
@@ -42,6 +43,7 @@ pub use model::{ModelConfig, Routing};
 pub use planner::{Footprint, Plan, plan as plan_memory};
 pub use stream::{ExpertStream, PrefetchRequest, StreamStats};
 pub use weights::Weights;
+pub use device_factory::{DeviceBackend, DeviceConfig, ExpertDevice};
 
 #[cfg(target_os = "macos")]
 pub use metal_device::MetalDevice;

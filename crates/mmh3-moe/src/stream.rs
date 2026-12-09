@@ -79,6 +79,8 @@ pub struct ExpertStream<'a, C: CachePolicy, D: Device> {
     pending: VecDeque<PrefetchRequest>,
     step: u64,
     pub stats: StreamStats,
+    /// Whether to use predictor for prefetching.
+    pub use_predictor: bool,
 }
 
 impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
@@ -121,6 +123,7 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
             pending: VecDeque::new(),
             step: 0,
             stats: StreamStats::default(),
+            use_predictor: true,
         })
     }
 
@@ -138,6 +141,9 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
 
     /// Ask the predictor for layer `layer`'s experts, given the hidden state that precedes it.
     pub fn predict(&mut self, layer: usize, state: &[f32], k: usize) -> Vec<ExpertId> {
+        if !self.use_predictor {
+            return Vec::new();
+        }
         let Some(predictor) = &self.predictor else {
             return Vec::new();
         };
