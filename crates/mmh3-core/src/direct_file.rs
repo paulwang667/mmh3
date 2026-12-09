@@ -46,8 +46,35 @@ impl DirectFile {
     /// buffered reads.
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).open(path)?;
+        #[cfg(target_os = "macos")]
+        {
+            // Ask the kernel not to cache the bytes we read: a streamed checkpoint should not
+            // occupy the page cache alongside the device's copy of the weights.
+            // SAFETY: a valid descriptor and a harmless flag with no variadic arguments.
+            unsafe {
+                fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Linux direct I/O is opened with O_DIRECT by the caller that needs it; here we only
+            // hint that pages read from this file can be dropped once consumed.
+            // SAFETY: a valid descriptor and a fixed advice value.
+            unsafe {
+                posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
         Ok(DirectFile {
             file,
+            direct: false,
+        })
+    }
+
+    /// Open `path` for ordinary buffered reads, for tests and callers that need reads at arbitrary
+    /// offsets without direct-I/O alignment.
+    pub fn open_buffered(path: &Path) -> io::Result<Self> {
+        Ok(DirectFile {
+            file: OpenOptions::new().read(true).open(path)?,
             direct: false,
         })
     }

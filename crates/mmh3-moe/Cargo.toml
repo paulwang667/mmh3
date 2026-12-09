@@ -1,0 +1,12 @@
+[package]
+name = "mmh3-moe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mmh3-core = { path = "../mmh3-core" }
+
+[dev-dependencies]
+tempfile = "3"

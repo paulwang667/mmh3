@@ -1,0 +1,32 @@
+//! Weight-streaming inference for sparse Mixture-of-Experts language models.
+//!
+//! `mmh3_core::streaming` streams units whose content is fixed: a layer's weights are read from a
+//! checkpoint once and reused every time the layer runs. An MoE layer is different. Only a few of
+//! its experts — for Qwen3-30B-A3B, eight of 128 — are active for a token, and which ones is known
+//! only after the router has seen that token's hidden state.
+//!
+//! This crate keeps the parts of that machinery that still apply — direct file reads, overlapping
+//! I/O with compute, bounded device memory — and replaces the fixed layer unit with an
+//! [`expert::ExpertSlot`]: a slot whose contents can change and whose payload is one expert's
+//! weights. A [`cache::CachePolicy`] decides which experts stay resident; a
+//! [`predict::RouterPredictor`] supplies the next layer's likely experts early enough for the
+//! [`stream::ExpertStream`] to overlap their reads with the current layer's compute.
+//!
+//! The design is backend-independent. A backend supplies [`device::Device`] to turn a staged
+//! expert into device tensors; the CPU implementation is a correctness reference.
+
+pub mod cache;
+pub mod dequant;
+pub mod device;
+pub mod expert;
+pub mod gguf;
+pub mod model;
+pub mod planner;
+pub mod predict;
+pub mod stream;
+
+pub use cache::{CachePolicy, Decision, LruCache, PredictiveCache};
+pub use expert::{ExpertId, ExpertSlot, ExpertWeights};
+pub use model::{ModelConfig, Routing};
+pub use planner::{Footprint, Plan, plan as plan_memory};
+pub use stream::{ExpertStream, PrefetchRequest, StreamStats};
