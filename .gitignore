@@ -1,3 +1,9 @@
 /target
 /models
 __pycache__/
+
+# Local working notes, prompts and generated media
+.DS_Store
+/out*.mp4
+/out*.png
+/prompt-*.txt

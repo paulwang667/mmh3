@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
                 [--dit FILE] [--video-vae FILE] [--audio-vae FILE] [--text-encoder FILE] [--latent-upscaler FILE]
                 [--patch FILE | --dwd FILE] [--lora FILE] [--lora-strength X] [--lora-mode adapter|merge] [--attention dense|sol|vsa] [--attention-precision bf16|int8-fp8] [--linear-precision int8|nvfp4] [--sparse-tau X] [--sparse-start X] [--vsa-sparsity X]
                 [--devices CARD,CARD...] [--worker HOST[:PORT] [--worker-units UNITS]]...
-                [--local-worker [--worker-units UNITS]] [--token FILE] [--consistent] [--vram-budget GB]
+                [--local-worker [--worker-units UNITS]] [--token FILE] [--consistent] [--no-context-cache] [--vram-budget GB]
                 [--ffmpeg [FFMPEG_ARGUMENTS...]]
 
 Metal linear precision: int8 (MPP, default on macOS 26), fp16 (MPP), mps-fp16 (default before macOS 26), or fp32.

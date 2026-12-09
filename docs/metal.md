@@ -143,3 +143,40 @@ comparison took 65.9 s.
 
 Loading uncached models takes longer, and larger clips require more time and memory.
 These figures are a starting point for this configuration, not a comparison across GPUs.
+
+## On a 16 GB Mac
+
+A 16 GB Apple Silicon Mac can run H3 generation, including the 27 GB text encoder and the 21 GB
+DiT: the streaming loader keeps only the layers and blocks that fit and reads the rest as they
+run. Generation is much slower than on a 24 GB or 36 GB Mac, but it completes without OOM. These
+runs were measured on an M1 Mac mini with 16 GB and the checkpoints on an external SSD:
+
+| Command | Clip | Steps | Text encoder | DiT resident | Each step | Whole generation |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| [pi-H3 DWD](pih3.md), 672×384 | 73 frames | 2 | 21.7 s | 11/52 | 397–501 s | 16m24s |
+| [Ref2VA](ref2va.md), 2 pictures, 448×256 | 73 frames | 8 | 43.2 s | 10/52 | 163–194 s | 25m45s |
+| Ref2VA, 6 pictures, 448×256 | 73 frames | 8 | 69.0 s | 8/52 | 234–255 s | 35m11s |
+| Ref2VA, 4-step v1.0, 2 pictures, 448×256 | 73 frames | 4 | 38.6 s | 10/52 | 223–245 s | 17m56s |
+| Ref2VA, 4-step v1.0, 2 pictures, 448×256 | 345 frames | 4 | 38.5 s | 0/52 | 720–746 s | 56m37s |
+| [H3 Image](image.md), 1024×1024 | 1 picture | 6 | 14.2 s | 17/52 | 42–44 s | 4m39s |
+
+The text encoder keeps none of its 50 layers on the device in these runs, so every prompt reads
+27 GB from disk. Reference pictures add vision tokens: 2 pictures made 513 prompt tokens, and 6
+made 1,280, against 36 for a plain text prompt. That, not the checkpoint size, is what makes a
+run with many references slow. Swap reached about 6 GB at peak without stalling; a 345-frame
+run reached about 11 GB without stalling.
+
+Clip length scales the step nearly linearly with Sol-Attn: 73 frames took 180 s per step and 345
+frames (4.7× the frames) took 720–746 s (4.0× the time), since sparse attention keeps the cost of
+the video rows from growing quadratically. The longer run kept 0 of 52 DiT blocks on the device,
+against 10 for the short one, and the GPU stayed at 98–100% utilization throughout: the limit is
+the M1's compute, not an idle GPU. Video VAE decode also grew from about 79 s to 422 s with the
+longer clip, and swap climbed from about 6 GB to 11 GB.
+
+Useful settings on a 16 GB Mac: a small canvas, `--attention sol`, `--attention-precision
+int8-fp16` (Metal has no INT8/FP8 attention), and `--video-vae none` with DWD for text-to-video.
+`--no-context-cache` turns off the automatic cache of plain-text prompt states, which otherwise
+lets a repeated prompt skip the text encoder entirely.
+
+A 16 GB M5 has not been measured yet. It should be faster than the M1 above; the figures here are
+a lower bound for that machine, not a direct comparison.

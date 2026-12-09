@@ -74,7 +74,7 @@ pub const OPTIONS: &[&str] = &[
 ];
 
 /// The options that stand alone, taking nothing after them.
-pub const FLAGS: &[&str] = &["local-worker", "consistent"];
+pub const FLAGS: &[&str] = &["local-worker", "consistent", "no-context-cache"];
 
 /// Whether this process keeps its models between the runs it leads, which a server does and a
 /// command does not. A process that keeps them lends its cards through the worker in it even when
@@ -708,6 +708,19 @@ pub(crate) fn sample_video(
             Ok(match (prompt, options.get("context")) {
                 (Some(prompt), None) => {
                     let started = Instant::now();
+                    let cache_path = if prompt_references.is_empty() {
+                        crate::context_cache::path(&prompt, options)
+                    } else {
+                        None
+                    };
+                    // A plain-text prompt may reuse the states encoded for an earlier run. This
+                    // skips the text encoder entirely, which is a fixed cost of every run.
+                    if let Some(cache) = &cache_path
+                        && let Some(context) = crate::context_cache::load(cache, &prompt, options)
+                    {
+                        println!("took the prompt states from the cache {}", cache.display());
+                        return Ok(context);
+                    }
                     // A worker that holds the text encoder spares this machine 27 GB and the load, but only
                     // for a prompt of plain text: pictures and clips still go through the vision tower here.
                     if prompt_references.is_empty()
@@ -748,7 +761,11 @@ pub(crate) fn sample_video(
                         #[cfg(any(feature = "cuda", feature = "metal"))]
                         let context = if prompt_references.is_empty() {
                             let ids = Tokenizer::h3().encode(&prompt);
-                            encoder.encode(&ids, &[])?.context
+                            let context = encoder.encode(&ids, &[])?.context;
+                            if let Some(cache) = &cache_path {
+                                crate::context_cache::save(cache, &prompt, options, &context);
+                            }
+                            context
                         } else {
                             {
                                 use mmh3_core::vision::vision_prompt;

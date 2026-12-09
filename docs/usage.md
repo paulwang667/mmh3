@@ -65,6 +65,11 @@ through ffmpeg on a GPU or in a container without NVENC.
 - `--reference-video FILE` (default none, repeatable): An H.264 MP4 the prompt refers to as
   `<Video 1>`, `<Video 2>` and so on, its frames decoded with NVDEC or VideoToolbox and its soundtrack taken as the
   `<Audio j>` before it. Switches the default DiT to the ref2va one as well.
+- `--no-context-cache` (default off): A plain-text prompt reuses the text encoder's states from a
+  previous run with the same prompt and precision options, skipping the encoder. Caches live in
+  `~/.cache/mmh3/contexts` (or `$XDG_CACHE_HOME/mmh3/contexts`) and are checked against the prompt
+  and settings before use; stale or broken files are ignored. Prompts with references are not
+  cached. `--context FILE` still loads a context written by `mmh3 image --save-context`.
 - `--steps N` sets the number of model evaluations. It defaults to 20 for `uniform` and 2 for
   `pih3`. The released checkpoint is guidance-distilled, so there is no CFG.
 - `--schedule uniform|taomate|pih3` (default `uniform`): `taomate` runs the three steps the TaoMate-H3

@@ -7,6 +7,7 @@ compile_error!("the metal feature requires macOS");
 
 pub mod audio;
 pub mod cli;
+pub mod context_cache;
 pub mod output;
 pub mod pictures;
 
