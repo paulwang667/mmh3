@@ -946,6 +946,47 @@ impl CudaResidentState {
             ple_ids: ple_ids.to_vec(),
         })
     }
+
+    /// Zero-initialized resident state (GPU prefill path).
+    fn zero(model: &CudaResModel, ple_conv: &[f32], ple_ids: &[f32]) -> Result<Self, String> {
+        let kv_dim = model.kv_heads * model.head_dim;
+        let mut ssm = Vec::with_capacity(model.layers.len());
+        let mut kvv = Vec::with_capacity(model.layers.len());
+        let mut indexer_gpu = Vec::with_capacity(model.layers.len());
+        for layer in &model.layers {
+            ssm.push(match &layer.ssm {
+                Some(s) => Some(SsmGpu {
+                    state: zeros_f32(s.value_heads * s.head_k * s.head_v)?,
+                    conv_state: zeros_f32(s.conv_channels * 3)?,
+                }),
+                None => None,
+            });
+            kvv.push(match &layer.attn {
+                Some(_) => Some(KvGpu::new(16384, kv_dim)?),
+                None => None,
+            });
+            indexer_gpu.push(match &layer.attn {
+                Some(attn) => {
+                    let idx = &attn.indexer;
+                    let cap = 16384usize;
+                    Some(IndexerGpu {
+                        raw: zeros_f32(cap * idx.dim)?,
+                        pooled: zeros_f32((cap / idx.ratio + 1) * idx.dim)?,
+                        cap_tokens: cap,
+                        pooled_count: 0,
+                    })
+                }
+                None => None,
+            });
+        }
+        Ok(Self {
+            ssm,
+            kv: kvv,
+            indexer: indexer_gpu,
+            ple_conv: ple_conv.to_vec(),
+            ple_ids: ple_ids.to_vec(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2362,7 +2403,7 @@ impl CudaResModel {
 pub fn generate<C: CachePolicy>(
     model: &Qwen4Model,
     res: &CudaResModel,
-    experts: Qwen4ExpertStream<C, ExpertDevice>,
+    mut experts: Qwen4ExpertStream<C, ExpertDevice>,
     tokenizer: &Tokenizer,
     options: &GenerateOptions,
     experts_preloaded: bool,
@@ -2371,8 +2412,6 @@ pub fn generate<C: CachePolicy>(
     if prompt_ids.is_empty() {
         return Ok(String::new());
     }
-    let (mut ssm_states, mut ssm_conv_states) = model.new_states();
-    let mut kv = KvState::new();
     let ple_channels = model.cfg.hc_streams * model.cfg.hidden;
     let ple_state_len = model.cfg.ple_conv_kernel.saturating_sub(1) * model.cfg.ple_ngram_size;
     let mut ple_conv = vec![0.0f32; ple_channels * ple_state_len];
@@ -2380,29 +2419,50 @@ pub fn generate<C: CachePolicy>(
         model.cfg.ple_eos_token as f32;
         model.cfg.ple_ngram_size.saturating_sub(1)
     ];
-    let top_k = model.cfg.experts_per_token;
-    let shared = std::rc::Rc::new(std::cell::RefCell::new(experts));
-    let mut callback = {
-        let shared = shared.clone();
-        move |layer: usize, x: &[f32], tokens: usize, ids: &[usize], weights: &[f32]| {
-            shared.borrow_mut().evaluate(layer, x, tokens, ids, weights, top_k)
-        }
-    };
-    let mut predict = |_: usize, _: &[f32], _: usize| {};
-    let mut logits = model.forward_predicted(
-        &prompt_ids, 0, &mut callback, &mut ssm_states, &mut ssm_conv_states,
-        &mut kv, &mut ple_conv, &mut ple_ids, &mut predict,
-    )?;
-    drop(callback);
-    drop(predict);
-    let mut experts = match std::rc::Rc::try_unwrap(shared) {
-        Ok(cell) => cell.into_inner(),
-        Err(_) => return Err("expert evaluator still shared after prefill".into()),
-    };
-    let mut state = CudaResidentState::from_cpu(res, &ssm_states, &ssm_conv_states, &kv, &ple_conv, &ple_ids)?;
+    let gpu_prefill = experts_preloaded && res.quant_table.is_some()
+        && std::env::var_os("MMH3_NO_GPU_PREFILL").is_none();
     let use_graphs = experts_preloaded && res.quant_table.is_some()
         && std::env::var_os("MMH3_NO_GRAPHS").is_none();
-    let mut sc = Scratch::new(res, use_graphs)?;
+    let mut sc = Scratch::new(res, use_graphs || gpu_prefill)?;
+    let vocab0 = model.cfg.vocabulary;
+    let (mut state, mut logits, mut experts) = if gpu_prefill {
+        // GPU prefill: prompt chunks through the batched forward from a
+        // zero state (SSM recurrent steps are exact per token).
+        let mut state = CudaResidentState::zero(res, &ple_conv, &ple_ids)?;
+        let mut ple_snaps: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        let mut last_logits = vec![0.0f32; vocab0];
+        let mut done = 0usize;
+        for chunk in prompt_ids.chunks(4) {
+            let out = res.forward_batch(experts.stream_mut(), &mut state, &mut sc, chunk, done, None, &mut ple_snaps)?;
+            last_logits.copy_from_slice(&out[(chunk.len() - 1) * vocab0..chunk.len() * vocab0]);
+            done += chunk.len();
+        }
+        (state, last_logits, experts)
+    } else {
+        let (mut ssm_states, mut ssm_conv_states) = model.new_states();
+        let mut kv = KvState::new();
+        let top_k = model.cfg.experts_per_token;
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(experts));
+        let mut callback = {
+            let shared = shared.clone();
+            move |layer: usize, x: &[f32], tokens: usize, ids: &[usize], weights: &[f32]| {
+                shared.borrow_mut().evaluate(layer, x, tokens, ids, weights, top_k)
+            }
+        };
+        let mut predict = |_: usize, _: &[f32], _: usize| {};
+        let logits = model.forward_predicted(
+            &prompt_ids, 0, &mut callback, &mut ssm_states, &mut ssm_conv_states,
+            &mut kv, &mut ple_conv, &mut ple_ids, &mut predict,
+        )?;
+        drop(callback);
+        drop(predict);
+        let mut experts = match std::rc::Rc::try_unwrap(shared) {
+            Ok(cell) => cell.into_inner(),
+            Err(_) => return Err("expert evaluator still shared after prefill".into()),
+        };
+        let state = CudaResidentState::from_cpu(res, &ssm_states, &ssm_conv_states, &kv, &ple_conv, &ple_ids)?;
+        (state, logits, experts)
+    };
     let vocab = model.cfg.vocabulary;
     let stop: std::collections::HashSet<usize> =
         std::collections::HashSet::from([tokenizer.token_id("<|im_end|>").unwrap_or(248_046) as usize]);
