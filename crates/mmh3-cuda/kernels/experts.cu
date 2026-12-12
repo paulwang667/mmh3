@@ -9,6 +9,10 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cuda_pipeline.h>
+#include <cstdlib>
+
+static bool mmh3_v5_enabled();
 
 static __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + expf(-x));
@@ -26,6 +30,7 @@ __global__ void f32_bpr_kernel(const float* w, const float* x, float* y, int row
 __global__ void q5k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q6k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q8_0_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols, int epilogue, float escale);
+__global__ void q8_0_cp_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols, int epilogue, float escale);
 __global__ void q4k_matvec_v3_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q5k_matvec_v3_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q6k_matvec_v3_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
@@ -163,6 +168,9 @@ extern "C" int mmh3_cuda_q8_0_matvec(const void* w, const float* x, float* y,
         dim3 grid(static_cast<uint>((rows + 7) / 8));
         q8_0_matvec_warp_kernel<<<grid, 256, 0, stream>>>(
             static_cast<const uint8_t*>(w), x, y, rows, cols);
+    } else if (mmh3_v5_enabled() && cols % 1024 == 0) {
+        q8_0_cp_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+            static_cast<const uint8_t*>(w), x, y, rows, cols, 0, 0.0f);
     } else {
         q8_0_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
             static_cast<const uint8_t*>(w), x, y, rows, cols, 0, 0.0f);
@@ -176,8 +184,13 @@ extern "C" int mmh3_cuda_q8_0_matvec_epi(const uint8_t* w, const float* x, float
     if (rows <= 0 || cols <= 0 || cols % 32 != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    q8_0_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
-        w, x, y, rows, cols, epilogue, escale);
+    if (mmh3_v5_enabled() && cols % 1024 == 0) {
+        q8_0_cp_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+            w, x, y, rows, cols, epilogue, escale);
+    } else {
+        q8_0_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+            w, x, y, rows, cols, epilogue, escale);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -493,6 +506,14 @@ __global__ void q4k_swiglu_warp_kernel(const uint8_t* gate, const uint8_t* up,
 // --- Matvec v3 ---------------------------------------------------------------
 // Q8_0 block-per-row: 256 threads/row, each thread strides 4-element chunks
 // (one scale load per 4 elements, block reduction at the end).
+static bool mmh3_v5_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("MMH3_NO_V5");
+        return v == nullptr;
+    }();
+    return on;
+}
+
 static __device__ __forceinline__ float bpr_reduce_sum(float v, float* shared) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
@@ -701,7 +722,8 @@ __global__ void q4k_bpr_kernel(const uint8_t* w, const float* x, float* y,
         const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
         const float scale = qk_half(blk) * static_cast<float>(sm.x);
         const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
-        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(blk + 16 + sub * 32 + (jj & 31)));
+        uint32_t packed;
+        __builtin_memcpy(&packed, blk + 16 + sub * 32 + (jj & 31), 4);
         const float4 xv = *reinterpret_cast<const float4*>(x + i0);
         const float xvv[4] = {xv.x, xv.y, xv.z, xv.w};
         #pragma unroll
@@ -734,8 +756,9 @@ __global__ void q5k_bpr_kernel(const uint8_t* w, const float* x, float* y,
         const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
         const float scale = qk_half(blk) * static_cast<float>(sm.x);
         const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
-        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(blk + 48 + sub * 32 + (jj & 31)));
-        const uint32_t qhpacked = __ldcs(reinterpret_cast<const uint32_t*>(blk + 16 + (jj & 31)));
+        uint32_t packed, qhpacked;
+        __builtin_memcpy(&packed, blk + 48 + sub * 32 + (jj & 31), 4);
+        __builtin_memcpy(&qhpacked, blk + 16 + (jj & 31), 4);
         const uint bit = (jj < 32) ? (2 * sub) : (2 * sub + 1);
         const float4 xv = *reinterpret_cast<const float4*>(x + i0);
         const float xvv[4] = {xv.x, xv.y, xv.z, xv.w};
@@ -821,7 +844,8 @@ static __device__ __forceinline__ float moe_chunk4(const uint8_t* blk, uint j,
         const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
         const float scale = qk_half(blk) * static_cast<float>(sm.x);
         const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
-        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(blk + 16 + sub * 32 + (jj & 31)));
+        uint32_t packed;
+        __builtin_memcpy(&packed, blk + 16 + sub * 32 + (jj & 31), 4);
         float acc = 0.0f;
         #pragma unroll
         for (uint k = 0; k < 4; ++k) {
@@ -836,8 +860,9 @@ static __device__ __forceinline__ float moe_chunk4(const uint8_t* blk, uint j,
         const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
         const float scale = qk_half(blk) * static_cast<float>(sm.x);
         const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
-        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(blk + 48 + sub * 32 + (jj & 31)));
-        const uint32_t qhpacked = __ldcs(reinterpret_cast<const uint32_t*>(blk + 16 + (jj & 31)));
+        uint32_t packed, qhpacked;
+        __builtin_memcpy(&packed, blk + 48 + sub * 32 + (jj & 31), 4);
+        __builtin_memcpy(&qhpacked, blk + 16 + (jj & 31), 4);
         const uint bit = (jj < 32) ? (2 * sub) : (2 * sub + 1);
         float acc = 0.0f;
         #pragma unroll
@@ -1076,3 +1101,214 @@ extern "C" int mmh3_cuda_f32_matvec_gbeta(const float* w, const float* x, float*
         w, x, y, expA, dtBias, rows, cols);
     return static_cast<int>(cudaGetLastError());
 }
+
+// --- Q8_0 matvec v5 (kernel-rewrite branch) -----------------------------------
+// cp.async double-buffered weight staging + shared activation chunks.
+// One block (256 threads) per row; each thread owns 4 consecutive elements
+// per 1024-element chunk. Weight chunks are 32 Q8_0 blocks (1088 B).
+__global__ void q8_0_cp_bpr_kernel(const uint8_t* w, const float* x, float* y,
+                                   int rows, int cols, int epilogue, float escale) {
+    __shared__ alignas(16) uint8_t ws[2][1088];
+    __shared__ float xs[2][1024];
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+    const int chunks = cols / 1024;
+    const uint8_t* row = w + static_cast<size_t>(r) * (cols / 32) * 34;
+    auto load_x = [&](int chunk, int buf) {
+        const float4* src = reinterpret_cast<const float4*>(x + chunk * 1024 + tid * 4);
+        *reinterpret_cast<float4*>(xs[buf] + tid * 4) = *src;
+    };
+    auto load_w = [&](int chunk, int buf) {
+        const uint8_t* src = row + chunk * 1088;
+        // 68 lanes issue one 16 B cp.async each.
+        if (tid < 68) {
+            __pipeline_memcpy_async(ws[buf] + tid * 16, src + tid * 16, 16);
+        }
+        __pipeline_commit();
+    };
+    float acc = 0.0f;
+    load_x(0, 0);
+    load_w(0, 0);
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int buf = chunk & 1;
+        const int next = chunk + 1;
+        if (next < chunks) {
+            load_x(next, buf ^ 1);
+            load_w(next, buf ^ 1);
+            __pipeline_wait_prior(1);
+        } else {
+            __pipeline_wait_prior(0);
+        }
+        __syncthreads();
+        const uint8_t* wbuf = ws[buf];
+        const float* xbuf = xs[buf];
+        const uint8_t* blk = wbuf + (tid >> 3) * 34;
+        const float d = qk_half(blk);
+        uint32_t packed;
+        __builtin_memcpy(&packed, blk + 2 + (tid & 7) * 4, 4);
+        const float4 xv = *reinterpret_cast<const float4*>(xbuf + tid * 4);
+        acc += d * (static_cast<float>(static_cast<int8_t>(packed & 0xFF)) * xv.x
+                  + static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFF)) * xv.y
+                  + static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFF)) * xv.z
+                  + static_cast<float>(static_cast<int8_t>(packed >> 24)) * xv.w);
+        __syncthreads();
+    }
+    acc = bpr_reduce_sum(acc, red);
+    if (tid == 0) {
+        if (epilogue == 1) {
+            const float t = acc * escale;
+            y[r] = t / (1.0f + expf(-t));
+        } else if (epilogue == 2) {
+            y[r] = 2.0f / (1.0f + expf(-(acc * escale)));
+        } else {
+            y[r] = acc;
+        }
+    }
+}
+
+
+// --- MoE swiglu v5 (kernel-rewrite): cp.async staged block-per-row dots ------
+// One block (256 threads) per (pick, row). Gate/up weights are staged
+// through shared memory in 1024-element chunks (double buffered) with the
+// activation chunk; moe_chunk4 reads from shared.
+template<int ABYTES>
+static __device__ __forceinline__ void moe_cp_stage(uint8_t* dst, const uint8_t* src,
+                                                    int tid, int cbytes) {
+    const int lanes = cbytes / ABYTES;
+    if (tid < lanes) {
+        if (ABYTES == 16) __pipeline_memcpy_async(dst + tid * 16, src + tid * 16, 16);
+        else __pipeline_memcpy_async(dst + tid * 8, src + tid * 8, 8);
+    }
+    __pipeline_commit();
+}
+
+template<int QG, int QU>
+__global__ void __launch_bounds__(256) moe_swiglu_cp_kernel(
+        const uint8_t* arena, size_t slot_bytes, const uint8_t* table,
+        const uint32_t* indices, const float* x, float* act,
+        int layer, int experts_per_layer, int topk, int hidden, int intermediate) {
+    constexpr int BS_G = (QG == 3) ? 32 : 256;
+    constexpr int BSB_G = (QG == 0) ? 144 : (QG == 1) ? 176 : (QG == 2) ? 210 : 34;
+    constexpr int BS_U = (QU == 3) ? 32 : 256;
+    constexpr int BSB_U = (QU == 0) ? 144 : (QU == 1) ? 176 : (QU == 2) ? 210 : 34;
+    constexpr int CH = 1024;
+    constexpr int CB_G = (CH / BS_G) * BSB_G;
+    constexpr int CB_U = (CH / BS_U) * BSB_U;
+    constexpr int CB_MAX = CB_G > CB_U ? CB_G : CB_U;
+    constexpr int ABYTES = (QG == 2 || QU == 2) ? 8 : 16;
+    __shared__ alignas(16) uint8_t ws[2][CB_MAX];
+    __shared__ alignas(16) float xs[2][CH];
+    __shared__ float red[8];
+    const uint bid = blockIdx.x;
+    const uint pick = bid / static_cast<uint>(intermediate);
+    if (static_cast<int>(pick) >= topk) return;
+    const uint row = bid % static_cast<uint>(intermediate);
+    const int tid = threadIdx.x;
+    const int e = static_cast<int>(indices[pick]);
+    const size_t base = static_cast<size_t>(layer) * experts_per_layer + e;
+    const uint8_t* codes = table + base * 3;
+    const uint8_t* slot = arena + base * slot_bytes;
+    const int gate_len = intermediate * moe_row_bytes(codes[0], hidden);
+    const uint8_t* gate_row = slot + static_cast<size_t>(row) * moe_row_bytes(codes[0], hidden);
+    const uint8_t* up_row = slot + gate_len + static_cast<size_t>(row) * moe_row_bytes(codes[1], hidden);
+    const int chunks = hidden / CH;
+    float dg = 0.0f, du = 0.0f;
+    // Gate pass.
+    *reinterpret_cast<float4*>(xs[0] + tid * 4) =
+        *reinterpret_cast<const float4*>(x + tid * 4);
+    moe_cp_stage<ABYTES>(ws[0], gate_row, tid, CB_G);
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int buf = chunk & 1;
+        if (chunk + 1 < chunks) {
+            *reinterpret_cast<float4*>(xs[buf ^ 1] + tid * 4) =
+                *reinterpret_cast<const float4*>(x + (chunk + 1) * CH + tid * 4);
+            moe_cp_stage<ABYTES>(ws[buf ^ 1], gate_row + (chunk + 1) * CB_G, tid, CB_G);
+            __pipeline_wait_prior(1);
+        } else {
+            __pipeline_wait_prior(0);
+        }
+        __syncthreads();
+        {
+            const uint j = static_cast<uint>(tid * 4);
+            dg += moe_chunk4<QG>(ws[buf] + (j / BS_G) * BSB_G, j % BS_G,
+                                 *reinterpret_cast<const float4*>(xs[buf] + tid * 4));
+        }
+        __syncthreads();
+    }
+    // Up pass.
+    *reinterpret_cast<float4*>(xs[0] + tid * 4) =
+        *reinterpret_cast<const float4*>(x + tid * 4);
+    moe_cp_stage<ABYTES>(ws[0], up_row, tid, CB_U);
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int buf = chunk & 1;
+        if (chunk + 1 < chunks) {
+            *reinterpret_cast<float4*>(xs[buf ^ 1] + tid * 4) =
+                *reinterpret_cast<const float4*>(x + (chunk + 1) * CH + tid * 4);
+            moe_cp_stage<ABYTES>(ws[buf ^ 1], up_row + (chunk + 1) * CB_U, tid, CB_U);
+            __pipeline_wait_prior(1);
+        } else {
+            __pipeline_wait_prior(0);
+        }
+        __syncthreads();
+        {
+            const uint j = static_cast<uint>(tid * 4);
+            du += moe_chunk4<QU>(ws[buf] + (j / BS_U) * BSB_U, j % BS_U,
+                                 *reinterpret_cast<const float4*>(xs[buf] + tid * 4));
+        }
+        __syncthreads();
+    }
+    dg = bpr_reduce_sum(dg, red);
+    du = bpr_reduce_sum(du, red);
+    if (tid == 0) act[pick * intermediate + row] = silu_f(dg) * du;
+}
+
+template<int QG, int QU>
+static int launch_moe_swiglu_cp_t(void* arena, size_t slot_bytes, const void* table,
+                                  const void* indices, const float* x, float* act,
+                                  int layer, int epl, int topk, int hidden, int intermediate,
+                                  cudaStream_t stream) {
+    moe_swiglu_cp_kernel<QG, QU><<<static_cast<uint>(topk * intermediate), 256, 0, stream>>>(
+        static_cast<const uint8_t*>(arena), slot_bytes,
+        static_cast<const uint8_t*>(table), static_cast<const uint32_t*>(indices),
+        x, act, layer, epl, topk, hidden, intermediate);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mmh3_cuda_moe_swiglu_cp(void* arena, size_t slot_bytes, const void* table,
+                                       const void* indices, const float* x, float* act,
+                                       int layer, int experts_per_layer, int topk,
+                                       int hidden, int intermediate, int gate_code, int up_code,
+                                       cudaStream_t stream) {
+    if (topk <= 0 || hidden <= 0 || intermediate <= 0 || hidden % 1024 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    // GGUF expert matrices share one quant type per (layer, matrix); the
+    // host passes that layer's gate/up codes (the kernel still reads
+    // per-expert codes from the device table for row lengths).
+    if (gate_code < 0 || gate_code > 3 || up_code < 0 || up_code > 3) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int key = gate_code * 4 + up_code;
+
+    switch (key) {
+        case 0: return launch_moe_swiglu_cp_t<0,0>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 1: return launch_moe_swiglu_cp_t<0,1>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 2: return launch_moe_swiglu_cp_t<0,2>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 3: return launch_moe_swiglu_cp_t<0,3>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 4: return launch_moe_swiglu_cp_t<1,0>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 5: return launch_moe_swiglu_cp_t<1,1>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 6: return launch_moe_swiglu_cp_t<1,2>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 7: return launch_moe_swiglu_cp_t<1,3>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 8: return launch_moe_swiglu_cp_t<2,0>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 9: return launch_moe_swiglu_cp_t<2,1>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 10: return launch_moe_swiglu_cp_t<2,2>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 11: return launch_moe_swiglu_cp_t<2,3>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 12: return launch_moe_swiglu_cp_t<3,0>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 13: return launch_moe_swiglu_cp_t<3,1>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        case 14: return launch_moe_swiglu_cp_t<3,2>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+        default: return launch_moe_swiglu_cp_t<3,3>(arena, slot_bytes, table, indices, x, act, layer, experts_per_layer, topk, hidden, intermediate, stream);
+    }
+}
+

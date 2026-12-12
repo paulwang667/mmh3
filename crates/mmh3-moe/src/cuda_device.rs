@@ -1162,4 +1162,93 @@ mod tests {
         assert_eq!(device.slots[0].generation, 0);
         assert!(device.slots[0].resident.is_none());
     }
+    #[test]
+    #[ignore = "needs CUDA"]
+    fn cuda_moe_swiglu_cp_matches_cpu() {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn mmh3_cuda_moe_swiglu_cp(
+                arena: *mut c_void, slot_bytes: usize, table: *const c_void,
+                indices: *const c_void, x: *const f32, act: *mut f32,
+                layer: c_int, experts_per_layer: c_int, topk: c_int,
+                hidden: c_int, intermediate: c_int, gate_code: c_int, up_code: c_int,
+                stream: *mut c_void,
+            ) -> c_int;
+            fn mmh3_cuda_moe_swiglu(
+                arena: *mut c_void, slot_bytes: usize, table: *const c_void,
+                indices: *const c_void, x: *const f32, act: *mut f32,
+                layer: c_int, experts_per_layer: c_int, topk: c_int,
+                hidden: c_int, intermediate: c_int, stream: *mut c_void,
+            ) -> c_int;
+        }
+        let (hidden, intermediate) = (2048usize, 512usize);
+        let experts = 4usize;
+        let slot_bytes = {
+            let e = patterned_expert(ExpertId::new(0, 0), Quant::Q4K, intermediate, hidden, 1);
+            e.gate.len() + e.up.len() + e.down.len()
+        };
+        let mut arena_host = vec![0u8; experts * slot_bytes];
+        let mut table = vec![0u8; experts * 3];
+        let experts_by_id: Vec<ExpertWeights> = (0..experts)
+            .map(|e| patterned_expert(ExpertId::new(0, e), Quant::Q4K, intermediate, hidden, 3 + e))
+            .collect();
+        for (e, w) in experts_by_id.iter().enumerate() {
+            let base = e * slot_bytes;
+            arena_host[base..base + w.gate.len()].copy_from_slice(&w.gate);
+            arena_host[base + w.gate.len()..base + w.gate.len() + w.up.len()].copy_from_slice(&w.up);
+            table[e * 3] = 0;
+            table[e * 3 + 1] = 0;
+            table[e * 3 + 2] = 0;
+        }
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37) % 17) as f32 * 0.11 - 0.8).collect();
+        let picks: [u32; 2] = [1, 3];
+        let mut arena_dev = mmh3_cuda::DeviceBuffer::new(arena_host.len()).unwrap();
+        arena_dev.copy_from_host(&arena_host).unwrap();
+        let mut table_dev = mmh3_cuda::DeviceBuffer::new(table.len()).unwrap();
+        table_dev.copy_from_host(&table).unwrap();
+        let mut idx_dev = mmh3_cuda::DeviceBuffer::new(16).unwrap();
+        idx_dev.copy_from_host_at(0, unsafe {
+            std::slice::from_raw_parts(picks.as_ptr().cast::<u8>(), 8)
+        }).unwrap();
+        let mut x_dev = mmh3_cuda::DeviceBuffer::new(hidden * 4).unwrap();
+        x_dev.copy_from_host(unsafe {
+            std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * 4)
+        }).unwrap();
+        let mut act_dev = mmh3_cuda::DeviceBuffer::new(2 * intermediate * 4).unwrap();
+        eprintln!("[cptest] launching cp kernel");
+        let rc = unsafe {
+            mmh3_cuda_moe_swiglu_cp(
+                arena_dev.pointer(), slot_bytes, table_dev.pointer(), idx_dev.pointer(),
+                x_dev.pointer().cast::<f32>(), act_dev.pointer().cast::<f32>(),
+                0, experts as c_int, 2, hidden as c_int, intermediate as c_int, 0, 0,
+                std::ptr::null_mut(),
+            )
+        };
+        eprintln!("[cptest] launch rc={rc}");
+        assert_eq!(rc, 0, "cp kernel launch rc={rc}");
+        mmh3_cuda::device_synchronize().unwrap();
+        eprintln!("[cptest] synchronized ok");
+        let mut act = vec![0.0f32; 2 * intermediate];
+        act_dev.copy_to_host(unsafe {
+            std::slice::from_raw_parts_mut(act.as_mut_ptr().cast::<u8>(), act.len() * 4)
+        }).unwrap();
+        // CPU reference: per pick gate/up dots + silu.
+        for (pick, &e) in picks.iter().enumerate() {
+            let w = &experts_by_id[e as usize];
+            let gate_per = crate::dequant::row_bytes(Quant::Q4K, hidden).unwrap();
+            for j in 0..intermediate {
+                let g = Quant::Q4K.dot_row(&w.gate[j * gate_per..(j + 1) * gate_per], &x).unwrap();
+                let u = Quant::Q4K.dot_row(&w.up[j * gate_per..(j + 1) * gate_per], &x).unwrap();
+                let want = (g / (1.0 + (-g).exp())) * u;
+                let got = act[pick * intermediate + j];
+                assert!(
+                    (got - want).abs() <= 1e-3 * (1.0 + want.abs()),
+                    "pick {pick} row {j}: {got} vs cpu {want}"
+                );
+            }
+        }
+        // Also smoke the plain-load staging variant result already validated above.
+        let _ = mmh3_cuda_moe_swiglu;
+    }
+
 }

@@ -62,6 +62,7 @@ unsafe extern "C" {
     fn mmh3_cuda_indexer_scores(q: *const f32, pooled: *const f32, scores: *mut f32, groups: c_int, heads: c_int, dim: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_router_topk(logits: *const f32, out_buf: *mut c_void, experts: c_int, topk: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_moe_swiglu(arena: *mut c_void, slot_bytes: usize, table: *const c_void, indices: *const c_void, x: *const f32, act: *mut f32, layer: c_int, experts_per_layer: c_int, topk: c_int, hidden: c_int, intermediate: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_moe_swiglu_cp(arena: *mut c_void, slot_bytes: usize, table: *const c_void, indices: *const c_void, x: *const f32, act: *mut f32, layer: c_int, experts_per_layer: c_int, topk: c_int, hidden: c_int, intermediate: c_int, gate_code: c_int, up_code: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_q8_0_matvec_epi(w: *const u8, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, epilogue: c_int, escale: f32, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_f32_matvec_sigmoid(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_f32_matvec_gbeta(w: *const f32, x: *const f32, y: *mut f32, exp_a: *const f32, dt_bias: *const f32, rows: c_int, cols: c_int, stream: *mut c_void) -> c_int;
@@ -266,6 +267,8 @@ pub struct CudaResModel {
     /// Per-expert quant codes [layer][expert][gate|up|down] for the batched
     /// MoE kernels; None disables them (per-pick launches instead).
     quant_table: Option<DeviceBuffer>,
+    /// Per-layer (gate, up) quant codes on the host (for CP dispatch).
+    quant_codes: Option<Vec<[i32; 2]>>,
     head_norm: DeviceBuffer,
     head_down: UpMat,
     head_up: UpMat,
@@ -346,15 +349,23 @@ impl CudaResModel {
                     }
                 }
             }
+            let host_codes: Vec<[i32; 2]> = (0..cfg.layers)
+                .map(|il| [codes[(il * cfg.experts) * 3] as i32, codes[(il * cfg.experts) * 3 + 1] as i32])
+                .collect();
             let mut buf = DeviceBuffer::new(codes.len()).ok()?;
             buf.copy_from_host(&codes).ok()?;
-            Some(buf)
+            Some((buf, host_codes))
         });
+        let (quant_table, quant_codes) = match quant_table {
+            Some((buf, codes)) => (Some(buf), Some(codes)),
+            None => (None, None),
+        };
         if std::env::var_os("MMH3_GRAPH_DEBUG").is_some() {
             eprintln!("[graph] quant_table present: {}", quant_table.is_some());
         }
         Ok(Self {
             quant_table,
+            quant_codes,
             hidden: cfg.hidden,
             hc: cfg.hc_streams,
             eps: cfg.rms_eps,
@@ -1012,12 +1023,35 @@ impl CudaResModel {
             let table = self.quant_table.as_ref().expect("batched checked by caller");
             let indices_ptr = sc.topk_out.pointer();
             let weights_ptr = ptr_at(sc.topk_out.pointer(), 64).cast::<f32>();
-            launch(unsafe {
-                mmh3_cuda_moe_swiglu(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
-                                     mixed_ptr, fptr(&sc.act_moe),
-                                     il as c_int, self.experts as c_int, self.top_k as c_int,
-                                     hidden as c_int, self.expert_intermediate as c_int, sc.stream)
-            })?;
+            if std::env::var_os("MMH3_NO_MOE_CP").is_some() || hidden % 1024 != 0 {
+                launch(unsafe {
+                    mmh3_cuda_moe_swiglu(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
+                                         mixed_ptr, fptr(&sc.act_moe),
+                                         il as c_int, self.experts as c_int, self.top_k as c_int,
+                                         hidden as c_int, self.expert_intermediate as c_int, sc.stream)
+                })?;
+            } else {
+                let [gate_code, up_code] = self.quant_codes.as_ref()
+                    .and_then(|c| c.get(il).copied()).unwrap_or([0, 0]);
+                let cp = launch(unsafe {
+                    mmh3_cuda_moe_swiglu_cp(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
+                                            mixed_ptr, fptr(&sc.act_moe),
+                                            il as c_int, self.experts as c_int, self.top_k as c_int,
+                                            hidden as c_int, self.expert_intermediate as c_int,
+                                            gate_code, up_code, sc.stream)
+                });
+                if let Err(e) = cp {
+                    if std::env::var_os("MMH3_GRAPH_DEBUG").is_some() {
+                        eprintln!("[cp] layer {il} fell back to warp kernel: {e}");
+                    }
+                    launch(unsafe {
+                        mmh3_cuda_moe_swiglu(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
+                                             mixed_ptr, fptr(&sc.act_moe),
+                                             il as c_int, self.experts as c_int, self.top_k as c_int,
+                                             hidden as c_int, self.expert_intermediate as c_int, sc.stream)
+                    })?;
+                }
+            }
             launch(unsafe {
                 mmh3_cuda_moe_down(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
                                    weights_ptr, fptr(&sc.act_moe), fptr(&sc.exp_acc),
