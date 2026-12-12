@@ -208,7 +208,24 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
     // it wins — routed experts (`--device metal`).
 
     let expert_bytes = expert_slot_bytes_for(&set, &cfg);
-    let slots = slots_arg.unwrap_or_else(|| adaptive_slots(expert_bytes));
+    let slots = slots_arg.unwrap_or_else(|| {
+        let mut n = adaptive_slots(expert_bytes);
+        // On CUDA the arena lives in VRAM: size it from free device memory
+        // (capped at the checkpoint's expert count) so a RAM-cached file
+        // streams into a mostly-resident arena without --preload-experts.
+        #[cfg(target_os = "linux")]
+        {
+            let device_arg = get(&args, "device", "");
+            if (device_arg.is_empty() || device_arg == "cuda")
+                && let Ok(free) = mmh3_cuda::free_bytes()
+            {
+                let total_experts = cfg.experts * (cfg.layers + 1);
+                let by_vram = (free * 55 / 100) / expert_bytes.max(1);
+                n = by_vram.clamp(n, total_experts.max(n));
+            }
+        }
+        n
+    });
     eprintln!(
         "expert arena: {slots} slots x {} KiB = {} MiB",
         expert_bytes / 1024,

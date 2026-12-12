@@ -50,6 +50,51 @@ impl Clone for DirectFile {
     }
 }
 
+/// Whether streamed reads should stay in the page cache (RAM-backed
+/// expert store) instead of being dropped after use. On when
+/// `MMH3_CACHE_READS` is set, or automatically on RAM-rich machines
+/// (total RAM >= 64 GiB) where a multi-tens-of-GiB checkpoint fits in
+/// cache with room to spare; `MMH3_NO_CACHE_READS` forces the drop-cache
+/// behaviour for small-memory deployments.
+pub fn cache_reads_enabled() -> bool {
+    if std::env::var_os("MMH3_CACHE_READS").is_some() {
+        return true;
+    }
+    if std::env::var_os("MMH3_NO_CACHE_READS").is_some() {
+        return false;
+    }
+    total_ram_bytes().map_or(false, |ram| ram >= 64 << 30)
+}
+
+fn total_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(name: *const u8, oldp: *mut u8, oldlenp: *mut usize, newp: *mut u8, newlen: usize) -> i32;
+        }
+        let mut value: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: name is NUL-terminated; value/len are valid out params.
+        let rc = unsafe {
+            sysctlbyname(b"hw.memsize\0".as_ptr(), (&mut value) as *mut u64 as *mut u8,
+                         &mut len, std::ptr::null_mut(), 0)
+        };
+        if rc == 0 { return Some(value); }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    return Some(kb * 1024);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl DirectFile {
     /// Opens `path` for direct reads, or, where the file system refuses them, for buffered reads
     /// that drop what they read from the page cache on Linux. On macOS the reads bypass the cache
@@ -61,18 +106,25 @@ impl DirectFile {
         {
             // Ask the kernel not to cache the bytes we read: a streamed checkpoint should not
             // occupy the page cache alongside the device's copy of the weights.
+            // MMH3_CACHE_READS opts out (RAM-rich machines keep the file resident).
             // SAFETY: a valid descriptor and a harmless flag with no variadic arguments.
-            unsafe {
-                fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+            if !cache_reads_enabled() {
+                unsafe {
+                    fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+                }
             }
         }
         #[cfg(target_os = "linux")]
         {
             // Linux direct I/O is opened with O_DIRECT by the caller that needs it; here we only
             // hint that pages read from this file can be dropped once consumed.
+            // MMH3_CACHE_READS opts out: on a machine with RAM to spare the
+            // page cache becomes the expert store (reads hit RAM, not SSD).
             // SAFETY: a valid descriptor and a fixed advice value.
-            unsafe {
-                posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+            if !cache_reads_enabled() {
+                unsafe {
+                    posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+                }
             }
         }
         Ok(DirectFile {
