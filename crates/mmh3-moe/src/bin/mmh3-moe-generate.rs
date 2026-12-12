@@ -35,7 +35,7 @@ fn args() -> HashMap<String, String> {
     let mut iter = std::env::args().skip(1);
     while let Some(argument) = iter.next() {
         if let Some(value) = argument.strip_prefix("--") {
-            if ["no-chat", "no-lookahead", "resident", "no-resident", "full-draft-vocab", "preload-experts", "dense-gpu"].contains(&value) {
+            if ["no-chat", "no-lookahead", "resident", "no-resident", "full-draft-vocab", "preload-experts", "dense-gpu", "resident-mtp"].contains(&value) {
                 result.insert(value.to_owned(), String::new());
             } else if let Some(next) = iter.next() {
                 result.insert(value.to_owned(), next);
@@ -373,12 +373,12 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
         "crf" => generate_with_cache(
             &set, expert_device, mmh3_moe::cache::CrfCache::with_params(slots, slots / 4, halflife),
             make_predictor(), &model, gpu_model_holder.as_ref(), &cfg, &tokenizer, &options,
-            mtp_draft.as_mut(), draft_depth, resident_device, readers, args.contains_key("preload-experts"), args.contains_key("resident"),
+            mtp_draft.as_mut(), draft_depth, resident_device, readers, args.contains_key("preload-experts"), args.contains_key("resident"), args.contains_key("resident-mtp"),
         ),
         "lru" => generate_with_cache(
             &set, expert_device, LruCache::new(slots),
             make_predictor(), &model, gpu_model_holder.as_ref(), &cfg, &tokenizer, &options,
-            mtp_draft.as_mut(), draft_depth, resident_device, readers, args.contains_key("preload-experts"), args.contains_key("resident"),
+            mtp_draft.as_mut(), draft_depth, resident_device, readers, args.contains_key("preload-experts"), args.contains_key("resident"), args.contains_key("resident-mtp"),
         ),
         other => {
             eprintln!("unknown cache '{other}' (expected crf or lru)");
@@ -531,6 +531,7 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     readers: usize,
     preload: bool,
     _cuda_resident: bool,
+    resident_mtp: bool,
 ) {
     let mut stream = ExpertStream::from_split(set, device, cache, predictor)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -538,7 +539,7 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     // with compute instead of serializing on the generation thread.
     stream.enable_async_reader(set.clone(), readers);
     let mut experts = mmh3_moe::qwen4_model::Qwen4ExpertStream::new(stream, cfg);
-    if preload {
+    if preload || resident_mtp {
         let started = std::time::Instant::now();
         let n = experts.stream_mut().preload_all()
             .unwrap_or_else(|error| panic!("expert preload failed: {error}"));
@@ -548,7 +549,11 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     if _cuda_resident {
         let res = mmh3_moe::cuda_resident::CudaResModel::from_model(model, Some(&**set))
             .unwrap_or_else(|error| panic!("CUDA resident upload failed: {error}"));
-        let output = mmh3_moe::cuda_resident::generate(model, &res, experts, tokenizer, options, preload)
+        let output = if resident_mtp {
+            mmh3_moe::cuda_resident::generate_mtp(model, &res, experts, tokenizer, options, true, draft_depth)
+        } else {
+            mmh3_moe::cuda_resident::generate(model, &res, experts, tokenizer, options, preload)
+        }
             .unwrap_or_else(|error| panic!("{error}"));
         print!("{output}");
         return;

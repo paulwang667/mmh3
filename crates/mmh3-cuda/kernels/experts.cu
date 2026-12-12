@@ -1365,3 +1365,171 @@ extern "C" int mmh3_cuda_q8_0_swiglu(const uint8_t* gate, const uint8_t* up,
     q8_0_swiglu_dual_kernel<<<grid, 256, 0, stream>>>(gate, up, x, act, rows, cols);
     return static_cast<int>(cudaGetLastError());
 }
+
+// --- Batched matvec (MTP verify: R activation rows, weights read once) -------
+__global__ void q8_0_matmat_kernel(const uint8_t* w, const float* xs, float* ys,
+                                   int rows, int cols, int R, int epilogue, float escale) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+    const uint blocks = static_cast<uint>(cols) / 32;
+    const uint8_t* row = w + static_cast<size_t>(r) * blocks * 34;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i0 = tid * 4; i0 < cols; i0 += 1024) {
+        const uint8_t* blk = row + (static_cast<uint>(i0) >> 5) * 34;
+        const float d = qk_half(blk);
+        uint32_t packed;
+        __builtin_memcpy(&packed, blk + 2 + (i0 & 31), 4);
+        const float q0 = static_cast<float>(static_cast<int8_t>(packed & 0xFF));
+        const float q1 = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFF));
+        const float q2 = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFF));
+        const float q3 = static_cast<float>(static_cast<int8_t>(packed >> 24));
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < R) {
+                const float4 xv = *reinterpret_cast<const float4*>(xs + static_cast<size_t>(t) * cols + i0);
+                acc[t] += d * (q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t >= R) break;
+        const float a = bpr_reduce_sum(acc[t], red);
+        if (tid == 0) {
+            float* yp = ys + static_cast<size_t>(t) * rows + r;
+            if (epilogue == 1) {
+                const float v = a * escale;
+                *yp = v / (1.0f + expf(-v));
+            } else if (epilogue == 2) {
+                *yp = 2.0f / (1.0f + expf(-(a * escale)));
+            } else {
+                *yp = a;
+            }
+        }
+    }
+}
+
+extern "C" int mmh3_cuda_q8_0_matmat(const uint8_t* w, const float* xs, float* ys,
+                                     int rows, int cols, int R, int epilogue, float escale,
+                                     cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 32 != 0 || R <= 0 || R > 4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    q8_0_matmat_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+        w, xs, ys, rows, cols, R, epilogue, escale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void f32_matmat_kernel(const float* w, const float* xs, float* ys,
+                                  const float* expA, const float* dtBias,
+                                  int rows, int cols, int R, int epilogue) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+    const float* row = w + static_cast<size_t>(r) * cols;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i0 = tid * 4; i0 < cols; i0 += 1024) {
+        const float4 wv = *reinterpret_cast<const float4*>(row + i0);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < R) {
+                const float4 xv = *reinterpret_cast<const float4*>(xs + static_cast<size_t>(t) * cols + i0);
+                acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t >= R) break;
+        const float a = bpr_reduce_sum(acc[t], red);
+        if (tid == 0) {
+            float* yp = ys + static_cast<size_t>(t) * rows + r;
+            if (epilogue == 1) {
+                *yp = 1.0f / (1.0f + expf(-a));
+            } else if (epilogue == 2) {
+                const float av = a + dtBias[r];
+                const float sp = (av > 20.0f) ? av : log1pf(expf(av));
+                *yp = expA[r] * sp;
+            } else {
+                *yp = a;
+            }
+        }
+    }
+}
+
+extern "C" int mmh3_cuda_f32_matmat(const float* w, const float* xs, float* ys,
+                                    const float* expA, const float* dtBias,
+                                    int rows, int cols, int R, int epilogue,
+                                    cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 4 != 0 || R <= 0 || R > 4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    f32_matmat_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+        w, xs, ys, expA, dtBias, rows, cols, R, epilogue);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Q6_K batched matvec (lm_head in verify): warp per row, weight values for
+// a 4-element chunk extracted once, applied to all R activations.
+__global__ void q6k_matmat_kernel(const uint8_t* w, const float* xs, float* ys,
+                                  int rows, int cols, int R) {
+    const uint lane = threadIdx.x % 32;
+    const uint warp = threadIdx.x / 32;
+    const uint r = blockIdx.x * 8 + warp;
+    if (static_cast<int>(r) >= rows) return;
+    const uint blocks = static_cast<uint>(cols) / 256;
+    const uint8_t* row = w + static_cast<size_t>(r) * blocks * 210;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i0 = static_cast<int>(lane) * 4; i0 < cols; i0 += 128) {
+        const uint b = static_cast<uint>(i0) >> 8;
+        const uint j = static_cast<uint>(i0) & 255;
+        const uint half = j >> 7;
+        const uint jj = j & 127;
+        const uint quad = jj >> 5;
+        const uint l32 = jj & 31;
+        const uint8_t* blk = row + b * 210;
+        const float d = qk_half(blk + 208);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+        const float scale = d * static_cast<float>(sc[(l32 >> 4) + 2 * quad]);
+        uint32_t qlpacked, qhpacked;
+        __builtin_memcpy(&qlpacked, blk + half * 64 + (quad % 2) * 32 + l32, 4);
+        __builtin_memcpy(&qhpacked, blk + 128 + half * 32 + l32, 4);
+        const uint shift = 2 * quad;
+        float wv[4];
+        #pragma unroll
+        for (uint k = 0; k < 4; ++k) {
+            const uint8_t byte = static_cast<uint8_t>((qlpacked >> (8 * k)) & 0xFF);
+            const uint8_t qhb = static_cast<uint8_t>((qhpacked >> (8 * k)) & 0xFF);
+            const uint lo4 = (quad < 2) ? (byte & 0xF) : (byte >> 4);
+            const int q = static_cast<int>(static_cast<int8_t>(
+                lo4 | (((qhb >> shift) & 3) << 4))) - 32;
+            wv[k] = scale * static_cast<float>(q);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < R) {
+                const float4 xv = *reinterpret_cast<const float4*>(xs + static_cast<size_t>(t) * cols + i0);
+                acc[t] += wv[0] * xv.x + wv[1] * xv.y + wv[2] * xv.z + wv[3] * xv.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t >= R) break;
+        const float a = warp_reduce_sum(acc[t]);
+        if (lane == 0) ys[static_cast<size_t>(t) * rows + r] = a;
+    }
+}
+
+extern "C" int mmh3_cuda_q6k_matmat(const uint8_t* w, const float* xs, float* ys,
+                                    int rows, int cols, int R, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 256 != 0 || R <= 0 || R > 4) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    dim3 grid(static_cast<uint>((rows + 7) / 8));
+    q6k_matmat_kernel<<<grid, 256, 0, stream>>>(w, xs, ys, rows, cols, R);
+    return static_cast<int>(cudaGetLastError());
+}

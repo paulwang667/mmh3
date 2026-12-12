@@ -1023,15 +1023,17 @@ extern "C" int mmh3_cuda_expand_qkv_par(const float* x, float* q, float* k, floa
 // Fused gated mean: y[j] = mean_s( normed[s,j] * sigmoid(gate[s,j]) ).
 // Replaces mul_sigmoid + hc_mean (same summation order as both kernels).
 __global__ void hc_mean_sigmoid_kernel(const float* normed, const float* gate,
-                                       float* y, int hidden, int hc) {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= hidden) return;
+                                       float* y, int hidden, int hc, int tokens) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * hidden) return;
+    const int t = i / hidden;
+    const int j = i % hidden;
     float sum = 0.0f;
     for (int s = 0; s < hc; ++s) {
-        const int off = s * hidden + j;
+        const int off = (t * hc + s) * hidden + j;
         sum += normed[off] * sigmoid_f(gate[off]);
     }
-    y[j] = sum / static_cast<float>(hc);
+    y[t * hidden + j] = sum / static_cast<float>(hc);
 }
 
 extern "C" int mmh3_cuda_hc_mean_sigmoid(const float* normed, const float* gate,
@@ -1039,7 +1041,16 @@ extern "C" int mmh3_cuda_hc_mean_sigmoid(const float* normed, const float* gate,
                                          cudaStream_t stream) {
     if (hidden <= 0 || hc <= 0) return static_cast<int>(cudaErrorInvalidValue);
     dim3 grid(static_cast<uint>((hidden + 255) / 256));
-    hc_mean_sigmoid_kernel<<<grid, 256, 0, stream>>>(normed, gate, y, hidden, hc);
+    hc_mean_sigmoid_kernel<<<grid, 256, 0, stream>>>(normed, gate, y, hidden, hc, 1);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mmh3_cuda_hc_mean_sigmoid_tok(const float* normed, const float* gate,
+                                             float* y, int hidden, int hc, int tokens,
+                                             cudaStream_t stream) {
+    if (hidden <= 0 || hc <= 0 || tokens <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((tokens * hidden + 255) / 256));
+    hc_mean_sigmoid_kernel<<<grid, 256, 0, stream>>>(normed, gate, y, hidden, hc, tokens);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -1051,9 +1062,13 @@ __global__ void hc_combine_norm_kernel(float* wide, const float* out,
                                        const float* inject, const float* gamma,
                                        float* normed, int hidden, int hc, float eps) {
     __shared__ float red[8];
-    const int s = blockIdx.x;
+    const int t = blockIdx.x / hc;
+    const int s = blockIdx.x % hc;
     const int tid = threadIdx.x;
-    if (s >= hc) return;
+    wide += static_cast<size_t>(t) * hc * hidden;
+    out += static_cast<size_t>(t) * hidden;
+    inject += static_cast<size_t>(t) * hc;
+    normed += static_cast<size_t>(t) * hc * hidden;
     float* wrow = wide + static_cast<size_t>(s) * hidden;
     const float inj = inject[s];
     float ss = 0.0f;
@@ -1087,5 +1102,239 @@ extern "C" int mmh3_cuda_hc_combine_norm(float* wide, const float* out,
     }
     hc_combine_norm_kernel<<<static_cast<uint>(hc), 256, 0, stream>>>(
         wide, out, inject, gamma, normed, hidden, hc, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mmh3_cuda_hc_combine_norm_tok(float* wide, const float* out,
+                                             const float* inject, const float* gamma,
+                                             float* normed, int hidden, int hc, int tokens,
+                                             float eps, cudaStream_t stream) {
+    if (hidden <= 0 || hc <= 0 || hidden % 4 != 0 || tokens <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    hc_combine_norm_kernel<<<static_cast<uint>(hc * tokens), 256, 0, stream>>>(
+        wide, out, inject, gamma, normed, hidden, hc, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// --- Batched-verify helpers ----------------------------------------------------
+// RoPE over R*heads rows where row r belongs to token (r/heads) at sequence
+// position base_pos + token.
+__global__ void rope_partial_seq_kernel(float* x, int rows, int heads, int dim,
+                                        int rot_dim, float log_theta, int base_pos) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int position = base_pos + (heads > 0 ? r / heads : 0);
+    float* xr = x + static_cast<size_t>(r) * dim;
+    const int half = rot_dim / 2;
+    for (int i = 0; i < half; ++i) {
+        const float freq = expf(-log_theta * (2.0f * static_cast<float>(i) / static_cast<float>(rot_dim)));
+        const float angle = static_cast<float>(position) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const float a = xr[i];
+        const float b = xr[i + half];
+        xr[i] = a * c - b * s;
+        xr[i + half] = a * s + b * c;
+    }
+}
+
+extern "C" int mmh3_cuda_rope_partial_seq(float* x, int rows, int heads, int dim,
+                                          int rot_dim, float theta, int base_pos,
+                                          cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0 || rot_dim <= 0 || rot_dim % 2 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    dim3 grid(static_cast<uint>((rows + 255) / 256));
+    rope_partial_seq_kernel<<<grid, 256, 0, stream>>>(
+        x, rows, heads, dim, rot_dim, logf(theta), base_pos);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// dst[(base_pos+t)*dst_stride + i] = src[t*src_stride + i] for t in [0,R).
+__global__ void copy_at_seq_kernel(const float* src, int src_stride, float* dst,
+                                   int dst_stride, int base_pos, int n, int R) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= R * n) return;
+    const int t = idx / n;
+    const int i = idx % n;
+    dst[static_cast<size_t>(base_pos + t) * dst_stride + i] =
+        src[static_cast<size_t>(t) * src_stride + i];
+}
+
+extern "C" int mmh3_cuda_copy_at_seq(const float* src, int src_stride, float* dst,
+                                     int dst_stride, int base_pos, int n, int R,
+                                     cudaStream_t stream) {
+    if (n <= 0 || R <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((R * n + 255) / 256));
+    copy_at_seq_kernel<<<grid, 256, 0, stream>>>(
+        src, src_stride, dst, dst_stride, base_pos, n, R);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// wide[t, s, j] = emb[t, j] for all streams s.
+__global__ void embed_broadcast_batch_kernel(const float* emb, float* wide,
+                                             int streams, int hidden, int R) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R * streams * hidden) return;
+    const int t = i / (streams * hidden);
+    const int j = i % hidden;
+    wide[i] = emb[static_cast<size_t>(t) * hidden + j];
+}
+
+extern "C" int mmh3_cuda_embed_broadcast_batch(const float* emb, float* wide,
+                                               int streams, int hidden, int R,
+                                               cudaStream_t stream) {
+    if (streams <= 0 || hidden <= 0 || R <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((R * streams * hidden + 255) / 256));
+    embed_broadcast_batch_kernel<<<grid, 256, 0, stream>>>(emb, wide, streams, hidden, R);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// RMSNormGated with z rows strided by token (z for token t, head h lives at
+// z + t*z_stride + h*cols); x/y are contiguous R*heads rows.
+__global__ void rms_gate_strided_kernel(const float* x, const float* gamma,
+                                        const float* z, int z_stride,
+                                        float* y, int rows, int heads, int cols,
+                                        float eps) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + static_cast<size_t>(r) * cols;
+    const float* zr = z + static_cast<size_t>(r / heads) * z_stride
+                    + static_cast<size_t>(r % heads) * cols;
+    float* yr = y + static_cast<size_t>(r) * cols;
+    float ss = 0.0f;
+    for (int i = tid; i < cols; i += 256) ss += xr[i] * xr[i];
+    ss = block_reduce_sum(ss, red);
+    const float scale = rsqrtf(ss / static_cast<float>(cols) + eps);
+    for (int i = tid; i < cols; i += 256) {
+        yr[i] = xr[i] * scale * gamma[i] * sigmoid_f(zr[i]);
+    }
+}
+
+extern "C" int mmh3_cuda_rms_gate_strided(const float* x, const float* gamma,
+                                          const float* z, int z_stride,
+                                          float* y, int rows, int heads, int cols,
+                                          float eps, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || heads <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    rms_gate_strided_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+        x, gamma, z, z_stride, y, rows, heads, cols, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Batched SDPA: block per (token, head); fixed 16384 stride per (token,head)
+// segment in both indices (u32) and probs scratch.
+__global__ void sdpa_batch_kernel(const float* q, const float* kcache, const float* vcache,
+                                  const uint32_t* indices, float* probs, float* out,
+                                  const uint32_t* counts_ptr,
+                                  int heads, int kv_heads, int dim, int R, float scale) {
+    constexpr int CAP = 16384;
+    __shared__ float red[8];
+    const int t = blockIdx.x / heads;
+    const int h = blockIdx.x % heads;
+    const int tid = threadIdx.x;
+    const int count = static_cast<int>(counts_ptr[t]);
+    if (t >= R || count <= 0) return;
+    const int kv = h / (heads / kv_heads);
+    const int dimkv = kv_heads * dim;
+    const float* qh = q + static_cast<size_t>(t * heads + h) * dim;
+    const uint32_t* idx = indices + static_cast<size_t>(t) * CAP;
+    float* pr = probs + static_cast<size_t>(t * heads + h) * CAP;
+    for (int p = 0; p < count; ++p) {
+        const float* kr = kcache + static_cast<size_t>(idx[p]) * dimkv + kv * dim;
+        float partial = 0.0f;
+        for (int j = tid; j < dim; j += 256) partial += qh[j] * kr[j];
+        partial = block_reduce_sum(partial, red);
+        if (tid == 0) pr[p] = partial * scale;
+        __syncthreads();
+    }
+    float my_max = -INFINITY;
+    for (int p = tid; p < count; p += 256) my_max = fmaxf(my_max, pr[p]);
+    const float mx = block_reduce_max(my_max, red);
+    float my_sum = 0.0f;
+    for (int p = tid; p < count; p += 256) {
+        const float e = (pr[p] == -INFINITY) ? 0.0f : expf(pr[p] - mx);
+        pr[p] = e;
+        my_sum += e;
+    }
+    const float sum = block_reduce_sum(my_sum, red);
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (int p = tid; p < count; p += 256) pr[p] *= inv;
+    __syncthreads();
+    for (int j = tid; j < dim; j += 256) {
+        float acc = 0.0f;
+        for (int p = 0; p < count; ++p) {
+            acc += pr[p] * vcache[static_cast<size_t>(idx[p]) * dimkv + kv * dim + j];
+        }
+        out[static_cast<size_t>(t * heads + h) * dim + j] = acc;
+    }
+}
+
+extern "C" int mmh3_cuda_sdpa_batch(const float* q, const float* kcache, const float* vcache,
+                                    const uint32_t* indices, float* probs, float* out,
+                                    const uint32_t* counts_ptr,
+                                    int heads, int kv_heads, int dim, int R, float scale,
+                                    cudaStream_t stream) {
+    if (heads <= 0 || kv_heads <= 0 || dim <= 0 || R <= 0 || R > 4 || heads % kv_heads != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    sdpa_batch_kernel<<<static_cast<uint>(R * heads), 256, 0, stream>>>(
+        q, kcache, vcache, indices, probs, out, counts_ptr, heads, kv_heads, dim, R, scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Indirect variants (base position read from device params; graph-safe).
+__global__ void rope_partial_seq_ind_kernel(float* x, int rows, int heads, int dim,
+                                            int rot_dim, float log_theta,
+                                            const uint32_t* base_ptr) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int position = static_cast<int>(*base_ptr) + (heads > 0 ? r / heads : 0);
+    float* xr = x + static_cast<size_t>(r) * dim;
+    const int half = rot_dim / 2;
+    for (int i = 0; i < half; ++i) {
+        const float freq = expf(-log_theta * (2.0f * static_cast<float>(i) / static_cast<float>(rot_dim)));
+        const float angle = static_cast<float>(position) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const float a = xr[i];
+        const float b = xr[i + half];
+        xr[i] = a * c - b * s;
+        xr[i + half] = a * s + b * c;
+    }
+}
+
+extern "C" int mmh3_cuda_rope_partial_seq_ind(float* x, int rows, int heads, int dim,
+                                             int rot_dim, float theta,
+                                             const uint32_t* base_ptr,
+                                             cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0 || rot_dim <= 0 || rot_dim % 2 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    dim3 grid(static_cast<uint>((rows + 255) / 256));
+    rope_partial_seq_ind_kernel<<<grid, 256, 0, stream>>>(
+        x, rows, heads, dim, rot_dim, logf(theta), base_ptr);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void copy_at_seq_ind_kernel(const float* src, int src_stride, float* dst,
+                                       int dst_stride, const uint32_t* base_ptr,
+                                       int n, int R) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= R * n) return;
+    const int t = idx / n;
+    const int i = idx % n;
+    dst[static_cast<size_t>(*base_ptr + t) * dst_stride + i] =
+        src[static_cast<size_t>(t) * src_stride + i];
+}
+
+extern "C" int mmh3_cuda_copy_at_seq_ind(const float* src, int src_stride, float* dst,
+                                         int dst_stride, const uint32_t* base_ptr,
+                                         int n, int R, cudaStream_t stream) {
+    if (n <= 0 || R <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((R * n + 255) / 256));
+    copy_at_seq_ind_kernel<<<grid, 256, 0, stream>>>(
+        src, src_stride, dst, dst_stride, base_ptr, n, R);
     return static_cast<int>(cudaGetLastError());
 }
