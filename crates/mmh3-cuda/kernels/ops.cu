@@ -407,7 +407,8 @@ static __device__ __forceinline__ float block_reduce_max(float v, float* shared)
 
 __global__ void sdpa_kernel(const float* q, const float* kcache, const float* vcache,
                             const uint32_t* indices, float* probs, float* out,
-                            int heads, int kv_heads, int dim, int count, float scale) {
+                            int heads, int kv_heads, int dim, const uint32_t* count_ptr, float scale) {
+    const int count = static_cast<int>(*count_ptr);
     __shared__ float red[8];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
@@ -450,13 +451,437 @@ __global__ void sdpa_kernel(const float* q, const float* kcache, const float* vc
 
 extern "C" int mmh3_cuda_sdpa(const float* q, const float* kcache, const float* vcache,
                               const uint32_t* indices, float* probs, float* out,
-                              int heads, int kv_heads, int dim, int count, float scale,
+                              int heads, int kv_heads, int dim, const uint32_t* count_ptr, float scale,
                               cudaStream_t stream) {
-    if (heads <= 0 || kv_heads <= 0 || dim <= 0 || count < 0 || count > 65536) {
+    if (heads <= 0 || kv_heads <= 0 || dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (count == 0) return 0;
     sdpa_kernel<<<static_cast<uint>(heads), 256, 0, stream>>>(
-        q, kcache, vcache, indices, probs, out, heads, kv_heads, dim, count, scale);
+        q, kcache, vcache, indices, probs, out, heads, kv_heads, dim, count_ptr, scale);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Fused elementwise chains used by the HC mix (fewer launches than
+// separate scale/silu/sigmoid/mul kernels).
+__global__ void scale_silu_kernel(const float* x, float* y, int n, float s) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] = silu_f(x[i] * s);
+}
+extern "C" int mmh3_cuda_scale_silu(const float* x, float* y, int n, float s, cudaStream_t stream) {
+    if (n <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((n + 255) / 256));
+    scale_silu_kernel<<<grid, 256, 0, stream>>>(x, y, n, s);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void mul_sigmoid_kernel(const float* a, const float* b, float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] = a[i] * sigmoid_f(b[i]);
+}
+extern "C" int mmh3_cuda_mul_sigmoid(const float* a, const float* b, float* y, int n, cudaStream_t stream) {
+    if (n <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((n + 255) / 256));
+    mul_sigmoid_kernel<<<grid, 256, 0, stream>>>(a, b, y, n);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void scale_2sigmoid_kernel(const float* x, float* y, int n, float s) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] = 2.0f * sigmoid_f(x[i] * s);
+}
+extern "C" int mmh3_cuda_scale_2sigmoid(const float* x, float* y, int n, float s, cudaStream_t stream) {
+    if (n <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((n + 255) / 256));
+    scale_2sigmoid_kernel<<<grid, 256, 0, stream>>>(x, y, n, s);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Block-per-row RMSNorm (replaces the thread-per-row kernel for the small
+// row counts of decode: HC grouped norm has 4 rows of 2048, where one
+// thread per row wastes the whole block).
+__global__ void rms_norm_par_kernel(const float* x, const float* gamma, float* y,
+                                    int cols, int hc, float eps) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + static_cast<size_t>(r) * cols;
+    float* yr = y + static_cast<size_t>(r) * cols;
+    const float* g = gamma + static_cast<size_t>(r % hc) * cols;
+    float ss = 0.0f;
+    for (int i = tid; i < cols; i += 256) ss += xr[i] * xr[i];
+    // block reduce (8 warps)
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        ss += __shfl_down_sync(0xffffffffu, ss, offset);
+    }
+    if ((tid % 32) == 0) red[tid / 32] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? red[tid] : 0.0f;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, offset);
+        }
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / static_cast<float>(cols) + eps);
+    for (int i = tid; i < cols; i += 256) yr[i] = xr[i] * scale * g[i];
+}
+
+extern "C" int mmh3_cuda_rms_norm_par(const float* x, const float* gamma, float* y,
+                                      int rows, int cols, int hc, float eps, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || hc <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    rms_norm_par_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(x, gamma, y, cols, hc, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Block-per-row RMSNormGated (SSM output norm, 32 rows of 128).
+__global__ void rms_gate_par_kernel(const float* x, const float* gamma, const float* z,
+                                    float* y, int cols, float eps) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + static_cast<size_t>(r) * cols;
+    const float* zr = z + static_cast<size_t>(r) * cols;
+    float* yr = y + static_cast<size_t>(r) * cols;
+    float ss = 0.0f;
+    for (int i = tid; i < cols; i += 256) ss += xr[i] * xr[i];
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        ss += __shfl_down_sync(0xffffffffu, ss, offset);
+    }
+    if ((tid % 32) == 0) red[tid / 32] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? red[tid] : 0.0f;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, offset);
+        }
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / static_cast<float>(cols) + eps);
+    for (int i = tid; i < cols; i += 256) {
+        yr[i] = xr[i] * scale * gamma[i] * sigmoid_f(zr[i]);
+    }
+}
+
+extern "C" int mmh3_cuda_rms_gate_par(const float* x, const float* gamma, const float* z,
+                                      float* y, int rows, int cols, float eps, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    rms_gate_par_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(x, gamma, z, y, cols, eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// --- QSA indexer ------------------------------------------------------------
+// Pooled group keys: mean of `ratio` raw keys -> folded RMSNorm -> RoPE at
+// the group's first position. One block (256 threads) per group; only
+// newly completed groups are launched during decode.
+__global__ void indexer_pool_kernel(const float* raw, float* pooled,
+                                    const float* gamma, int start_group,
+                                    int ratio, int dim, int rot_dim,
+                                    float log_theta, float eps) {
+    __shared__ float red[8];
+    __shared__ float vals[256];
+    const int g = start_group + blockIdx.x;
+    const int tid = threadIdx.x;
+    float mean = 0.0f;
+    if (tid < dim) {
+        float s = 0.0f;
+        for (int r = 0; r < ratio; ++r) {
+            s += raw[static_cast<size_t>((g * ratio + r) * dim + tid)] / static_cast<float>(ratio);
+        }
+        mean = s;
+        vals[tid] = mean;
+    }
+    __syncthreads();
+    float ss = (tid < dim) ? mean * mean : 0.0f;
+    ss = block_reduce_sum(ss, red);
+    const float scale = rsqrtf(ss / static_cast<float>(dim) + eps);
+    if (tid < dim) vals[tid] = mean * scale * gamma[tid];
+    __syncthreads();
+    const int half = rot_dim / 2;
+    float* out = pooled + static_cast<size_t>(g) * dim;
+    if (tid < half) {
+        const float freq = expf(-log_theta * (2.0f * static_cast<float>(tid) / static_cast<float>(rot_dim)));
+        const float angle = static_cast<float>(g * ratio) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const float a = vals[tid];
+        const float b = vals[tid + half];
+        out[tid] = a * c - b * s;
+        out[tid + half] = a * s + b * c;
+    } else if (tid >= rot_dim && tid < dim) {
+        out[tid] = vals[tid];
+    }
+}
+
+extern "C" int mmh3_cuda_indexer_pool(const float* raw, float* pooled,
+                                      const float* gamma, int start_group, int groups,
+                                      int ratio, int dim, int rot_dim, float theta,
+                                      float eps, cudaStream_t stream) {
+    if (groups <= 0 || dim <= 0 || dim > 256 || ratio <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    indexer_pool_kernel<<<static_cast<uint>(groups), 256, 0, stream>>>(
+        raw, pooled, gamma, start_group, ratio, dim, rot_dim, logf(theta), eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Per-group indexer scores: sum_h relu(q_h . pooled_g) / sqrt(dim).
+// One block per group.
+__global__ void indexer_scores_kernel(const float* q, const float* pooled,
+                                      float* scores, int heads, int dim) {
+    __shared__ float red[8];
+    __shared__ float acc_s;
+    const int g = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* pg = pooled + static_cast<size_t>(g) * dim;
+    if (tid == 0) acc_s = 0.0f;
+    __syncthreads();
+    for (int h = 0; h < heads; ++h) {
+        const float* qh = q + h * dim;
+        float partial = 0.0f;
+        for (int j = tid; j < dim; j += 256) partial += qh[j] * pg[j];
+        partial = block_reduce_sum(partial, red);
+        if (tid == 0) acc_s += fmaxf(partial, 0.0f);
+        __syncthreads();
+    }
+    if (tid == 0) scores[g] = acc_s / sqrtf(static_cast<float>(dim));
+}
+
+extern "C" int mmh3_cuda_indexer_scores(const float* q, const float* pooled,
+                                        float* scores, int groups, int heads, int dim,
+                                        cudaStream_t stream) {
+    if (groups <= 0 || heads <= 0 || dim <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    indexer_scores_kernel<<<static_cast<uint>(groups), 256, 0, stream>>>(
+        q, pooled, scores, heads, dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Router top-k: one block (256 threads), experts <= 256. Softmax in shared
+// memory, then 8 iterative argmax passes by thread 0 (prob desc, index asc
+// on ties — the same order as the CPU sort). Writes indices (u32) and
+// renormalized weights (f32) packed into one 64-byte output buffer.
+__global__ void router_topk_kernel(const float* logits, uint32_t* idx_out,
+                                   float* w_out, int experts, int topk) {
+    __shared__ float sdata[256];
+    __shared__ float red[8];
+    __shared__ int sel_idx[16];
+    __shared__ float sel_prob[16];
+    const int tid = threadIdx.x;
+    float v = (tid < experts) ? logits[tid] : -INFINITY;
+    sdata[tid] = v;
+    __syncthreads();
+    float mx = v;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, offset));
+    }
+    if ((tid % 32) == 0) red[tid / 32] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float mm = (tid < 8) ? red[tid] : -INFINITY;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            mm = fmaxf(mm, __shfl_down_sync(0xffffffffu, mm, offset));
+        }
+        if (tid == 0) red[0] = mm;
+    }
+    __syncthreads();
+    mx = red[0];
+    float e = (tid < experts) ? expf(v - mx) : 0.0f;
+    sdata[tid] = e;
+    __syncthreads();
+    float sum = e;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if ((tid % 32) == 0) red[tid / 32] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < 8; ++i) total += red[i];
+        const float inv = (total > 0.0f) ? (1.0f / total) : 0.0f;
+        for (int i = 0; i < experts; ++i) sdata[i] *= inv;
+        float top_sum = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            int best = -1;
+            float bestv = -1.0f;
+            for (int i = 0; i < experts; ++i) {
+                if (sdata[i] > bestv) { bestv = sdata[i]; best = i; }
+            }
+            sel_idx[k] = best;
+            sel_prob[k] = bestv;
+            top_sum += bestv;
+            if (best >= 0) sdata[best] = -1.0f;
+        }
+        const float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            idx_out[k] = static_cast<uint32_t>(sel_idx[k] < 0 ? 0 : sel_idx[k]);
+            w_out[k] = sel_prob[k] * inv_top;
+        }
+    }
+}
+
+extern "C" int mmh3_cuda_router_topk(const float* logits, void* out_buf,
+                                     int experts, int topk, cudaStream_t stream) {
+    if (experts <= 0 || experts > 256 || topk <= 0 || topk > 16) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    router_topk_kernel<<<1, 256, 0, stream>>>(
+        logits, static_cast<uint32_t*>(out_buf),
+        reinterpret_cast<float*>(static_cast<uint8_t*>(out_buf) + 64),
+        experts, topk);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Rope with the position read from device memory (graph-replay safe:
+// the host updates the parameter buffer between replays).
+__global__ void rope_partial_ind_kernel(float* x, int rows, int dim, int rot_dim,
+                                        float log_theta, const uint32_t* pos_ptr) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int position = static_cast<int>(*pos_ptr);
+    float* xr = x + static_cast<size_t>(r) * dim;
+    const int half = rot_dim / 2;
+    for (int i = 0; i < half; ++i) {
+        const float freq = expf(-log_theta * (2.0f * static_cast<float>(i) / static_cast<float>(rot_dim)));
+        const float angle = static_cast<float>(position) * freq;
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        const float a = xr[i];
+        const float b = xr[i + half];
+        xr[i] = a * c - b * s;
+        xr[i + half] = a * s + b * c;
+    }
+}
+
+extern "C" int mmh3_cuda_rope_partial_ind(float* x, int rows, int dim, int rot_dim,
+                                          float theta, const uint32_t* pos_ptr,
+                                          cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0 || rot_dim <= 0 || rot_dim % 2 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    dim3 grid(static_cast<uint>((rows + 255) / 256));
+    rope_partial_ind_kernel<<<grid, 256, 0, stream>>>(
+        x, rows, dim, rot_dim, logf(theta), pos_ptr);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// dst[*pos_ptr * stride + i] = src[i] (KV/indexer appends inside graphs).
+__global__ void copy_at_kernel(const float* src, float* dst,
+                               const uint32_t* pos_ptr, int stride, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[static_cast<size_t>(*pos_ptr) * stride + i] = src[i];
+}
+
+extern "C" int mmh3_cuda_copy_at(const float* src, float* dst,
+                                 const uint32_t* pos_ptr, int stride, int n,
+                                 cudaStream_t stream) {
+    if (n <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((n + 255) / 256));
+    copy_at_kernel<<<grid, 256, 0, stream>>>(src, dst, pos_ptr, stride, n);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Indexer pool with group range read from device params; grid is 1 block
+// (decode completes at most one group per token). groups value 0 = no-op.
+__global__ void indexer_pool_ind_kernel(const float* raw, float* pooled,
+                                        const float* gamma,
+                                        const uint32_t* start_ptr,
+                                        const uint32_t* groups_ptr,
+                                        int ratio, int dim, int rot_dim,
+                                        float log_theta, float eps) {
+    __shared__ float red[8];
+    __shared__ float vals[256];
+    if (*groups_ptr == 0) return;
+    const int g = static_cast<int>(*start_ptr);
+    const int tid = threadIdx.x;
+    float mean = 0.0f;
+    if (tid < dim) {
+        float sum = 0.0f;
+        for (int r = 0; r < ratio; ++r) {
+            sum += raw[static_cast<size_t>((g * ratio + r) * dim + tid)] / static_cast<float>(ratio);
+        }
+        mean = sum;
+        vals[tid] = mean;
+    }
+    __syncthreads();
+    float ss = (tid < dim) ? mean * mean : 0.0f;
+    ss = block_reduce_sum(ss, red);
+    const float scale = rsqrtf(ss / static_cast<float>(dim) + eps);
+    if (tid < dim) vals[tid] = mean * scale * gamma[tid];
+    __syncthreads();
+    const int half = rot_dim / 2;
+    float* out = pooled + static_cast<size_t>(g) * dim;
+    if (tid < half) {
+        const float freq = expf(-log_theta * (2.0f * static_cast<float>(tid) / static_cast<float>(rot_dim)));
+        const float angle = static_cast<float>(g * ratio) * freq;
+        const float c = cosf(angle);
+        const float sn = sinf(angle);
+        const float a = vals[tid];
+        const float b = vals[tid + half];
+        out[tid] = a * c - b * sn;
+        out[tid + half] = a * sn + b * c;
+    } else if (tid >= rot_dim && tid < dim) {
+        out[tid] = vals[tid];
+    }
+}
+
+extern "C" int mmh3_cuda_indexer_pool_ind(const float* raw, float* pooled,
+                                          const float* gamma,
+                                          const uint32_t* start_ptr,
+                                          const uint32_t* groups_ptr,
+                                          int ratio, int dim, int rot_dim, float theta,
+                                          float eps, cudaStream_t stream) {
+    if (dim <= 0 || dim > 256 || ratio <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    indexer_pool_ind_kernel<<<1, 256, 0, stream>>>(
+        raw, pooled, gamma, start_ptr, groups_ptr, ratio, dim, rot_dim, logf(theta), eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Indexer scores with the group count read from device memory; launches a
+// fixed 4096-block grid (16284-token preallocation bound), extra blocks exit.
+__global__ void indexer_scores_ind_kernel(const float* q, const float* pooled,
+                                          float* scores, const uint32_t* groups_ptr,
+                                          int heads, int dim) {
+    __shared__ float red[8];
+    __shared__ float acc_s;
+    const int g = blockIdx.x;
+    if (static_cast<uint32_t>(g) >= *groups_ptr) return;
+    const int tid = threadIdx.x;
+    const float* pg = pooled + static_cast<size_t>(g) * dim;
+    if (tid == 0) acc_s = 0.0f;
+    __syncthreads();
+    for (int h = 0; h < heads; ++h) {
+        const float* qh = q + h * dim;
+        float partial = 0.0f;
+        for (int j = tid; j < dim; j += 256) partial += qh[j] * pg[j];
+        partial = block_reduce_sum(partial, red);
+        if (tid == 0) acc_s += fmaxf(partial, 0.0f);
+        __syncthreads();
+    }
+    if (tid == 0) scores[g] = acc_s / sqrtf(static_cast<float>(dim));
+}
+
+extern "C" int mmh3_cuda_indexer_scores_ind(const float* q, const float* pooled,
+                                            float* scores, const uint32_t* groups_ptr,
+                                            int heads, int dim, cudaStream_t stream) {
+    if (heads <= 0 || dim <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    indexer_scores_ind_kernel<<<4096, 256, 0, stream>>>(q, pooled, scores, groups_ptr, heads, dim);
     return static_cast<int>(cudaGetLastError());
 }

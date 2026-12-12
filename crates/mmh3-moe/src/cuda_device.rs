@@ -431,6 +431,16 @@ impl CudaDevice {
         Ok(())
     }
 
+    /// Base pointer of the slot arena (batched MoE kernels address slots
+    /// by index on-device).
+    pub(crate) fn arena_ptr(&self) -> *mut c_void {
+        self.arena.pointer()
+    }
+
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
     /// Device pointer to slot `slot`'s bytes inside the arena.
     fn slot_ptr(&self, slot: usize) -> *mut c_void {
         unsafe { self.arena.pointer().add(slot * self.slot_bytes) }
@@ -1126,7 +1136,7 @@ mod tests {
         for i in 0..hidden {
             assert!(
                 (out[i] - want[i]).abs() <= 1e-3 * (1.0 + want[i].abs()),
-                "index {i}: {} vs cpu {}",
+                "mixed index {i}: {} vs cpu {}",
                 out[i],
                 want[i]
             );

@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn mmh3_cuda_stream_create(stream: *mut *mut c_void) -> c_int;
     fn mmh3_cuda_stream_destroy(stream: *mut c_void) -> c_int;
     fn mmh3_cuda_stream_synchronize(stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_device_synchronize() -> c_int;
     fn mmh3_cuda_error_string(code: c_int) -> *const c_char;
     fn mmh3_cuda_malloc(pointer: *mut *mut c_void, bytes: usize) -> c_int;
     fn mmh3_cuda_free_on(device: c_int, pointer: *mut c_void) -> c_int;
@@ -657,4 +658,90 @@ impl Drop for DeviceBuffer {
             mmh3_cuda_free_on(self.device as c_int, self.pointer);
         }
     }
+}
+
+// --- CUDA graphs -------------------------------------------------------------
+
+unsafe extern "C" {
+    fn mmh3_cuda_stream_begin_capture(stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_stream_end_capture(stream: *mut c_void, graph: *mut *mut c_void) -> c_int;
+    fn mmh3_cuda_graph_instantiate(exec: *mut *mut c_void, graph: *mut c_void) -> c_int;
+    fn mmh3_cuda_graph_launch(exec: *mut c_void, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_graph_destroy(graph: *mut c_void) -> c_int;
+    fn mmh3_cuda_graph_exec_destroy(exec: *mut c_void) -> c_int;
+}
+
+/// Create a non-blocking stream (the resident decode stream graphs and
+/// ordinary launches share). Caller owns it: `destroy_stream`.
+pub fn create_stream() -> Result<*mut c_void, CudaError> {
+    let mut stream = ptr::null_mut();
+    // SAFETY: `stream` is a valid out pointer.
+    check(unsafe { mmh3_cuda_stream_create(&mut stream) })?;
+    Ok(stream)
+}
+
+pub fn destroy_stream(stream: *mut c_void) {
+    if !stream.is_null() {
+        // SAFETY: `stream` came from create_stream and is not in use.
+        unsafe {
+            let _ = mmh3_cuda_stream_destroy(stream);
+        }
+    }
+}
+
+pub fn stream_begin_capture(stream: *mut c_void) -> Result<(), CudaError> {
+    // SAFETY: `stream` is a live stream with no capture in progress.
+    check(unsafe { mmh3_cuda_stream_begin_capture(stream) })
+}
+
+pub fn stream_end_capture(stream: *mut c_void) -> Result<CudaGraph, CudaError> {
+    let mut graph = ptr::null_mut();
+    // SAFETY: `stream` is capturing; `graph` is a valid out pointer.
+    check(unsafe { mmh3_cuda_stream_end_capture(stream, &mut graph) })?;
+    let mut exec = ptr::null_mut();
+    // SAFETY: `graph` came from the capture above.
+    let instantiated = unsafe { mmh3_cuda_graph_instantiate(&mut exec, graph) };
+    // SAFETY: `graph` came from the capture above and is no longer needed.
+    unsafe {
+        let _ = mmh3_cuda_graph_destroy(graph);
+    }
+    check(instantiated)?;
+    Ok(CudaGraph { exec })
+}
+
+pub fn stream_synchronize(stream: *mut c_void) -> Result<(), CudaError> {
+    if stream.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `stream` is a live stream.
+    check(unsafe { mmh3_cuda_stream_synchronize(stream) })
+}
+
+/// An instantiated CUDA graph (one captured launch sequence).
+pub struct CudaGraph {
+    exec: *mut c_void,
+}
+
+impl CudaGraph {
+    pub fn launch(&self, stream: *mut c_void) -> Result<(), CudaError> {
+        // SAFETY: `exec` is a live instantiated graph.
+        check(unsafe { mmh3_cuda_graph_launch(self.exec, stream) })
+    }
+}
+
+impl Drop for CudaGraph {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            // SAFETY: `exec` is a live instantiated graph owned by self.
+            unsafe {
+                let _ = mmh3_cuda_graph_exec_destroy(self.exec);
+            }
+        }
+    }
+}
+
+/// Synchronize the whole device (used once after transferring prefill
+/// state with legacy-stream kernels, before graph-mode decode starts).
+pub fn device_synchronize() -> Result<(), CudaError> {
+    check(unsafe { mmh3_cuda_device_synchronize() })
 }

@@ -546,9 +546,9 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     }
     #[cfg(target_os = "linux")]
     if _cuda_resident {
-        let res = mmh3_moe::cuda_resident::CudaResModel::from_model(model)
+        let res = mmh3_moe::cuda_resident::CudaResModel::from_model(model, Some(&**set))
             .unwrap_or_else(|error| panic!("CUDA resident upload failed: {error}"));
-        let output = mmh3_moe::cuda_resident::generate(model, &res, experts, tokenizer, options)
+        let output = mmh3_moe::cuda_resident::generate(model, &res, experts, tokenizer, options, preload)
             .unwrap_or_else(|error| panic!("{error}"));
         print!("{output}");
         return;

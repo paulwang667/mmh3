@@ -46,7 +46,21 @@ unsafe extern "C" {
     fn mmh3_cuda_deinterleave_qg(x: *const f32, q: *mut f32, gate: *mut f32, heads: c_int, dim: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_embed_broadcast(emb: *const f32, y: *mut f32, hc: c_int, hidden: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_sigmoid_dot_scale(a: *const f32, w: *const f32, b: *const f32, y: *mut f32, cols: c_int, stream: *mut c_void) -> c_int;
-    fn mmh3_cuda_sdpa(q: *const f32, kcache: *const f32, vcache: *const f32, indices: *const u32, probs: *mut f32, out: *mut f32, heads: c_int, kv_heads: c_int, dim: c_int, count: c_int, scale: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_sdpa(q: *const f32, kcache: *const f32, vcache: *const f32, indices: *const u32, probs: *mut f32, out: *mut f32, heads: c_int, kv_heads: c_int, dim: c_int, count_ptr: *const u32, scale: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_rope_partial_ind(x: *mut f32, rows: c_int, dim: c_int, rot_dim: c_int, theta: f32, pos_ptr: *const u32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_copy_at(src: *const f32, dst: *mut f32, pos_ptr: *const u32, stride: c_int, n: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_indexer_pool_ind(raw: *const f32, pooled: *mut f32, gamma: *const f32, start_ptr: *const u32, groups_ptr: *const u32, ratio: c_int, dim: c_int, rot_dim: c_int, theta: f32, eps: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_indexer_scores_ind(q: *const f32, pooled: *const f32, scores: *mut f32, groups_ptr: *const u32, heads: c_int, dim: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_scale_silu(x: *const f32, y: *mut f32, n: c_int, s: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_mul_sigmoid(a: *const f32, b: *const f32, y: *mut f32, n: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_scale_2sigmoid(x: *const f32, y: *mut f32, n: c_int, s: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_rms_norm_par(x: *const f32, gamma: *const f32, y: *mut f32, rows: c_int, cols: c_int, hc: c_int, eps: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_rms_gate_par(x: *const f32, gamma: *const f32, z: *const f32, y: *mut f32, rows: c_int, cols: c_int, eps: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_indexer_pool(raw: *const f32, pooled: *mut f32, gamma: *const f32, start_group: c_int, groups: c_int, ratio: c_int, dim: c_int, rot_dim: c_int, theta: f32, eps: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_indexer_scores(q: *const f32, pooled: *const f32, scores: *mut f32, groups: c_int, heads: c_int, dim: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_router_topk(logits: *const f32, out_buf: *mut c_void, experts: c_int, topk: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_moe_swiglu(arena: *mut c_void, slot_bytes: usize, table: *const c_void, indices: *const c_void, x: *const f32, act: *mut f32, layer: c_int, experts_per_layer: c_int, topk: c_int, hidden: c_int, intermediate: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_moe_down(arena: *mut c_void, slot_bytes: usize, table: *const c_void, indices: *const c_void, weights: *const f32, act: *const f32, acc: *mut f32, layer: c_int, experts_per_layer: c_int, topk: c_int, hidden: c_int, intermediate: c_int, stream: *mut c_void) -> c_int;
 }
 
 fn null_stream() -> *mut c_void {
@@ -107,15 +121,15 @@ impl UpMat {
 
 /// One quantized matvec launch (single token row). All launches go to the
 /// legacy default stream, so ordering against copies is automatic.
-fn matvec(w: &UpMat, x: *const c_void, y: *mut c_void) -> Result<(), String> {
+fn matvec(w: &UpMat, x: *const c_void, y: *mut c_void, stream: *mut c_void) -> Result<(), String> {
     let (rows, cols) = (w.rows as c_int, w.cols as c_int);
     let code = unsafe {
         match w.quant {
-            Quant::Q4K => mmh3_cuda_q4k_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, null_stream()),
-            Quant::Q5K => mmh3_cuda_q5k_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, null_stream()),
-            Quant::Q6K => mmh3_cuda_q6k_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, null_stream()),
-            Quant::Q8_0 => mmh3_cuda_q8_0_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, null_stream()),
-            Quant::F32 => mmh3_cuda_f32_matvec(w.ptr().cast(), x.cast(), y.cast(), rows, cols, null_stream()),
+            Quant::Q4K => mmh3_cuda_q4k_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, stream),
+            Quant::Q5K => mmh3_cuda_q5k_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, stream),
+            Quant::Q6K => mmh3_cuda_q6k_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, stream),
+            Quant::Q8_0 => mmh3_cuda_q8_0_matvec(w.ptr(), x.cast(), y.cast(), rows, cols, stream),
+            Quant::F32 => mmh3_cuda_f32_matvec(w.ptr().cast(), x.cast(), y.cast(), rows, cols, stream),
             other => return Err(format!("resident matvec: unsupported quant {other:?}")),
         }
     };
@@ -163,6 +177,10 @@ struct ResAttn {
     out: UpMat,
     q_norm: DeviceBuffer,
     k_norm: DeviceBuffer,
+    indexer_q_proj: UpMat,
+    indexer_k_proj: UpMat,
+    indexer_q_norm: DeviceBuffer,
+    indexer_k_norm: DeviceBuffer,
     /// CPU indexer (small BF16 matrices); the mask is computed host-side
     /// from a downloaded mixed row, exactly as in the Metal resident path.
     indexer: QsaIndexer,
@@ -203,6 +221,9 @@ pub struct CudaResModel {
     vocabulary: usize,
     embed_cpu: Matrix,
     layers: Vec<ResLayer>,
+    /// Per-expert quant codes [layer][expert][gate|up|down] for the batched
+    /// MoE kernels; None disables them (per-pick launches instead).
+    quant_table: Option<DeviceBuffer>,
     head_norm: DeviceBuffer,
     head_down: UpMat,
     head_up: UpMat,
@@ -210,7 +231,7 @@ pub struct CudaResModel {
 }
 
 impl CudaResModel {
-    pub fn from_model(model: &Qwen4Model) -> Result<Self, String> {
+    pub fn from_model(model: &Qwen4Model, set: Option<&crate::gguf::GgufSet>) -> Result<Self, String> {
         let cfg = &model.cfg;
         let mut layers = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
@@ -240,6 +261,10 @@ impl CudaResModel {
                     out: UpMat::upload(&a.out)?,
                     q_norm: upload_f32(&a.q_norm)?,
                     k_norm: upload_f32(&a.k_norm)?,
+                    indexer_q_proj: UpMat::upload(&a.indexer.q_proj)?,
+                    indexer_k_proj: UpMat::upload(&a.indexer.k_proj)?,
+                    indexer_q_norm: upload_f32(&a.indexer.q_norm)?,
+                    indexer_k_norm: upload_f32(&a.indexer.k_norm)?,
                     indexer: a.indexer.clone(),
                 }),
                 None => None,
@@ -259,7 +284,35 @@ impl CudaResModel {
                 ple: layer.ple.clone(),
             });
         }
+        let quant_table = set.and_then(|set| {
+            if std::env::var_os("MMH3_GRAPH_DEBUG").is_some() {
+                eprintln!("[graph] building quant table");
+            }
+            use crate::gguf::GgmlType;
+            let mut codes = vec![0u8; cfg.layers * cfg.experts * 3];
+            for il in 0..cfg.layers {
+                for (m, suffix) in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].iter().enumerate() {
+                    let code = match set.tensor(&format!("blk.{il}.{suffix}.weight")).map(|t| t.dtype) {
+                        Some(GgmlType::Q4K) => 0,
+                        Some(GgmlType::Q5K) => 1,
+                        Some(GgmlType::Q6K) => 2,
+                        Some(GgmlType::Q8_0) => 3,
+                        _ => return None,
+                    };
+                    for e in 0..cfg.experts {
+                        codes[(il * cfg.experts + e) * 3 + m] = code;
+                    }
+                }
+            }
+            let mut buf = DeviceBuffer::new(codes.len()).ok()?;
+            buf.copy_from_host(&codes).ok()?;
+            Some(buf)
+        });
+        if std::env::var_os("MMH3_GRAPH_DEBUG").is_some() {
+            eprintln!("[graph] quant_table present: {}", quant_table.is_some());
+        }
         Ok(Self {
+            quant_table,
             hidden: cfg.hidden,
             hc: cfg.hc_streams,
             eps: cfg.rms_eps,
@@ -337,12 +390,34 @@ struct Scratch {
     logits: DeviceBuffer,
     probs: DeviceBuffer,
     indices: DeviceBuffer,
+    iq_buf: DeviceBuffer,
+    ik_buf: DeviceBuffer,
+    topk_out: DeviceBuffer,
+    act_moe: DeviceBuffer,
+    params: DeviceBuffer,
+    params_host: [u32; 16],
+    scores: DeviceBuffer,
+    host_scores: Vec<f32>,
     host_mixed: Vec<f32>,
     host_logits: Vec<f32>,
+    /// Decode stream: captured kernel launches and graph replays run here.
+    /// Null (legacy default stream) when graphs are not in use.
+    stream: *mut c_void,
+    graphs: Vec<Option<mmh3_cuda::CudaGraph>>,
+    graphs_disabled: bool,
 }
 
 impl Scratch {
-    fn new(model: &CudaResModel) -> Result<Self, String> {
+    fn sync_stream(&self) -> Result<(), String> {
+        mmh3_cuda::stream_synchronize(self.stream).map_err(|e| e.to_string())
+    }
+
+    fn new(model: &CudaResModel, use_graphs: bool) -> Result<Self, String> {
+        let stream = if use_graphs {
+            mmh3_cuda::create_stream().unwrap_or_else(|_| std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
+        };
         let (h, hc) = (model.hidden, model.hc);
         let wide_n = h * hc;
         let (mut vh_k, mut channels) = (0usize, 0usize);
@@ -392,8 +467,19 @@ impl Scratch {
             logits: alloc_f32(model.vocabulary)?,
             probs: alloc_f32(probs_n)?,
             indices: alloc_f32(16384)?,
+            iq_buf: alloc_f32(512)?,
+            ik_buf: alloc_f32(128)?,
+            topk_out: alloc_f32(32)?,
+            act_moe: alloc_f32(16 * model.expert_intermediate)?,
+            params: alloc_f32(16)?,
+            params_host: [0u32; 16],
+            scores: alloc_f32(1 << 20)?,
+            host_scores: vec![0.0f32; 1 << 20],
             host_mixed: vec![0.0f32; h],
             host_logits: vec![0.0f32; model.experts],
+            stream,
+            graphs: Vec::new(),
+            graphs_disabled: stream.is_null(),
         })
     }
 }
@@ -420,9 +506,9 @@ impl KvGpu {
         })
     }
 
-    fn ensure(&mut self, tokens: usize, kv_dim: usize) -> Result<(), String> {
+    fn ensure(&mut self, tokens: usize, kv_dim: usize) -> Result<bool, String> {
         if tokens <= self.cap_tokens {
-            return Ok(());
+            return Ok(false);
         }
         let new_cap = (self.cap_tokens * 2).max(tokens).max(1024);
         let mut k = zeros_f32(new_cap * kv_dim)?;
@@ -439,7 +525,42 @@ impl KvGpu {
         self.k = k;
         self.v = v;
         self.cap_tokens = new_cap;
-        Ok(())
+        Ok(true)
+    }
+}
+
+/// GPU-resident indexer key cache: raw k_proj outputs plus the pooled
+/// (normed, roped) group keys computed incrementally on the device.
+struct IndexerGpu {
+    raw: DeviceBuffer,
+    pooled: DeviceBuffer,
+    cap_tokens: usize,
+    pooled_count: usize,
+}
+
+impl IndexerGpu {
+    fn ensure(&mut self, tokens: usize, dim: usize, ratio: usize) -> Result<bool, String> {
+        if tokens <= self.cap_tokens {
+            return Ok(false);
+        }
+        let new_cap = (self.cap_tokens * 2).max(tokens).max(1024);
+        let mut raw = zeros_f32(new_cap * dim)?;
+        let bytes = self.cap_tokens * dim * 4;
+        if bytes > 0 {
+            check(unsafe { mmh3_cuda_copy_device(raw.pointer(), self.raw.pointer(), bytes) })
+                .map_err(|e| e.to_string())?;
+        }
+        let pooled_groups = new_cap / ratio + 1;
+        let mut pooled = zeros_f32(pooled_groups * dim)?;
+        let pbytes = self.pooled_count * dim * 4;
+        if pbytes > 0 {
+            check(unsafe { mmh3_cuda_copy_device(pooled.pointer(), self.pooled.pointer(), pbytes) })
+                .map_err(|e| e.to_string())?;
+        }
+        self.raw = raw;
+        self.pooled = pooled;
+        self.cap_tokens = new_cap;
+        Ok(true)
     }
 }
 
@@ -447,7 +568,7 @@ impl KvGpu {
 pub struct CudaResidentState {
     ssm: Vec<Option<SsmGpu>>,
     kv: Vec<Option<KvGpu>>,
-    indexer_raw: Vec<Vec<f32>>,
+    indexer: Vec<Option<IndexerGpu>>,
     ple_conv: Vec<f32>,
     ple_ids: Vec<f32>,
 }
@@ -464,7 +585,7 @@ impl CudaResidentState {
         let kv_dim = model.kv_heads * model.head_dim;
         let mut ssm = Vec::with_capacity(model.layers.len());
         let mut kvv = Vec::with_capacity(model.layers.len());
-        let mut indexer_raw = Vec::with_capacity(model.layers.len());
+        let mut indexer_gpu = Vec::with_capacity(model.layers.len());
         for (il, layer) in model.layers.iter().enumerate() {
             ssm.push(match &layer.ssm {
                 Some(s) => {
@@ -488,7 +609,7 @@ impl CudaResidentState {
             kvv.push(match &layer.attn {
                 Some(_) => {
                     let count = kv.len(il);
-                    let cap = (count * 2).max(1024);
+                    let cap = (count * 2).max(16384);
                     let mut gpu = KvGpu::new(cap, kv_dim)?;
                     let (keys, values) = kv.get(il);
                     if count > 0 {
@@ -504,14 +625,40 @@ impl CudaResidentState {
                 }
                 None => None,
             });
-            indexer_raw.push(
-                kv.indexer_keys(il).map(|k| k.to_vec()).unwrap_or_default(),
-            );
+            indexer_gpu.push(match &layer.attn {
+                Some(attn) => {
+                    let idx = &attn.indexer;
+                    let count = kv.len(il);
+                    let cap = (count * 2).max(16384);
+                    let mut raw = zeros_f32(cap * idx.dim)?;
+                    if count > 0 {
+                        if let Some(keys) = kv.indexer_keys(il) {
+                            raw.copy_from_host_at(0, unsafe {
+                                std::slice::from_raw_parts(keys.as_ptr().cast::<u8>(), keys.len() * 4)
+                            }).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let pooled_groups = cap / idx.ratio + 1;
+                    let mut pooled = zeros_f32(pooled_groups * idx.dim)?;
+                    let complete = count / idx.ratio;
+                    if complete > 0 {
+                        launch(unsafe {
+                            mmh3_cuda_indexer_pool(fptr(&raw), fptr(&pooled), fptr(&attn.indexer_k_norm),
+                                                   0, complete as c_int, idx.ratio as c_int,
+                                                   idx.dim as c_int, idx.rotary_dim as c_int,
+                                                   idx.theta, idx.eps, null_stream())
+                        })?;
+                    }
+                    Some(IndexerGpu { raw, pooled, cap_tokens: cap, pooled_count: complete })
+                }
+                None => None,
+            });
         }
+        mmh3_cuda::device_synchronize().map_err(|e| e.to_string())?;
         Ok(Self {
             ssm,
             kv: kvv,
-            indexer_raw,
+            indexer: indexer_gpu,
             ple_conv: ple_conv.to_vec(),
             ple_ids: ple_ids.to_vec(),
         })
@@ -522,157 +669,25 @@ impl CudaResidentState {
 // Block forwards (single token, device-resident)
 // ---------------------------------------------------------------------------
 
+/// Device pointer to params_host slot `idx` (u32 params for graph-safe
+/// indirect kernel arguments: 0=position, 1=visible_count,
+/// 2=complete_groups, 3=pool_start, 4=pool_groups).
+fn params_ptr(sc: &Scratch, idx: usize) -> *const u32 {
+    unsafe { (sc.params.pointer() as *const u32).add(idx) }
+}
+
+fn flush_params(sc: &mut Scratch) -> Result<(), String> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(sc.params_host.as_ptr().cast::<u8>(), 64)
+    };
+    sc.params.copy_from_host_at(0, bytes).map_err(|e| e.to_string())
+}
+
 fn launch(code: c_int) -> Result<(), String> {
     check(code).map_err(|e| e.to_string())
 }
 
-impl CudaResModel {
-    /// HC mix: normed grouped RMSNorm, low-rank silu branch, sigmoid gate
-    /// mean, inject. Writes `mixed` [hidden] and `inject` [hc] in scratch.
-    fn mix(&self, hc: &ResHc, sc: &mut Scratch) -> Result<(), String> {
-        let (hidden, streams, eps) = (self.hidden, self.hc, self.eps);
-        launch(unsafe {
-            mmh3_cuda_rms_norm(fptr(&sc.wide), fptr(&hc.norm), fptr(&sc.normed),
-                               streams as c_int, hidden as c_int, streams as c_int, eps, null_stream())
-        })?;
-        matvec(&hc.down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void)?;
-        let low_rows = hc.down.rows as c_int;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.low), fptr(&sc.low), low_rows, 0, 1.0 / streams as f32, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.low), fptr(&sc.low), low_rows, 1, 0.0, null_stream()) })?;
-        matvec(&hc.up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void)?;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.gate), fptr(&sc.gate), (hidden * streams) as c_int, 2, 0.0, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_binary(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.gated), (hidden * streams) as c_int, 0, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_hc_mean(fptr(&sc.gated), fptr(&sc.mixed), 1, hidden as c_int, streams as c_int, null_stream()) })?;
-        matvec(&hc.inject, fptr(&sc.normed) as *mut c_void, fptr(&sc.inject) as *mut c_void)?;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.inject), fptr(&sc.inject), streams as c_int, 0, 1.0 / streams as f32, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.inject), fptr(&sc.inject), streams as c_int, 3, 0.0, null_stream()) })?;
-        Ok(())
-    }
-
-    fn combine(&self, sc: &Scratch) -> Result<(), String> {
-        launch(unsafe {
-            mmh3_cuda_hc_combine(fptr(&sc.wide), fptr(&sc.block_out), fptr(&sc.inject),
-                                 1, self.hidden as c_int, self.hc as c_int, null_stream())
-        })
-    }
-
-    fn ssm_forward(&self, layer: &ResSsm, gpu: &mut SsmGpu, sc: &mut Scratch) -> Result<(), String> {
-        matvec(&layer.qkv_z, fptr(&sc.mixed) as *mut c_void, fptr(&sc.qkvz) as *mut c_void)?;
-        launch(unsafe {
-            mmh3_cuda_conv1d_step(fptr(&sc.qkvz), fptr(&gpu.conv_state), fptr(&layer.conv_w),
-                                  fptr(&sc.conv_out), layer.conv_channels as c_int, null_stream())
-        })?;
-        let z_ptr = ptr_at(sc.qkvz.pointer(), layer.conv_channels * 4).cast::<f32>();
-        matvec(&layer.beta, fptr(&sc.mixed) as *mut c_void, fptr(&sc.beta_pre) as *mut c_void)?;
-        matvec(&layer.alpha, fptr(&sc.mixed) as *mut c_void, fptr(&sc.alpha) as *mut c_void)?;
-        launch(unsafe {
-            mmh3_cuda_g_beta(fptr(&sc.alpha), fptr(&sc.beta_pre), fptr(&layer.dt_bias),
-                             fptr(&layer.neg_exp_a), fptr(&sc.g), fptr(&sc.beta),
-                             layer.value_heads as c_int, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_expand_qkv(fptr(&sc.conv_out), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
-                                 layer.key_heads as c_int, layer.value_heads as c_int,
-                                 layer.head_k as c_int, layer.head_v as c_int, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_delta_step(fptr(&gpu.state), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
-                                 fptr(&sc.g), fptr(&sc.beta), fptr(&sc.delta_out),
-                                 layer.value_heads as c_int, layer.head_k as c_int,
-                                 layer.head_v as c_int, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_rms_gate(fptr(&sc.delta_out), fptr(&layer.norm_gamma), z_ptr,
-                               fptr(&sc.gated_ssm), layer.value_heads as c_int,
-                               layer.head_v as c_int, self.eps, null_stream())
-        })?;
-        matvec(&layer.out_proj, fptr(&sc.gated_ssm) as *mut c_void, fptr(&sc.block_out) as *mut c_void)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn attn_forward(
-        &self,
-        layer: &ResAttn,
-        kv: &mut KvGpu,
-        indexer_raw: &mut Vec<f32>,
-        sc: &mut Scratch,
-        position: usize,
-    ) -> Result<(), String> {
-        let (heads, kv_heads, dim) = (self.heads as c_int, self.kv_heads as c_int, self.head_dim as c_int);
-        let kv_dim = (self.kv_heads * self.head_dim) as c_int;
-        matvec(&layer.q, fptr(&sc.mixed) as *mut c_void, fptr(&sc.qraw) as *mut c_void)?;
-        launch(unsafe {
-            mmh3_cuda_deinterleave_qg(fptr(&sc.qraw), fptr(&sc.q_buf), fptr(&sc.gate_buf),
-                                      heads, dim, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_rms_norm(fptr(&sc.q_buf), fptr(&layer.q_norm), fptr(&sc.q_buf),
-                               heads, dim, 1, self.eps, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_rope_partial(fptr(&sc.q_buf), heads, dim, self.rope_dim as c_int,
-                                   self.rope_theta, position as c_int, null_stream())
-        })?;
-        matvec(&layer.k, fptr(&sc.mixed) as *mut c_void, fptr(&sc.k_buf) as *mut c_void)?;
-        launch(unsafe {
-            mmh3_cuda_rms_norm(fptr(&sc.k_buf), fptr(&layer.k_norm), fptr(&sc.k_buf),
-                               kv_heads, dim, 1, self.eps, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_rope_partial(fptr(&sc.k_buf), kv_heads, dim, self.rope_dim as c_int,
-                                   self.rope_theta, position as c_int, null_stream())
-        })?;
-        matvec(&layer.v, fptr(&sc.mixed) as *mut c_void, fptr(&sc.v_buf) as *mut c_void)?;
-        // Append K/V for this position.
-        kv.ensure(kv.count + 1, self.kv_heads * self.head_dim)?;
-        let off = kv.count * self.kv_heads * self.head_dim * 4;
-        launch(unsafe {
-            mmh3_cuda_copy_device(ptr_at(kv.k.pointer(), off), sc.k_buf.pointer(), (self.kv_heads * self.head_dim * 4) as usize)
-        })?;
-        launch(unsafe {
-            mmh3_cuda_copy_device(ptr_at(kv.v.pointer(), off), sc.v_buf.pointer(), (self.kv_heads * self.head_dim * 4) as usize)
-        })?;
-        let old = kv.count;
-        kv.count += 1;
-        let total = kv.count;
-        // Indexer mask on the CPU (downloads the mixed row; 10 layers/token).
-        download_f32(&sc.mixed, &mut sc.host_mixed)?;
-        let ik_raw = layer.indexer.k_proj.matmul(&sc.host_mixed, 1)?;
-        indexer_raw.extend_from_slice(&ik_raw);
-        let mask = layer.indexer.mask(&sc.host_mixed, 1, total, old, Some(indexer_raw))?;
-        let visible: Vec<u32> = mask.iter().enumerate()
-            .filter_map(|(p, &m)| m.then_some(p as u32)).collect();
-        if visible.len() > 16384 {
-            return Err(format!("visible set {} exceeds resident scratch", visible.len()));
-        }
-        {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(visible.as_ptr().cast::<u8>(), visible.len() * 4)
-            };
-            sc.indices.copy_from_host_at(0, bytes).map_err(|e| e.to_string())?;
-        }
-        let scale = 1.0 / (self.head_dim as f32).sqrt();
-        launch(unsafe {
-            mmh3_cuda_sdpa(fptr(&sc.q_buf), fptr(&kv.k), fptr(&kv.v), fptr(&sc.indices).cast::<u32>(),
-                           fptr(&sc.probs), fptr(&sc.attn_concat),
-                           heads, kv_heads, dim, visible.len() as c_int, scale, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_unary(fptr(&sc.gate_buf), fptr(&sc.gate_buf),
-                            (self.heads * self.head_dim) as c_int, 2, 0.0, null_stream())
-        })?;
-        launch(unsafe {
-            mmh3_cuda_binary(fptr(&sc.attn_concat), fptr(&sc.gate_buf), fptr(&sc.attn_concat),
-                             (self.heads * self.head_dim) as c_int, 0, null_stream())
-        })?;
-        matvec(&layer.out, fptr(&sc.attn_concat) as *mut c_void, fptr(&sc.block_out) as *mut c_void)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Routing (mirrors MoeGate::route_from_logits) and CPU expert fallback
-// ---------------------------------------------------------------------------
-
+/// Routing (mirrors MoeGate::route_from_logits).
 fn route_from_logits(logits: &[f32], experts: usize, top_k: usize) -> Result<(Vec<usize>, Vec<f32>), String> {
     if top_k > experts {
         return Err(format!("top_k {top_k} exceeds the {experts} router experts"));
@@ -707,70 +722,221 @@ fn cpu_expert(w: &ExpertWeights, x: &[f32], hidden: usize, intermediate: usize) 
 }
 
 impl CudaResModel {
-    /// Head mix (same shape as an HC mix, inject unused) + lm_head matvec.
-    fn head_logits(&self, sc: &mut Scratch) -> Result<(), String> {
+    /// HC mix: normed grouped RMSNorm, low-rank silu branch, sigmoid gate
+    /// mean, inject. Writes `mixed` [hidden] and `inject` [hc] in scratch.
+    fn mix(&self, hc: &ResHc, sc: &mut Scratch) -> Result<(), String> {
         let (hidden, streams, eps) = (self.hidden, self.hc, self.eps);
         launch(unsafe {
-            mmh3_cuda_rms_norm(fptr(&sc.wide), fptr(&self.head_norm), fptr(&sc.normed),
-                               streams as c_int, hidden as c_int, streams as c_int, eps, null_stream())
+            mmh3_cuda_rms_norm_par(fptr(&sc.wide), fptr(&hc.norm), fptr(&sc.normed),
+                                   streams as c_int, hidden as c_int, streams as c_int, eps, sc.stream)
         })?;
-        matvec(&self.head_down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void)?;
-        let low_rows = self.head_down.rows as c_int;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.low), fptr(&sc.low), low_rows, 0, 1.0 / streams as f32, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.low), fptr(&sc.low), low_rows, 1, 0.0, null_stream()) })?;
-        matvec(&self.head_up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void)?;
-        launch(unsafe { mmh3_cuda_unary(fptr(&sc.gate), fptr(&sc.gate), (hidden * streams) as c_int, 2, 0.0, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_binary(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.gated), (hidden * streams) as c_int, 0, null_stream()) })?;
-        launch(unsafe { mmh3_cuda_hc_mean(fptr(&sc.gated), fptr(&sc.mixed), 1, hidden as c_int, streams as c_int, null_stream()) })?;
-        matvec(&self.head, fptr(&sc.mixed) as *mut c_void, fptr(&sc.logits) as *mut c_void)
+        matvec(&hc.down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, sc.stream)?;
+        launch(unsafe { mmh3_cuda_scale_silu(fptr(&sc.low), fptr(&sc.low), hc.down.rows as c_int, 1.0 / streams as f32, sc.stream) })?;
+        matvec(&hc.up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void, sc.stream)?;
+        launch(unsafe { mmh3_cuda_mul_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.gated), (hidden * streams) as c_int, sc.stream) })?;
+        launch(unsafe { mmh3_cuda_hc_mean(fptr(&sc.gated), fptr(&sc.mixed), 1, hidden as c_int, streams as c_int, sc.stream) })?;
+        matvec(&hc.inject, fptr(&sc.normed) as *mut c_void, fptr(&sc.inject) as *mut c_void, sc.stream)?;
+        launch(unsafe { mmh3_cuda_scale_2sigmoid(fptr(&sc.inject), fptr(&sc.inject), streams as c_int, 1.0 / streams as f32, sc.stream) })?;
+        Ok(())
     }
 
-    /// Single-token resident forward; returns the full-vocab logits.
-    pub fn forward_token<C: CachePolicy>(
-        &self,
-        stream: &mut ExpertStream<C, ExpertDevice>,
-        state: &mut CudaResidentState,
-        sc: &mut Scratch,
-        token: u32,
-        position: usize,
-    ) -> Result<Vec<f32>, String> {
-        let (hidden, streams) = (self.hidden, self.hc);
-        // Embedding broadcast over HC streams.
-        let emb = self.embed_cpu.row_vec(token as usize)?;
-        upload_into(&mut sc.emb, &emb)?;
+    fn combine(&self, sc: &Scratch) -> Result<(), String> {
         launch(unsafe {
-            mmh3_cuda_embed_broadcast(fptr(&sc.emb), fptr(&sc.wide),
-                                      streams as c_int, hidden as c_int, null_stream())
+            mmh3_cuda_hc_combine(fptr(&sc.wide), fptr(&sc.block_out), fptr(&sc.inject),
+                                 1, self.hidden as c_int, self.hc as c_int, sc.stream)
+        })
+    }
+
+    fn ssm_forward(&self, layer: &ResSsm, gpu: &mut SsmGpu, sc: &mut Scratch) -> Result<(), String> {
+        matvec(&layer.qkv_z, fptr(&sc.mixed) as *mut c_void, fptr(&sc.qkvz) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_conv1d_step(fptr(&sc.qkvz), fptr(&gpu.conv_state), fptr(&layer.conv_w),
+                                  fptr(&sc.conv_out), layer.conv_channels as c_int, sc.stream)
         })?;
-        for (il, layer) in self.layers.iter().enumerate() {
-            if let Some(ple) = &layer.ple {
-                let mut res_cpu = vec![0.0f32; hidden * streams];
-                download_f32(&sc.wide, &mut res_cpu)?;
-                let injected = ple.forward(&res_cpu, 1, &[token], &mut state.ple_conv, &mut state.ple_ids)?;
-                upload_into(&mut sc.tmp, &injected)?;
-                launch(unsafe {
-                    mmh3_cuda_binary(fptr(&sc.wide), fptr(&sc.tmp), fptr(&sc.wide),
-                                     (hidden * streams) as c_int, 1, null_stream())
-                })?;
-            }
-            self.mix(&layer.attn_hc, sc)?;
-            if let Some(ssm) = &layer.ssm {
-                let gpu = state.ssm[il].as_mut().ok_or("resident SSM state missing")?;
-                self.ssm_forward(ssm, gpu, sc)?;
-            } else if let Some(attn) = &layer.attn {
-                let kv = state.kv[il].as_mut().ok_or("resident KV state missing")?;
-                let indexer_raw = &mut state.indexer_raw[il];
-                self.attn_forward(attn, kv, indexer_raw, sc, position)?;
-            }
-            self.combine(sc)?;
-            self.mix(&layer.ffn_hc, sc)?;
-            // Router on the host (top-k selection needs the logits).
-            matvec(&layer.moe.router, fptr(&sc.mixed) as *mut c_void, fptr(&sc.router_logits) as *mut c_void)?;
+        let z_ptr = ptr_at(sc.qkvz.pointer(), layer.conv_channels * 4).cast::<f32>();
+        matvec(&layer.beta, fptr(&sc.mixed) as *mut c_void, fptr(&sc.beta_pre) as *mut c_void, sc.stream)?;
+        matvec(&layer.alpha, fptr(&sc.mixed) as *mut c_void, fptr(&sc.alpha) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_g_beta(fptr(&sc.alpha), fptr(&sc.beta_pre), fptr(&layer.dt_bias),
+                             fptr(&layer.neg_exp_a), fptr(&sc.g), fptr(&sc.beta),
+                             layer.value_heads as c_int, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_expand_qkv(fptr(&sc.conv_out), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
+                                 layer.key_heads as c_int, layer.value_heads as c_int,
+                                 layer.head_k as c_int, layer.head_v as c_int, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_delta_step(fptr(&gpu.state), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
+                                 fptr(&sc.g), fptr(&sc.beta), fptr(&sc.delta_out),
+                                 layer.value_heads as c_int, layer.head_k as c_int,
+                                 layer.head_v as c_int, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_rms_gate_par(fptr(&sc.delta_out), fptr(&layer.norm_gamma), z_ptr,
+                               fptr(&sc.gated_ssm), layer.value_heads as c_int,
+                               layer.head_v as c_int, self.eps, sc.stream)
+        })?;
+        matvec(&layer.out_proj, fptr(&sc.gated_ssm) as *mut c_void, fptr(&sc.block_out) as *mut c_void, sc.stream)
+    }
+
+    /// Attention part 1 (graph segment A): projections, KV append, indexer
+    /// q/k + pooling + scores. Returns whether a KV/indexer buffer grew.
+    /// Host-side count updates happen in the caller between segments.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_part1(
+        &self,
+        layer: &ResAttn,
+        kv: &mut KvGpu,
+        indexer: &mut IndexerGpu,
+        sc: &mut Scratch,
+        position: usize,
+    ) -> Result<bool, String> {
+        let (heads, kv_heads, dim) = (self.heads as c_int, self.kv_heads as c_int, self.head_dim as c_int);
+        matvec(&layer.q, fptr(&sc.mixed) as *mut c_void, fptr(&sc.qraw) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_deinterleave_qg(fptr(&sc.qraw), fptr(&sc.q_buf), fptr(&sc.gate_buf),
+                                      heads, dim, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_rms_norm_par(fptr(&sc.q_buf), fptr(&layer.q_norm), fptr(&sc.q_buf),
+                                   heads, dim, 1, self.eps, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_rope_partial_ind(fptr(&sc.q_buf), heads, dim, self.rope_dim as c_int,
+                                       self.rope_theta, params_ptr(sc, 0), sc.stream)
+        })?;
+        matvec(&layer.k, fptr(&sc.mixed) as *mut c_void, fptr(&sc.k_buf) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_rms_norm_par(fptr(&sc.k_buf), fptr(&layer.k_norm), fptr(&sc.k_buf),
+                                   kv_heads, dim, 1, self.eps, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_rope_partial_ind(fptr(&sc.k_buf), kv_heads, dim, self.rope_dim as c_int,
+                                       self.rope_theta, params_ptr(sc, 0), sc.stream)
+        })?;
+        matvec(&layer.v, fptr(&sc.mixed) as *mut c_void, fptr(&sc.v_buf) as *mut c_void, sc.stream)?;
+        // Append K/V for this position (params[0] == kv.count == position).
+        let grew_kv = kv.ensure(kv.count + 1, self.kv_heads * self.head_dim)?;
+        let kv_pos = params_ptr(sc, 0);
+        launch(unsafe {
+            mmh3_cuda_copy_at(fptr(&sc.k_buf), fptr(&kv.k), kv_pos,
+                              (self.kv_heads * self.head_dim) as c_int,
+                              (self.kv_heads * self.head_dim) as c_int, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_copy_at(fptr(&sc.v_buf), fptr(&kv.v), kv_pos,
+                              (self.kv_heads * self.head_dim) as c_int,
+                              (self.kv_heads * self.head_dim) as c_int, sc.stream)
+        })?;
+        // GPU indexer: q/k projections, raw append, pool, scores.
+        let idx = &layer.indexer;
+        matvec(&layer.indexer_q_proj, fptr(&sc.mixed) as *mut c_void, fptr(&sc.iq_buf) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_rms_norm_par(fptr(&sc.iq_buf), fptr(&layer.indexer_q_norm), fptr(&sc.iq_buf),
+                                   idx.heads as c_int, idx.dim as c_int, 1, idx.eps, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_rope_partial_ind(fptr(&sc.iq_buf), idx.heads as c_int, idx.dim as c_int,
+                                       idx.rotary_dim as c_int, idx.theta, kv_pos, sc.stream)
+        })?;
+        matvec(&layer.indexer_k_proj, fptr(&sc.mixed) as *mut c_void, fptr(&sc.ik_buf) as *mut c_void, sc.stream)?;
+        let grew_idx = indexer.ensure(kv.count + 1, idx.dim, idx.ratio)?;
+        launch(unsafe {
+            mmh3_cuda_copy_at(fptr(&sc.ik_buf), fptr(&indexer.raw), kv_pos,
+                              idx.dim as c_int, idx.dim as c_int, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_indexer_pool_ind(fptr(&indexer.raw), fptr(&indexer.pooled),
+                                       fptr(&layer.indexer_k_norm),
+                                       params_ptr(sc, 3), params_ptr(sc, 4),
+                                       idx.ratio as c_int, idx.dim as c_int,
+                                       idx.rotary_dim as c_int, idx.theta, idx.eps, sc.stream)
+        })?;
+        if sc.params_host[2] > 0 {
+            launch(unsafe {
+                mmh3_cuda_indexer_scores_ind(fptr(&sc.iq_buf), fptr(&indexer.pooled), fptr(&sc.scores),
+                                             params_ptr(sc, 2),
+                                             idx.heads as c_int, idx.dim as c_int, sc.stream)
+            })?;
+        }
+        let _ = position;
+        Ok(grew_kv || grew_idx)
+    }
+
+    /// Attention part 2 (graph segment B): SDPA over the selected indices
+    /// (count in params[1]), sigmoid gate, output projection.
+    fn attn_part2(&self, layer: &ResAttn, kv: &KvGpu, sc: &mut Scratch) -> Result<(), String> {
+        let (heads, kv_heads, dim) = (self.heads as c_int, self.kv_heads as c_int, self.head_dim as c_int);
+        let scale = 1.0 / (self.head_dim as f32).sqrt();
+        launch(unsafe {
+            mmh3_cuda_sdpa(fptr(&sc.q_buf), fptr(&kv.k), fptr(&kv.v), fptr(&sc.indices).cast::<u32>(),
+                           fptr(&sc.probs), fptr(&sc.attn_concat),
+                           heads, kv_heads, dim, params_ptr(sc, 1), scale, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_unary(fptr(&sc.gate_buf), fptr(&sc.gate_buf),
+                            (self.heads * self.head_dim) as c_int, 2, 0.0, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_binary(fptr(&sc.attn_concat), fptr(&sc.gate_buf), fptr(&sc.attn_concat),
+                             (self.heads * self.head_dim) as c_int, 0, sc.stream)
+        })?;
+        matvec(&layer.out, fptr(&sc.attn_concat) as *mut c_void, fptr(&sc.block_out) as *mut c_void, sc.stream)
+    }
+
+    /// Router + routed/shared experts for one layer (graph-safe in the
+    /// batched/preloaded mode: no host reads between topk and MoE).
+    fn route_and_moe<C: CachePolicy>(
+        &self,
+        layer: &ResLayer,
+        stream: &mut ExpertStream<C, ExpertDevice>,
+        sc: &mut Scratch,
+        il: usize,
+        experts_resident: bool,
+        batched: bool,
+    ) -> Result<(), String> {
+        let hidden = self.hidden;
+        matvec(&layer.moe.router, fptr(&sc.mixed) as *mut c_void, fptr(&sc.router_logits) as *mut c_void, sc.stream)?;
+        let (chosen, weights) = if batched {
+            launch(unsafe {
+                mmh3_cuda_router_topk(fptr(&sc.router_logits), sc.topk_out.pointer(),
+                                      self.experts as c_int, self.top_k as c_int, sc.stream)
+            })?;
+            (Vec::new(), Vec::new())
+        } else if self.experts <= 256 && self.top_k <= 16 {
+            launch(unsafe {
+                mmh3_cuda_router_topk(fptr(&sc.router_logits), sc.topk_out.pointer(),
+                                      self.experts as c_int, self.top_k as c_int, sc.stream)
+            })?;
+            sc.sync_stream()?;
+            // Layout: indices u32[top_k] at byte 0, weights f32[top_k] at byte 64.
+            let mut packed = [0u32; 24];
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(packed.as_mut_ptr().cast::<u8>(), 96)
+            };
+            sc.topk_out.copy_range_to_host(0, bytes).map_err(|e| e.to_string())?;
+            let chosen: Vec<usize> = packed[..self.top_k].iter().map(|&v| v as usize).collect();
+            let weights: Vec<f32> = packed[16..16 + self.top_k].iter().map(|&v| f32::from_bits(v)).collect();
+            (chosen, weights)
+        } else {
+            sc.sync_stream()?;
             download_f32(&sc.router_logits, &mut sc.host_logits)?;
-            let (chosen, weights) = route_from_logits(&sc.host_logits, self.experts, self.top_k)?;
+            route_from_logits(&sc.host_logits, self.experts, self.top_k)?
+        };
+        // With every expert preloaded, slots are the linear (layer, expert)
+        // index from preload_all: skip the stream enter entirely. The
+        // batched kernels read indices/weights from sc.topk_out on-device.
+        let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(chosen.len());
+        if batched {
+            // handled below
+        } else if experts_resident {
+            for (pick, &expert) in chosen.iter().enumerate() {
+                jobs.push((il * self.experts + expert, expert, weights[pick]));
+            }
+        } else {
             let routing = Routing::new(chosen.clone(), weights.clone())?;
             stream.enter(il, &routing)?;
-            let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(chosen.len());
             for (pick, &expert) in chosen.iter().enumerate() {
                 let dev_slot = stream.slot_of(ExpertId::new(il, expert))
                     .ok_or_else(|| format!("expert {expert} has no slot after enter"))?;
@@ -784,50 +950,290 @@ impl CudaResModel {
                 }
                 jobs.push((dev_slot, expert, weights[pick]));
             }
-            // Routed experts on the CUDA device, weighted-sum accumulated.
-            check(unsafe {
-                mmh3_cuda_memset_async(fptr(&sc.exp_acc) as *mut c_void, 0, hidden * 4, null_stream())
-            }).map_err(|e| e.to_string())?;
-            let mixed_ptr = fptr(&sc.mixed);
-            for &(slot, expert, w) in &jobs {
-                let computed = match stream.device_mut() {
-                    ExpertDevice::Cuda(dev) => dev.expert_run_ptrs(
-                        slot, hidden, self.expert_intermediate,
-                        mixed_ptr, fptr(&sc.exp_tmp),
-                    ).map_err(|e| e.to_string())?,
-                    _ => return Err("CUDA resident forward needs the CUDA expert device".into()),
-                };
-                if !computed {
-                    download_f32(&sc.mixed, &mut sc.host_mixed)?;
-                    let staged = stream.device().weights(slot)
-                        .ok_or_else(|| format!("expert {expert} is not staged"))?;
-                    let out = cpu_expert(staged, &sc.host_mixed, hidden, self.expert_intermediate)?;
-                    upload_into(&mut sc.exp_tmp, &out)?;
-                }
-                launch(unsafe {
-                    mmh3_cuda_axpy(fptr(&sc.exp_acc), fptr(&sc.exp_tmp), w, hidden as c_int, null_stream())
-                })?;
-            }
-            // Shared expert: down(silu(gate)*up) * sigmoid(shared_gate . x).
-            matvec(&layer.moe.gate_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_gate_out) as *mut c_void)?;
-            matvec(&layer.moe.up_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_up) as *mut c_void)?;
-            launch(unsafe {
-                mmh3_cuda_silu_mul(fptr(&sc.shared_gate_out), fptr(&sc.shared_up), fptr(&sc.act),
-                                   self.shared_intermediate as c_int, null_stream())
-            })?;
-            matvec(&layer.moe.down_shexp, fptr(&sc.act) as *mut c_void, fptr(&sc.shared_down) as *mut c_void)?;
-            launch(unsafe {
-                mmh3_cuda_sigmoid_dot_scale(mixed_ptr, fptr(&layer.moe.shared_gate),
-                                            fptr(&sc.shared_down), fptr(&sc.block_out),
-                                            hidden as c_int, null_stream())
-            })?;
-            launch(unsafe {
-                mmh3_cuda_binary(fptr(&sc.exp_acc), fptr(&sc.block_out), fptr(&sc.block_out),
-                                 hidden as c_int, 1, null_stream())
-            })?;
-            self.combine(sc)?;
         }
-        self.head_logits(sc)?;
+        check(unsafe {
+            mmh3_cuda_memset_async(fptr(&sc.exp_acc) as *mut c_void, 0, hidden * 4, sc.stream)
+        }).map_err(|e| e.to_string())?;
+        let mixed_ptr = fptr(&sc.mixed);
+        if batched {
+            let (arena_ptr, slot_bytes) = match stream.device_mut() {
+                ExpertDevice::Cuda(dev) => (dev.arena_ptr(), dev.slot_bytes()),
+                _ => return Err("batched MoE needs the CUDA expert device".into()),
+            };
+            let table = self.quant_table.as_ref().expect("batched checked by caller");
+            let indices_ptr = sc.topk_out.pointer();
+            let weights_ptr = ptr_at(sc.topk_out.pointer(), 64).cast::<f32>();
+            launch(unsafe {
+                mmh3_cuda_moe_swiglu(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
+                                     mixed_ptr, fptr(&sc.act_moe),
+                                     il as c_int, self.experts as c_int, self.top_k as c_int,
+                                     hidden as c_int, self.expert_intermediate as c_int, sc.stream)
+            })?;
+            launch(unsafe {
+                mmh3_cuda_moe_down(arena_ptr, slot_bytes, table.pointer(), indices_ptr,
+                                   weights_ptr, fptr(&sc.act_moe), fptr(&sc.exp_acc),
+                                   il as c_int, self.experts as c_int, self.top_k as c_int,
+                                   hidden as c_int, self.expert_intermediate as c_int, sc.stream)
+            })?;
+        }
+        for &(slot, expert, w) in &jobs {
+            let computed = match stream.device_mut() {
+                ExpertDevice::Cuda(dev) => dev.expert_run_ptrs(
+                    slot, hidden, self.expert_intermediate,
+                    mixed_ptr, fptr(&sc.exp_tmp),
+                ).map_err(|e| e.to_string())?,
+                _ => return Err("CUDA resident forward needs the CUDA expert device".into()),
+            };
+            if !computed {
+                sc.sync_stream()?;
+                download_f32(&sc.mixed, &mut sc.host_mixed)?;
+                let staged = stream.device().weights(slot)
+                    .ok_or_else(|| format!("expert {expert} is not staged"))?;
+                let out = cpu_expert(staged, &sc.host_mixed, hidden, self.expert_intermediate)?;
+                upload_into(&mut sc.exp_tmp, &out)?;
+            }
+            launch(unsafe {
+                mmh3_cuda_axpy(fptr(&sc.exp_acc), fptr(&sc.exp_tmp), w, hidden as c_int, sc.stream)
+            })?;
+        }
+        // Shared expert: down(silu(gate)*up) * sigmoid(shared_gate . x).
+        matvec(&layer.moe.gate_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_gate_out) as *mut c_void, sc.stream)?;
+        matvec(&layer.moe.up_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_up) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_silu_mul(fptr(&sc.shared_gate_out), fptr(&sc.shared_up), fptr(&sc.act),
+                               self.shared_intermediate as c_int, sc.stream)
+        })?;
+        matvec(&layer.moe.down_shexp, fptr(&sc.act) as *mut c_void, fptr(&sc.shared_down) as *mut c_void, sc.stream)?;
+        launch(unsafe {
+            mmh3_cuda_sigmoid_dot_scale(mixed_ptr, fptr(&layer.moe.shared_gate),
+                                        fptr(&sc.shared_down), fptr(&sc.block_out),
+                                        hidden as c_int, sc.stream)
+        })?;
+        launch(unsafe {
+            mmh3_cuda_binary(fptr(&sc.exp_acc), fptr(&sc.block_out), fptr(&sc.block_out),
+                             hidden as c_int, 1, sc.stream)
+        })?;
+        Ok(())
+    }
+
+    /// Head mix (same shape as an HC mix, inject unused) + lm_head matvec.
+    fn head_logits(&self, sc: &mut Scratch) -> Result<(), String> {
+        let (hidden, streams, eps) = (self.hidden, self.hc, self.eps);
+        launch(unsafe {
+            mmh3_cuda_rms_norm_par(fptr(&sc.wide), fptr(&self.head_norm), fptr(&sc.normed),
+                                   streams as c_int, hidden as c_int, streams as c_int, eps, sc.stream)
+        })?;
+        matvec(&self.head_down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, sc.stream)?;
+        launch(unsafe { mmh3_cuda_scale_silu(fptr(&sc.low), fptr(&sc.low), self.head_down.rows as c_int, 1.0 / streams as f32, sc.stream) })?;
+        matvec(&self.head_up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void, sc.stream)?;
+        launch(unsafe { mmh3_cuda_mul_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.gated), (hidden * streams) as c_int, sc.stream) })?;
+        launch(unsafe { mmh3_cuda_hc_mean(fptr(&sc.gated), fptr(&sc.mixed), 1, hidden as c_int, streams as c_int, sc.stream) })?;
+        matvec(&self.head, fptr(&sc.mixed) as *mut c_void, fptr(&sc.logits) as *mut c_void, sc.stream)
+    }
+
+    /// Run one layer segment: directly, or via its captured CUDA graph
+    /// (captured on first use in graph mode). Returns the body's buffer
+    /// growth flag (always false on replay).
+    fn run_segment<F>(
+        &self,
+        sc: &mut Scratch,
+        seg: usize,
+        use_graphs: bool,
+        mut f: F,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(&Self, &mut Scratch) -> Result<bool, String>,
+    {
+        if !use_graphs || sc.graphs_disabled || sc.stream.is_null() {
+            return f(self, sc);
+        }
+        if sc.graphs.len() <= seg {
+            sc.graphs.resize_with(seg + 1, || None);
+        }
+        if let Some(g) = sc.graphs[seg].as_ref() {
+            g.launch(sc.stream).map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        if let Err(e) = mmh3_cuda::stream_begin_capture(sc.stream) {
+            if std::env::var_os("MMH3_GRAPH_DEBUG").is_some() {
+                eprintln!("[graph] seg {seg} begin_capture failed: {e}");
+            }
+            sc.graphs_disabled = true;
+            return f(self, sc);
+        }
+        let r = f(self, sc);
+        let graph = mmh3_cuda::stream_end_capture(sc.stream);
+        if std::env::var_os("MMH3_GRAPH_DEBUG").is_some() {
+            eprintln!("[graph] seg {seg} captured: run_ok={} graph={:?}", r.is_ok(), graph.as_ref().map(|_| "ok").unwrap_or("ERR"));
+        }
+        match (r, graph) {
+            (Ok(_), Ok(g)) => {
+                sc.graphs[seg] = Some(g);
+                sc.graphs[seg].as_ref().unwrap().launch(sc.stream).map_err(|e| e.to_string())?;
+                Ok(false)
+            }
+            (r, g) => {
+                sc.graphs_disabled = true;
+                sc.graphs.clear();
+                drop(g);
+                match r {
+                    Ok(_) => f(self, sc),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Single-token resident forward; returns the full-vocab logits.
+    pub fn forward_token<C: CachePolicy>(
+        &self,
+        stream: &mut ExpertStream<C, ExpertDevice>,
+        experts_resident: bool,
+        state: &mut CudaResidentState,
+        sc: &mut Scratch,
+        token: u32,
+        position: usize,
+    ) -> Result<Vec<f32>, String> {
+        let (hidden, streams) = (self.hidden, self.hc);
+        let batched = experts_resident && self.quant_table.is_some()
+            && self.experts <= 256 && self.top_k <= 16;
+        let use_graphs = batched && !sc.stream.is_null() && !sc.graphs_disabled;
+        // Per-token device params (position first; the rest per segment).
+        sc.params_host[0] = position as u32;
+        flush_params(sc)?;
+        // Embedding row upload (host copy before any segment launches).
+        let emb = self.embed_cpu.row_vec(token as usize)?;
+        upload_into(&mut sc.emb, &emb)?;
+        let mut seg = 0usize;
+        for (il, layer) in self.layers.iter().enumerate() {
+            // PLE island (host) between segments: download the wide
+            // residual, run the CPU PLE step, upload the injection; the
+            // add itself is the first kernel of this layer's segment.
+            if let Some(ple) = &layer.ple {
+                sc.sync_stream()?;
+                let mut res_cpu = vec![0.0f32; hidden * streams];
+                download_f32(&sc.wide, &mut res_cpu)?;
+                let injected = ple.forward(&res_cpu, 1, &[token], &mut state.ple_conv, &mut state.ple_ids)?;
+                upload_into(&mut sc.tmp, &injected)?;
+            }
+            let ple_add = layer.ple.is_some();
+            if let Some(ssm) = &layer.ssm {
+                let gpu = state.ssm[il].as_mut().ok_or("resident SSM state missing")?;
+                let grew = self.run_segment(sc, seg, use_graphs, |m2, sc| {
+                    if il == 0 {
+                        launch(unsafe {
+                            mmh3_cuda_embed_broadcast(fptr(&sc.emb), fptr(&sc.wide),
+                                                      streams as c_int, hidden as c_int, sc.stream)
+                        })?;
+                    }
+                    if ple_add {
+                        launch(unsafe {
+                            mmh3_cuda_binary(fptr(&sc.wide), fptr(&sc.tmp), fptr(&sc.wide),
+                                             (hidden * streams) as c_int, 1, sc.stream)
+                        })?;
+                    }
+                    m2.mix(&layer.attn_hc, sc)?;
+                    m2.ssm_forward(ssm, gpu, sc)?;
+                    m2.combine(sc)?;
+                    m2.mix(&layer.ffn_hc, sc)?;
+                    m2.route_and_moe(layer, stream, sc, il, experts_resident, batched)?;
+                    m2.combine(sc)?;
+                    Ok(false)
+                })?;
+                seg += 1;
+                if grew {
+                    sc.graphs_disabled = true;
+                    sc.graphs.clear();
+                }
+            } else if let Some(attn) = &layer.attn {
+                let kv = state.kv[il].as_mut().ok_or("resident KV state missing")?;
+                let indexer = state.indexer[il].as_mut().ok_or("resident indexer state missing")?;
+                // Buffer growth would invalidate captured graphs: pre-check.
+                let idxr = &attn.indexer;
+                let old = kv.count;
+                let complete = (old + 1) / idxr.ratio;
+                if (old + 1 > kv.cap_tokens || old + 1 > indexer.cap_tokens) && use_graphs {
+                    sc.graphs_disabled = true;
+                    sc.graphs.clear();
+                }
+                sc.params_host[2] = complete as u32;
+                sc.params_host[3] = indexer.pooled_count as u32;
+                sc.params_host[4] = (complete > indexer.pooled_count) as u32;
+                flush_params(sc)?;
+                let grew = self.run_segment(sc, seg, use_graphs, |m2, sc| {
+                    if il == 0 {
+                        launch(unsafe {
+                            mmh3_cuda_embed_broadcast(fptr(&sc.emb), fptr(&sc.wide),
+                                                      streams as c_int, hidden as c_int, sc.stream)
+                        })?;
+                    }
+                    if ple_add {
+                        launch(unsafe {
+                            mmh3_cuda_binary(fptr(&sc.wide), fptr(&sc.tmp), fptr(&sc.wide),
+                                             (hidden * streams) as c_int, 1, sc.stream)
+                        })?;
+                    }
+                    m2.mix(&layer.attn_hc, sc)?;
+                    m2.attn_part1(attn, kv, indexer, sc, position)
+                })?;
+                seg += 1;
+                if grew {
+                    sc.graphs_disabled = true;
+                    sc.graphs.clear();
+                }
+                // Host selection between segments.
+                kv.count += 1;
+                indexer.pooled_count = complete;
+                sc.sync_stream()?;
+                if complete > sc.host_scores.len() {
+                    return Err("indexer group count exceeds score scratch".into());
+                }
+                if complete > 0 {
+                    let score_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(sc.host_scores.as_mut_ptr().cast::<u8>(), complete * 4)
+                    };
+                    sc.scores.copy_range_to_host(0, score_bytes).map_err(|e| e.to_string())?;
+                }
+                let budget = (idxr.top_k / idxr.ratio).max(1);
+                let mut scored: Vec<(f32, usize)> = (0..complete)
+                    .map(|g| (sc.host_scores[g], g)).collect();
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let total = kv.count;
+                let mut seen = vec![false; total];
+                for &(_score, g) in scored.iter().take(budget) {
+                    for p in (g * idxr.ratio)..((g + 1) * idxr.ratio).min(total) {
+                        seen[p] = true;
+                    }
+                }
+                for p in (complete * idxr.ratio)..total {
+                    seen[p] = true;
+                }
+                let visible: Vec<u32> = seen.iter().enumerate()
+                    .filter_map(|(p, &m)| m.then_some(p as u32)).collect();
+                if visible.len() > 16384 {
+                    return Err(format!("visible set {} exceeds resident scratch", visible.len()));
+                }
+                {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(visible.as_ptr().cast::<u8>(), visible.len() * 4)
+                    };
+                    sc.indices.copy_from_host_at(0, bytes).map_err(|e| e.to_string())?;
+                }
+                sc.params_host[1] = visible.len() as u32;
+                flush_params(sc)?;
+                self.run_segment(sc, seg, use_graphs, |m2, sc| {
+                    m2.attn_part2(attn, kv, sc)?;
+                    m2.combine(sc)?;
+                    m2.mix(&layer.ffn_hc, sc)?;
+                    m2.route_and_moe(layer, stream, sc, il, experts_resident, batched)?;
+                    m2.combine(sc)?;
+                    Ok(false)
+                })?;
+                seg += 1;
+            }
+        }
+        self.run_segment(sc, seg, use_graphs, |m2, sc| m2.head_logits(sc).map(|_| false))?;
+        sc.sync_stream()?;
         let mut logits = vec![0.0f32; self.vocabulary];
         download_f32(&sc.logits, &mut logits)?;
         Ok(logits)
@@ -842,6 +1248,7 @@ pub fn generate<C: CachePolicy>(
     experts: Qwen4ExpertStream<C, ExpertDevice>,
     tokenizer: &Tokenizer,
     options: &GenerateOptions,
+    experts_preloaded: bool,
 ) -> Result<String, String> {
     let prompt_ids = tokenizer.encode(&options.prompt);
     if prompt_ids.is_empty() {
@@ -876,7 +1283,9 @@ pub fn generate<C: CachePolicy>(
         Err(_) => return Err("expert evaluator still shared after prefill".into()),
     };
     let mut state = CudaResidentState::from_cpu(res, &ssm_states, &ssm_conv_states, &kv, &ple_conv, &ple_ids)?;
-    let mut sc = Scratch::new(res)?;
+    let use_graphs = experts_preloaded && res.quant_table.is_some()
+        && std::env::var_os("MMH3_NO_GRAPHS").is_none();
+    let mut sc = Scratch::new(res, use_graphs)?;
     let vocab = model.cfg.vocabulary;
     let stop: std::collections::HashSet<usize> =
         std::collections::HashSet::from([tokenizer.token_id("<|im_end|>").unwrap_or(248_046) as usize]);
@@ -892,7 +1301,7 @@ pub fn generate<C: CachePolicy>(
         }
         output_ids.push(token as u32);
         let position = prompt_ids.len() + step;
-        logits = res.forward_token(experts.stream_mut(), &mut state, &mut sc, token as u32, position)?;
+        logits = res.forward_token(experts.stream_mut(), experts_preloaded, &mut state, &mut sc, token as u32, position)?;
     }
     if timing {
         eprintln!("[timing] cuda-resident decode: {:.1}ms for {} tokens",

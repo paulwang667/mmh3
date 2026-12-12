@@ -198,9 +198,6 @@ extern "C" int mmh3_cuda_stream_destroy(cudaStream_t stream) {
     return static_cast<int>(cudaStreamDestroy(stream));
 }
 
-extern "C" int mmh3_cuda_stream_synchronize(cudaStream_t stream) {
-    return static_cast<int>(cudaStreamSynchronize(stream));
-}
 
 extern "C" int mmh3_cuda_event_create(cudaEvent_t *event) {
     return static_cast<int>(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
@@ -259,4 +256,36 @@ extern "C" int mmh3_cuda_fill_f32(float *data, float value, size_t count) {
     }
     fill_f32_kernel<<<static_cast<unsigned>(block_count), threads_per_block>>>(data, value, count);
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mmh3_cuda_stream_begin_capture(cudaStream_t stream) {
+    return static_cast<int>(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+}
+
+extern "C" int mmh3_cuda_stream_end_capture(cudaStream_t stream, cudaGraph_t *graph) {
+    return static_cast<int>(cudaStreamEndCapture(stream, graph));
+}
+
+extern "C" int mmh3_cuda_graph_instantiate(cudaGraphExec_t *exec, cudaGraph_t graph) {
+    return static_cast<int>(cudaGraphInstantiateWithFlags(exec, graph, 0));
+}
+
+extern "C" int mmh3_cuda_graph_launch(cudaGraphExec_t exec, cudaStream_t stream) {
+    return static_cast<int>(cudaGraphLaunch(exec, stream));
+}
+
+extern "C" int mmh3_cuda_graph_destroy(cudaGraph_t graph) {
+    return static_cast<int>(cudaGraphDestroy(graph));
+}
+
+extern "C" int mmh3_cuda_graph_exec_destroy(cudaGraphExec_t exec) {
+    return static_cast<int>(cudaGraphExecDestroy(exec));
+}
+
+extern "C" int mmh3_cuda_stream_synchronize(cudaStream_t stream) {
+    return static_cast<int>(cudaStreamSynchronize(stream));
+}
+
+extern "C" int mmh3_cuda_device_synchronize() {
+    return static_cast<int>(cudaDeviceSynchronize());
 }
