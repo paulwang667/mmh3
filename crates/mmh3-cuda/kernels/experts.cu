@@ -25,7 +25,7 @@ __global__ void q4k_bpr_kernel(const uint8_t* w, const float* x, float* y, int r
 __global__ void f32_bpr_kernel(const float* w, const float* x, float* y, int rows, int cols);
 __global__ void q5k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q6k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
-__global__ void q8_0_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
+__global__ void q8_0_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols, int epilogue, float escale);
 __global__ void q4k_matvec_v3_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q5k_matvec_v3_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q6k_matvec_v3_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
@@ -159,8 +159,25 @@ extern "C" int mmh3_cuda_q4k_swiglu(const void* gate, const void* up, const floa
 extern "C" int mmh3_cuda_q8_0_matvec(const void* w, const float* x, float* y,
                                      int rows, int cols, cudaStream_t stream) {
     if (rows <= 0 || cols % 32 != 0) return static_cast<int>(cudaErrorInvalidValue);
+    if (cols <= 256) {
+        dim3 grid(static_cast<uint>((rows + 7) / 8));
+        q8_0_matvec_warp_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const uint8_t*>(w), x, y, rows, cols);
+    } else {
+        q8_0_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+            static_cast<const uint8_t*>(w), x, y, rows, cols, 0, 0.0f);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int mmh3_cuda_q8_0_matvec_epi(const uint8_t* w, const float* x, float* y,
+                                         int rows, int cols, int epilogue, float escale,
+                                         cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 32 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     q8_0_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
-        static_cast<const uint8_t*>(w), x, y, rows, cols);
+        w, x, y, rows, cols, epilogue, escale);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -498,7 +515,7 @@ static __device__ __forceinline__ float bpr_reduce_sum(float v, float* shared) {
 }
 
 __global__ void q8_0_bpr_kernel(const uint8_t* w, const float* x, float* y,
-                                int rows, int cols) {
+                                int rows, int cols, int epilogue, float escale) {
     __shared__ float red[8];
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
@@ -519,7 +536,16 @@ __global__ void q8_0_bpr_kernel(const uint8_t* w, const float* x, float* y,
                   + static_cast<float>(static_cast<int8_t>(packed >> 24)) * xv.w);
     }
     acc = bpr_reduce_sum(acc, red);
-    if (tid == 0) y[r] = acc;
+    if (tid == 0) {
+        if (epilogue == 1) {
+            const float t = acc * escale;
+            y[r] = t / (1.0f + expf(-t));
+        } else if (epilogue == 2) {
+            y[r] = 2.0f / (1.0f + expf(-(acc * escale)));
+        } else {
+            y[r] = acc;
+        }
+    }
 }
 
 // Q4_K warp-per-row v3: each lane processes 8 consecutive elements per
@@ -856,21 +882,27 @@ static __device__ __forceinline__ float moe_warp_dot(const uint8_t* w, uint row,
     const uint8_t* rowp = w + static_cast<size_t>(row) * (cols / BS) * BSB;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    // Two interleaved chunk streams (independent accumulators).
-    for (int i0 = static_cast<int>(lane) * 4; i0 < cols; i0 += 256) {
+    // Two interleaved chunk streams (independent accumulators); each
+    // stream step processes 8 consecutive elements as two 4-chunks
+    // sharing one scale load per quant branch via moe_chunk4 pairs.
+    for (int i0 = static_cast<int>(lane) * 8; i0 < cols; i0 += 512) {
         {
             const int i = i0;
             const uint b = static_cast<uint>(i) / BS;
             const uint j = static_cast<uint>(i) % BS;
-            const float4 xv = *reinterpret_cast<const float4*>(x + i);
-            acc0 += moe_chunk4<Q>(rowp + b * BSB, j, xv);
+            const float4 xv0 = *reinterpret_cast<const float4*>(x + i);
+            const float4 xv1 = *reinterpret_cast<const float4*>(x + i + 4);
+            acc0 += moe_chunk4<Q>(rowp + b * BSB, j, xv0);
+            acc0 += moe_chunk4<Q>(rowp + b * BSB, j + 4, xv1);
         }
-        if (i0 + 128 < cols) {
-            const int i = i0 + 128;
+        if (i0 + 256 < cols) {
+            const int i = i0 + 256;
             const uint b = static_cast<uint>(i) / BS;
             const uint j = static_cast<uint>(i) % BS;
-            const float4 xv = *reinterpret_cast<const float4*>(x + i);
-            acc1 += moe_chunk4<Q>(rowp + b * BSB, j, xv);
+            const float4 xv0 = *reinterpret_cast<const float4*>(x + i);
+            const float4 xv1 = *reinterpret_cast<const float4*>(x + i + 4);
+            acc1 += moe_chunk4<Q>(rowp + b * BSB, j, xv0);
+            acc1 += moe_chunk4<Q>(rowp + b * BSB, j + 4, xv1);
         }
     }
     return warp_reduce_sum(acc0 + acc1);
@@ -986,4 +1018,61 @@ __global__ void f32_bpr_kernel(const float* w, const float* x, float* y,
     }
     acc = bpr_reduce_sum(acc, red);
     if (tid == 0) y[r] = acc;
+}
+
+// F32 BPR with sigmoid epilogue (SSM beta gate).
+__global__ void f32_bpr_sigmoid_kernel(const float* w, const float* x, float* y,
+                                       int rows, int cols) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+    const float* row = w + static_cast<size_t>(r) * cols;
+    float acc = 0.0f;
+    for (int i0 = tid * 4; i0 < cols; i0 += 1024) {
+        const float4 wv = *reinterpret_cast<const float4*>(row + i0);
+        const float4 xv = *reinterpret_cast<const float4*>(x + i0);
+        acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
+    acc = bpr_reduce_sum(acc, red);
+    if (tid == 0) y[r] = 1.0f / (1.0f + expf(-acc));
+}
+
+extern "C" int mmh3_cuda_f32_matvec_sigmoid(const float* w, const float* x, float* y,
+                                            int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 4 != 0) return static_cast<int>(cudaErrorInvalidValue);
+    f32_bpr_sigmoid_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(w, x, y, rows, cols);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// F32 BPR with GatedDeltaNet g epilogue: y[i] = -expA[i] * softplus(acc + dtBias[i]).
+__global__ void f32_bpr_gbeta_kernel(const float* w, const float* x, float* y,
+                                     const float* expA, const float* dtBias,
+                                     int rows, int cols) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+    const float* row = w + static_cast<size_t>(r) * cols;
+    float acc = 0.0f;
+    for (int i0 = tid * 4; i0 < cols; i0 += 1024) {
+        const float4 wv = *reinterpret_cast<const float4*>(row + i0);
+        const float4 xv = *reinterpret_cast<const float4*>(x + i0);
+        acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
+    acc = bpr_reduce_sum(acc, red);
+    if (tid == 0) {
+        const float a = acc + dtBias[r];
+        const float sp = (a > 20.0f) ? a : log1pf(expf(a));
+        y[r] = expA[r] * sp; // expA buffer holds -exp(A_log) (already negated)
+    }
+}
+
+extern "C" int mmh3_cuda_f32_matvec_gbeta(const float* w, const float* x, float* y,
+                                          const float* expA, const float* dtBias,
+                                          int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 4 != 0) return static_cast<int>(cudaErrorInvalidValue);
+    f32_bpr_gbeta_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(
+        w, x, y, expA, dtBias, rows, cols);
+    return static_cast<int>(cudaGetLastError());
 }

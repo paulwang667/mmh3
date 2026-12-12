@@ -1019,3 +1019,26 @@ extern "C" int mmh3_cuda_expand_qkv_par(const float* x, float* q, float* k, floa
         x, q, k, v, key_heads, value_heads, head_k, head_v);
     return static_cast<int>(cudaGetLastError());
 }
+
+// Fused gated mean: y[j] = mean_s( normed[s,j] * sigmoid(gate[s,j]) ).
+// Replaces mul_sigmoid + hc_mean (same summation order as both kernels).
+__global__ void hc_mean_sigmoid_kernel(const float* normed, const float* gate,
+                                       float* y, int hidden, int hc) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= hidden) return;
+    float sum = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        const int off = s * hidden + j;
+        sum += normed[off] * sigmoid_f(gate[off]);
+    }
+    y[j] = sum / static_cast<float>(hc);
+}
+
+extern "C" int mmh3_cuda_hc_mean_sigmoid(const float* normed, const float* gate,
+                                         float* y, int hidden, int hc,
+                                         cudaStream_t stream) {
+    if (hidden <= 0 || hc <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    dim3 grid(static_cast<uint>((hidden + 255) / 256));
+    hc_mean_sigmoid_kernel<<<grid, 256, 0, stream>>>(normed, gate, y, hidden, hc);
+    return static_cast<int>(cudaGetLastError());
+}

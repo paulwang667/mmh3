@@ -62,6 +62,10 @@ unsafe extern "C" {
     fn mmh3_cuda_indexer_scores(q: *const f32, pooled: *const f32, scores: *mut f32, groups: c_int, heads: c_int, dim: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_router_topk(logits: *const f32, out_buf: *mut c_void, experts: c_int, topk: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_moe_swiglu(arena: *mut c_void, slot_bytes: usize, table: *const c_void, indices: *const c_void, x: *const f32, act: *mut f32, layer: c_int, experts_per_layer: c_int, topk: c_int, hidden: c_int, intermediate: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_q8_0_matvec_epi(w: *const u8, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, epilogue: c_int, escale: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_f32_matvec_sigmoid(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, cols: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_f32_matvec_gbeta(w: *const f32, x: *const f32, y: *mut f32, exp_a: *const f32, dt_bias: *const f32, rows: c_int, cols: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_hc_mean_sigmoid(normed: *const f32, gate: *const f32, y: *mut f32, hidden: c_int, hc: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_moe_down(arena: *mut c_void, slot_bytes: usize, table: *const c_void, indices: *const c_void, weights: *const f32, act: *const f32, acc: *mut f32, layer: c_int, experts_per_layer: c_int, topk: c_int, hidden: c_int, intermediate: c_int, stream: *mut c_void) -> c_int;
 }
 
@@ -123,6 +127,42 @@ impl UpMat {
 
 /// One quantized matvec launch (single token row). All launches go to the
 /// legacy default stream, so ordering against copies is automatic.
+/// matvec with silu(acc * s) epilogue fused (HC down branch).
+fn matvec_silu_scale(w: &UpMat, x: *const c_void, y: *mut c_void, s: f32, stream: *mut c_void) -> Result<(), String> {
+    if w.quant == crate::dequant::Quant::Q8_0 {
+        return launch(unsafe {
+            mmh3_cuda_q8_0_matvec_epi(w.ptr().cast::<u8>(), x.cast::<f32>(), y.cast::<f32>(),
+                                      w.rows as c_int, w.cols as c_int, 1, s, stream)
+        });
+    }
+    matvec(w, x, y, stream)?;
+    launch(unsafe { mmh3_cuda_scale_silu(y.cast::<f32>(), y.cast::<f32>(), w.rows as c_int, s, stream) })
+}
+
+/// matvec with 2*sigmoid(acc * s) epilogue fused (HC inject branch).
+fn matvec_2sigmoid_scale(w: &UpMat, x: *const c_void, y: *mut c_void, s: f32, stream: *mut c_void) -> Result<(), String> {
+    if w.quant == crate::dequant::Quant::Q8_0 {
+        return launch(unsafe {
+            mmh3_cuda_q8_0_matvec_epi(w.ptr().cast::<u8>(), x.cast::<f32>(), y.cast::<f32>(),
+                                      w.rows as c_int, w.cols as c_int, 2, s, stream)
+        });
+    }
+    matvec(w, x, y, stream)?;
+    launch(unsafe { mmh3_cuda_scale_2sigmoid(y.cast::<f32>(), y.cast::<f32>(), w.rows as c_int, s, stream) })
+}
+
+/// matvec with sigmoid epilogue (SSM beta); F32 fast path.
+fn matvec_sigmoid(w: &UpMat, x: *const c_void, y: *mut c_void, stream: *mut c_void) -> Result<(), String> {
+    if w.quant == crate::dequant::Quant::F32 {
+        return launch(unsafe {
+            mmh3_cuda_f32_matvec_sigmoid(w.ptr().cast::<f32>(), x.cast::<f32>(), y.cast::<f32>(),
+                                         w.rows as c_int, w.cols as c_int, stream)
+        });
+    }
+    matvec(w, x, y, stream)?;
+    launch(unsafe { mmh3_cuda_unary(y.cast::<f32>(), y.cast::<f32>(), w.rows as c_int, 2, 0.0, stream) })
+}
+
 fn matvec(w: &UpMat, x: *const c_void, y: *mut c_void, stream: *mut c_void) -> Result<(), String> {
     let (rows, cols) = (w.rows as c_int, w.cols as c_int);
     let code = unsafe {
@@ -732,13 +772,10 @@ impl CudaResModel {
             mmh3_cuda_rms_norm_par(fptr(&sc.wide), fptr(&hc.norm), fptr(&sc.normed),
                                    streams as c_int, hidden as c_int, streams as c_int, eps, sc.stream)
         })?;
-        matvec(&hc.down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, sc.stream)?;
-        launch(unsafe { mmh3_cuda_scale_silu(fptr(&sc.low), fptr(&sc.low), hc.down.rows as c_int, 1.0 / streams as f32, sc.stream) })?;
+        matvec_silu_scale(&hc.down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, 1.0 / streams as f32, sc.stream)?;
         matvec(&hc.up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void, sc.stream)?;
-        launch(unsafe { mmh3_cuda_mul_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.gated), (hidden * streams) as c_int, sc.stream) })?;
-        launch(unsafe { mmh3_cuda_hc_mean(fptr(&sc.gated), fptr(&sc.mixed), 1, hidden as c_int, streams as c_int, sc.stream) })?;
-        matvec(&hc.inject, fptr(&sc.normed) as *mut c_void, fptr(&sc.inject) as *mut c_void, sc.stream)?;
-        launch(unsafe { mmh3_cuda_scale_2sigmoid(fptr(&sc.inject), fptr(&sc.inject), streams as c_int, 1.0 / streams as f32, sc.stream) })?;
+        launch(unsafe { mmh3_cuda_hc_mean_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.mixed), hidden as c_int, streams as c_int, sc.stream) })?;
+        matvec_2sigmoid_scale(&hc.inject, fptr(&sc.normed) as *mut c_void, fptr(&sc.inject) as *mut c_void, 1.0 / streams as f32, sc.stream)?;
         Ok(())
     }
 
@@ -756,13 +793,23 @@ impl CudaResModel {
                                   fptr(&sc.conv_out), layer.conv_channels as c_int, sc.stream)
         })?;
         let z_ptr = ptr_at(sc.qkvz.pointer(), layer.conv_channels * 4).cast::<f32>();
-        matvec(&layer.beta, fptr(&sc.mixed) as *mut c_void, fptr(&sc.beta_pre) as *mut c_void, sc.stream)?;
-        matvec(&layer.alpha, fptr(&sc.mixed) as *mut c_void, fptr(&sc.alpha) as *mut c_void, sc.stream)?;
-        launch(unsafe {
-            mmh3_cuda_g_beta(fptr(&sc.alpha), fptr(&sc.beta_pre), fptr(&layer.dt_bias),
-                             fptr(&layer.neg_exp_a), fptr(&sc.g), fptr(&sc.beta),
-                             layer.value_heads as c_int, sc.stream)
-        })?;
+        if layer.alpha.quant == crate::dequant::Quant::F32 {
+            // Fused gates: beta = sigmoid(beta @ x), g = neg_exp_a * softplus(alpha @ x + dt_bias).
+            matvec_sigmoid(&layer.beta, fptr(&sc.mixed) as *mut c_void, fptr(&sc.beta) as *mut c_void, sc.stream)?;
+            launch(unsafe {
+                mmh3_cuda_f32_matvec_gbeta(layer.alpha.ptr().cast::<f32>(), fptr(&sc.mixed),
+                                           fptr(&sc.g), fptr(&layer.neg_exp_a), fptr(&layer.dt_bias),
+                                           layer.alpha.rows as c_int, layer.alpha.cols as c_int, sc.stream)
+            })?;
+        } else {
+            matvec(&layer.beta, fptr(&sc.mixed) as *mut c_void, fptr(&sc.beta_pre) as *mut c_void, sc.stream)?;
+            matvec(&layer.alpha, fptr(&sc.mixed) as *mut c_void, fptr(&sc.alpha) as *mut c_void, sc.stream)?;
+            launch(unsafe {
+                mmh3_cuda_g_beta(fptr(&sc.alpha), fptr(&sc.beta_pre), fptr(&layer.dt_bias),
+                                 fptr(&layer.neg_exp_a), fptr(&sc.g), fptr(&sc.beta),
+                                 layer.value_heads as c_int, sc.stream)
+            })?;
+        }
         launch(unsafe {
             mmh3_cuda_expand_qkv_par(fptr(&sc.conv_out), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
                                  layer.key_heads as c_int, layer.value_heads as c_int,
@@ -1025,11 +1072,9 @@ impl CudaResModel {
             mmh3_cuda_rms_norm_par(fptr(&sc.wide), fptr(&self.head_norm), fptr(&sc.normed),
                                    streams as c_int, hidden as c_int, streams as c_int, eps, sc.stream)
         })?;
-        matvec(&self.head_down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, sc.stream)?;
-        launch(unsafe { mmh3_cuda_scale_silu(fptr(&sc.low), fptr(&sc.low), self.head_down.rows as c_int, 1.0 / streams as f32, sc.stream) })?;
+        matvec_silu_scale(&self.head_down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, 1.0 / streams as f32, sc.stream)?;
         matvec(&self.head_up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void, sc.stream)?;
-        launch(unsafe { mmh3_cuda_mul_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.gated), (hidden * streams) as c_int, sc.stream) })?;
-        launch(unsafe { mmh3_cuda_hc_mean(fptr(&sc.gated), fptr(&sc.mixed), 1, hidden as c_int, streams as c_int, sc.stream) })?;
+        launch(unsafe { mmh3_cuda_hc_mean_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.mixed), hidden as c_int, streams as c_int, sc.stream) })?;
         matvec(&self.head, fptr(&sc.mixed) as *mut c_void, fptr(&sc.logits) as *mut c_void, sc.stream)
     }
 
