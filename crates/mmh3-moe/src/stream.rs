@@ -538,6 +538,119 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
         })
     }
 
+    /// Resident mode: read and upload every expert in the checkpoint up
+    /// front (one slot per expert, in layer/expert order) and admit them
+    /// all to the cache. Requires `device.slots() >= layers * experts`.
+    /// Afterwards `enter` never reads from disk; the cost moves to a
+    /// startup preload that overlaps reads with device copies.
+    pub fn preload_all(&mut self) -> Result<usize, String> {
+        self.preload_all_threads(8)
+    }
+
+    /// `preload_all` with `threads` parallel readers. Reads (the slow part
+    /// on a cold page cache) fan out across threads; uploads stay on the
+    /// calling thread in slot order. Slots are preassigned by linear
+    /// (layer, expert) index, so completion order does not matter.
+    pub fn preload_all_threads(&mut self, threads: usize) -> Result<usize, String> {
+        let plan: Vec<usize> = self.tensors.iter().map(|t| t[0].experts() as usize).collect();
+        let total_experts: usize = plan.iter().sum();
+        if total_experts > self.device.slots() {
+            return Err(format!(
+                "preload needs {total_experts} slots but the arena has {}",
+                self.device.slots()
+            ));
+        }
+        // Materialize the (layer, expert, slot) work list up front.
+        let mut work: Vec<(usize, ExpertId)> = Vec::with_capacity(total_experts);
+        let mut slot = 0usize;
+        for (layer, &experts) in plan.iter().enumerate() {
+            for expert in 0..experts {
+                work.push((slot, ExpertId::new(layer, expert)));
+                slot += 1;
+            }
+        }
+        // Copy the (Copy) source references and clone the tensor table so
+        // reader threads hold no borrow on `self` while uploads mutate it.
+        let tensors_owned = self.tensors.clone();
+        let (single_file, split_set) = match &self.source {
+            ExpertSource::Single(file) => (Some(*file), None),
+            ExpertSource::Split(set) => (None, Some(*set)),
+        };
+        let tensors = &tensors_owned;
+        let (tx, rx) = channel::<(usize, ExpertId, Result<ExpertWeights, String>)>();
+        let threads = threads.max(1).min(total_experts.max(1));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let chunk = work.len().div_ceil(threads);
+            for part in work.chunks(chunk) {
+                let tx = tx.clone();
+                let part = part.to_vec();
+                handles.push(scope.spawn(move || {
+                    for &(slot, id) in &part {
+                        let read = (|| -> Result<ExpertWeights, String> {
+                            let layer_tensors = tensors.get(id.layer)
+                                .ok_or_else(|| format!("no tensors for layer {}", id.layer))?;
+                            let mut matrices = Vec::with_capacity(3);
+                            let mut quants = [crate::dequant::Quant::Q4K; 3];
+                            for (i, info) in layer_tensors.iter().enumerate() {
+                                matrices.push(match (single_file, split_set) {
+                                    (Some(file), _) => file.read_expert(info, id.expert)
+                                        .map_err(|e| format!("{id:?}: {e}"))?,
+                                    (_, Some(set)) => set.read_expert(info, id.expert)
+                                        .map_err(|e| format!("{id:?}: {e}"))?,
+                                    (None, None) => unreachable!("source copied above"),
+                                });
+                                quants[i] = info.dtype.quant()
+                                    .ok_or("an expert tensor is not a supported quant")?;
+                            }
+                            Ok(ExpertWeights {
+                                id,
+                                quants,
+                                gate: matrices.remove(0),
+                                up: matrices.remove(0),
+                                down: matrices.remove(0),
+                            })
+                        })();
+                        let _ = tx.send((slot, id, read));
+                    }
+                }));
+            }
+            drop(tx);
+            let mut done = 0usize;
+            let mut first_error: Option<String> = None;
+            while let Ok((slot, id, read)) = rx.recv() {
+                match read {
+                    Ok(weights) => {
+                        self.claim_slot(slot, id);
+                        if let Err(error) = self.device.upload(slot, &weights) {
+                            if first_error.is_none() {
+                                first_error = Some(format!("uploading {id:?}: {error}"));
+                            }
+                        } else {
+                            self.cache.observe(id, self.step);
+                        }
+                    }
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+                done += 1;
+                if done % 2048 == 0 {
+                    eprintln!("preload: {done}/{total_experts} experts resident");
+                }
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(done),
+            }
+        })
+    }
+
     /// Wait for all prefetched copies that are needed by `routing` and return their slots.
     ///
     /// This is where prediction meets reality: an expert that was not prefetched is read now, and

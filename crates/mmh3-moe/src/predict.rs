@@ -107,11 +107,9 @@ impl RouterPredictor {
         let mut scores = vec![0f32; self.experts];
         for (expert, score) in scores.iter_mut().enumerate() {
             let row = &router[expert * self.hidden..(expert + 1) * self.hidden];
-            *score = row
-                .iter()
-                .zip(&normalized)
-                .map(|(&weight, &value)| weight * value)
-                .sum();
+            // 4-partial dot (vectorizable) instead of a sequential sum:
+            // predictions only steer staging, so the rounding shift is free.
+            *score = crate::qwen4::dot_f32(row, &normalized);
         }
         Routing::top_k(&scores, k)
     }

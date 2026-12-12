@@ -36,7 +36,36 @@ pub enum MatrixData {
         rows: usize,
         cols: usize,
     },
+    /// Dense weights kept quantized in a CUDA buffer (Linux hybrid path):
+    /// `matmul` uploads the activation row, launches the fused block-quant
+    /// kernel, and reads the result back, per call. Scratch buffers are
+    /// shared behind a mutex (matmul takes `&self`).
+    #[cfg(target_os = "linux")]
+    CudaQuant {
+        buffer: std::sync::Arc<mmh3_cuda::DeviceBuffer>,
+        quant: Quant,
+        scratch: std::sync::Arc<std::sync::Mutex<CudaScratch>>,
+    },
 }
+
+/// Per-matrix CUDA scratch (activation in / result out), grown on demand.
+#[cfg(target_os = "linux")]
+pub struct CudaScratch {
+    x: Option<mmh3_cuda::DeviceBuffer>,
+    y: Option<mmh3_cuda::DeviceBuffer>,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmh3_cuda_q4k_matvec(w: *const std::ffi::c_void, x: *const f32, y: *mut f32, rows: std::ffi::c_int, cols: std::ffi::c_int, stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+    fn mmh3_cuda_q5k_matvec(w: *const std::ffi::c_void, x: *const f32, y: *mut f32, rows: std::ffi::c_int, cols: std::ffi::c_int, stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+    fn mmh3_cuda_q6k_matvec(w: *const std::ffi::c_void, x: *const f32, y: *mut f32, rows: std::ffi::c_int, cols: std::ffi::c_int, stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+    fn mmh3_cuda_q8_0_matvec(w: *const std::ffi::c_void, x: *const f32, y: *mut f32, rows: std::ffi::c_int, cols: std::ffi::c_int, stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+    fn mmh3_cuda_f32_matvec(w: *const f32, x: *const f32, y: *mut f32, rows: std::ffi::c_int, cols: std::ffi::c_int, stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+}
+
+/// Cumulative CPU SSM forward time (ns), for `MMH3_TIMING` reports.
+pub static SSM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cumulative GPU matmul time (ns) and call count, for `MMH3_TIMING` reports.
 pub static GPU_MATMUL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -51,6 +80,8 @@ impl std::fmt::Debug for MatrixData {
             Self::Gpu { weight, .. } => write!(f, "Gpu({}x{})", weight.shape()[0], weight.shape()[1]),
             #[cfg(target_os = "macos")]
             Self::GpuQuant { rows, cols, .. } => write!(f, "GpuQuant({rows}x{cols})"),
+            #[cfg(target_os = "linux")]
+            Self::CudaQuant { quant, .. } => write!(f, "CudaQuant({quant:?})"),
         }
     }
 }
@@ -75,7 +106,7 @@ fn par_threads() -> usize {
 
 /// Dot product with four partial sums (breaks the FP reduction chain so the
 /// loop pipelines instead of serializing on one accumulator).
-fn dot_f32(row: &[f32], xv: &[f32]) -> f32 {
+pub(crate) fn dot_f32(row: &[f32], xv: &[f32]) -> f32 {
     let mut p = [0.0f32; 4];
     let mut chunks = row.chunks_exact(4).zip(xv.chunks_exact(4));
     for (a4, b4) in &mut chunks {
@@ -197,6 +228,56 @@ impl Matrix {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            MatrixData::CudaQuant { buffer, quant, scratch } => {
+                // Hybrid dense path: per-token-row upload + fused kernel +
+                // readback on the default stream. Launch/sync latency bounds
+                // this (~15-30us per call); weights never leave the device.
+                let started = std::time::Instant::now();
+                let err = |e: mmh3_cuda::CudaError| e.to_string();
+                let mut guard = scratch.lock().unwrap();
+                let x_bytes = self.cols * std::mem::size_of::<f32>();
+                let y_bytes = self.rows * std::mem::size_of::<f32>();
+                if guard.x.as_ref().map_or(true, |b| b.bytes() != x_bytes) {
+                    guard.x = Some(mmh3_cuda::DeviceBuffer::new(x_bytes).map_err(err)?);
+                }
+                if guard.y.as_ref().map_or(true, |b| b.bytes() != y_bytes) {
+                    guard.y = Some(mmh3_cuda::DeviceBuffer::new(y_bytes).map_err(err)?);
+                }
+                let CudaScratch { x: xbuf, y: ybuf } = &mut *guard;
+                let xbuf = xbuf.as_mut().unwrap();
+                let ybuf = ybuf.as_mut().unwrap();
+                let w_ptr = buffer.pointer().cast::<f32>();
+                let x_ptr = xbuf.pointer().cast::<f32>();
+                let y_ptr = ybuf.pointer().cast::<f32>();
+                for t in 0..tokens {
+                    let row = &x[t * self.cols..(t + 1) * self.cols];
+                    let row_bytes = unsafe {
+                        std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len() * 4)
+                    };
+                    xbuf.copy_from_host(row_bytes).map_err(err)?;
+                    let code = unsafe {
+                        match *quant {
+                            Quant::Q4K => mmh3_cuda_q4k_matvec(w_ptr.cast(), x_ptr, y_ptr, self.rows as std::ffi::c_int, self.cols as std::ffi::c_int, std::ptr::null_mut()),
+                            Quant::Q5K => mmh3_cuda_q5k_matvec(w_ptr.cast(), x_ptr, y_ptr, self.rows as std::ffi::c_int, self.cols as std::ffi::c_int, std::ptr::null_mut()),
+                            Quant::Q6K => mmh3_cuda_q6k_matvec(w_ptr.cast(), x_ptr, y_ptr, self.rows as std::ffi::c_int, self.cols as std::ffi::c_int, std::ptr::null_mut()),
+                            Quant::Q8_0 => mmh3_cuda_q8_0_matvec(w_ptr.cast(), x_ptr, y_ptr, self.rows as std::ffi::c_int, self.cols as std::ffi::c_int, std::ptr::null_mut()),
+                            Quant::F32 => mmh3_cuda_f32_matvec(w_ptr, x_ptr, y_ptr, self.rows as std::ffi::c_int, self.cols as std::ffi::c_int, std::ptr::null_mut()),
+                            _ => return Err("CudaQuant holds an unsupported quant".into()),
+                        }
+                    };
+                    mmh3_cuda::check(code).map_err(err)?;
+                    let out_row = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out[t * self.rows..(t + 1) * self.rows].as_mut_ptr().cast::<u8>(),
+                            self.rows * 4,
+                        )
+                    };
+                    ybuf.copy_to_host(out_row).map_err(err)?;
+                }
+                GPU_MATMUL_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                GPU_MATMUL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(target_os = "macos")]
             MatrixData::Gpu { device, weight } => {
                 let started = std::time::Instant::now();
@@ -242,6 +323,15 @@ impl Matrix {
                 let per_row = row_bytes(*quant, self.cols).ok_or("the quantized input width is not block-aligned")?;
                 let mut row = vec![0.0f32; self.cols];
                 quant.dequantize_row(&bytes[index * per_row..(index + 1) * per_row], self.cols, &mut row)?;
+                Ok(row)
+            }
+            #[cfg(target_os = "linux")]
+            MatrixData::CudaQuant { buffer, quant, .. } => {
+                let per_row = row_bytes(*quant, self.cols).ok_or("the quantized input width is not block-aligned")?;
+                let mut bytes = vec![0u8; per_row];
+                buffer.copy_range_to_host(index * per_row, &mut bytes).map_err(|e| e.to_string())?;
+                let mut row = vec![0.0f32; self.cols];
+                quant.dequantize_row(&bytes, self.cols, &mut row)?;
                 Ok(row)
             }
             #[cfg(target_os = "macos")]
@@ -291,6 +381,14 @@ impl Matrix {
                 }
                 Matrix::from_quant(*quant, out, self.cols, rows.len())
             }
+            #[cfg(target_os = "linux")]
+            MatrixData::CudaQuant { .. } => {
+                let mut out = Vec::with_capacity(rows.len() * self.cols);
+                for &r in rows {
+                    out.extend_from_slice(&self.row_vec(r)?);
+                }
+                Matrix::new(rows.len(), self.cols, out)
+            }
             #[cfg(target_os = "macos")]
             MatrixData::Gpu { .. } => Err("gather_rows needs a CPU-stored matrix".into()),
             #[cfg(target_os = "macos")]
@@ -309,6 +407,17 @@ impl Matrix {
             )),
             MatrixData::Quant { quant, bytes } => {
                 let per_row = row_bytes(*quant, self.cols).ok_or("the quantized input width is not block-aligned")?;
+                let split = at * per_row;
+                Ok((
+                    Matrix { rows: at, cols: self.cols, data: MatrixData::Quant { quant: *quant, bytes: bytes[..split].to_vec() } },
+                    Matrix { rows: self.rows - at, cols: self.cols, data: MatrixData::Quant { quant: *quant, bytes: bytes[split..].to_vec() } },
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            MatrixData::CudaQuant { buffer, quant, .. } => {
+                let per_row = row_bytes(*quant, self.cols).ok_or("the quantized input width is not block-aligned")?;
+                let mut bytes = vec![0u8; buffer.bytes()];
+                buffer.copy_to_host(&mut bytes).map_err(|e| e.to_string())?;
                 let split = at * per_row;
                 Ok((
                     Matrix { rows: at, cols: self.cols, data: MatrixData::Quant { quant: *quant, bytes: bytes[..split].to_vec() } },
@@ -336,6 +445,14 @@ impl Matrix {
             MatrixData::Quant { quant, bytes } => {
                 let mut values = vec![0.0f32; self.rows * self.cols];
                 quant.dequantize_row(bytes, values.len(), &mut values)?;
+                Ok(values)
+            }
+            #[cfg(target_os = "linux")]
+            MatrixData::CudaQuant { buffer, quant, .. } => {
+                let mut bytes = vec![0u8; buffer.bytes()];
+                buffer.copy_to_host(&mut bytes).map_err(|e| e.to_string())?;
+                let mut values = vec![0.0f32; self.rows * self.cols];
+                quant.dequantize_row(&bytes, values.len(), &mut values)?;
                 Ok(values)
             }
             #[cfg(target_os = "macos")]
@@ -396,6 +513,75 @@ impl Matrix {
             cols: self.cols,
             data: MatrixData::GpuQuant { device: device.clone(), weight, rows: self.rows, cols: self.cols },
         })
+    }
+
+    /// Upload this matrix to CUDA (Linux hybrid dense path), replacing its
+    /// storage. Quantized matrices keep their block bytes on device; F16/BF16
+    /// materialize to f32 on the host first. `matmul` then dispatches per
+    /// token row with upload + kernel + readback.
+    #[cfg(target_os = "linux")]
+    pub fn to_cuda(&self) -> Result<Matrix, String> {
+        fn upload(rows: usize, cols: usize, quant: Quant, bytes: &[u8]) -> Result<Matrix, String> {
+            if std::env::var_os("MMH3_DEBUG_CUDA_ALLOC").is_some() {
+                let free = mmh3_cuda::free_bytes().map(|b| b / (1 << 20)).unwrap_or(0);
+                eprintln!("[cuda-alloc] {quant:?} {rows}x{cols} {} MiB (free {free} MiB)", bytes.len() / (1 << 20));
+            }
+            let mut buffer = mmh3_cuda::DeviceBuffer::new(bytes.len()).map_err(|e| e.to_string())?;
+            buffer.copy_from_host(bytes).map_err(|e| e.to_string())?;
+            Ok(Matrix {
+                rows,
+                cols,
+                data: MatrixData::CudaQuant {
+                    buffer: std::sync::Arc::new(buffer),
+                    quant,
+                    scratch: std::sync::Arc::new(std::sync::Mutex::new(CudaScratch { x: None, y: None })),
+                },
+            })
+        }
+        match &self.data {
+            MatrixData::CudaQuant { .. } => Ok(self.clone()),
+            MatrixData::Quant { quant: Quant::F16 | Quant::Bf16, .. } => {
+                let values = self.to_f32_values()?;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4)
+                };
+                upload(self.rows, self.cols, Quant::F32, bytes)
+            }
+            MatrixData::Quant { quant, bytes } => upload(self.rows, self.cols, *quant, bytes),
+            MatrixData::F32(data) => {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4)
+                };
+                upload(self.rows, self.cols, Quant::F32, bytes)
+            }
+        }
+    }
+
+    /// (quant, bytes) ready to upload to CUDA for the resident path.
+    /// F16/BF16 materialize to f32; CudaQuant downloads its device bytes.
+    #[cfg(target_os = "linux")]
+    pub fn upload_source(&self) -> Result<(Quant, Vec<u8>), String> {
+        match &self.data {
+            MatrixData::Quant { quant: q @ (Quant::F16 | Quant::Bf16), .. } => {
+                let values = self.to_f32_values()?;
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4)
+                };
+                Ok((Quant::F32, bytes.to_vec()))
+            }
+            MatrixData::Quant { quant, bytes } => Ok((*quant, bytes.clone())),
+            MatrixData::F32(data) => {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4)
+                };
+                Ok((Quant::F32, bytes.to_vec()))
+            }
+            MatrixData::CudaQuant { buffer, quant, .. } => {
+                let mut bytes = vec![0u8; buffer.bytes()];
+                buffer.copy_to_host(&mut bytes).map_err(|e| e.to_string())?;
+                Ok((*quant, bytes))
+            }
+        }
     }
 
     /// Resident matmul: `x` (`[tokens, cols]`) times this GPU-stored weight,
@@ -573,6 +759,14 @@ impl HcMixer {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn to_cuda(&mut self) -> Result<(), String> {
+        self.down = self.down.to_cuda()?;
+        self.up = self.up.to_cuda()?;
+        self.inject = self.inject.to_cuda()?;
+        Ok(())
+    }
+
     /// `residual = residual + einsum(block_out, inject)` with `inject` centred on 1.
     pub fn combine(residual: &mut [f32], block_out: &[f32], inject: &[f32], hidden: usize, hc: usize, tokens: usize) {
         for t in 0..tokens {
@@ -734,6 +928,7 @@ pub fn delta_rule_recurrent_mapped(
     }
     let mut out = vec![0.0f32; tokens * value_heads * value_dim];
     let mut kv = vec![0.0f32; value_dim];
+    let mut deltas = vec![0.0f32; value_dim];
     for t in 0..tokens {
         for p in 0..value_heads {
             let sh = p % key_heads;
@@ -748,25 +943,36 @@ pub fn delta_rule_recurrent_mapped(
             for x in s.iter_mut() {
                 *x *= decay;
             }
-            for (i, kv_i) in kv.iter_mut().enumerate() {
-                let mut sum = 0.0f32;
-                for j in 0..key_dim {
-                    sum += s[j * value_dim + i] * (ksrc[j] * kn);
+            // Loop nest is j-outer/i-inner (contiguous state rows) instead
+            // of i-outer/j-inner: each output element still accumulates over
+            // j in ascending order, so results are bit-identical, but the
+            // inner loop streams contiguous memory and vectorizes.
+            kv.fill(0.0);
+            for j in 0..key_dim {
+                let kj = ksrc[j] * kn;
+                let srow = &s[j * value_dim..(j + 1) * value_dim];
+                for i in 0..value_dim {
+                    kv[i] += srow[i] * kj;
                 }
-                *kv_i = sum;
             }
             for i in 0..value_dim {
-                let delta = (vh[i] - kv[i]) * beta_t;
-                for j in 0..key_dim {
-                    s[j * value_dim + i] += (ksrc[j] * kn) * delta;
+                deltas[i] = (vh[i] - kv[i]) * beta_t;
+            }
+            for j in 0..key_dim {
+                let kj = ksrc[j] * kn;
+                let srow = &mut s[j * value_dim..(j + 1) * value_dim];
+                for i in 0..value_dim {
+                    srow[i] += kj * deltas[i];
                 }
             }
-            for (i, o) in out[(t * value_heads + p) * value_dim..(t * value_heads + p + 1) * value_dim].iter_mut().enumerate() {
-                let mut sum = 0.0f32;
-                for j in 0..key_dim {
-                    sum += s[j * value_dim + i] * ((qsrc[j] * qn) * scale);
+            let orow = &mut out[(t * value_heads + p) * value_dim..(t * value_heads + p + 1) * value_dim];
+            orow.fill(0.0);
+            for j in 0..key_dim {
+                let qj = (qsrc[j] * qn) * scale;
+                let srow = &s[j * value_dim..(j + 1) * value_dim];
+                for i in 0..value_dim {
+                    orow[i] += srow[i] * qj;
                 }
-                *o = sum;
             }
         }
     }
@@ -1261,35 +1467,35 @@ fn load_split_columns(
 #[derive(Clone)]
 pub struct SsmLayer {
     /// Fused Q/K/V/Z projection, `[12288, 2048]`; rows 0..8192 are QKV, 8192.. are Z.
-    qkv_z: Matrix,
+    pub(crate) qkv_z: Matrix,
     /// Beta projection `[32, 2048]` (sigmoid-gated delta-rule update).
-    beta: Matrix,
+    pub(crate) beta: Matrix,
     /// Alpha projection `[32, 2048]` (time-step input to the decay).
-    alpha: Matrix,
+    pub(crate) alpha: Matrix,
     /// Per-value-head log decay rate `[32]` (GGUF `ssm_a`).
-    a_log: Vec<f32>,
+    pub(crate) a_log: Vec<f32>,
     /// Per-value-head time-step bias `[32]` (GGUF `ssm_dt.bias`).
-    dt_bias: Vec<f32>,
+    pub(crate) dt_bias: Vec<f32>,
     /// Depthwise conv weight in `[channels, kernel]` layout.
-    conv_weight: Vec<f32>,
+    pub(crate) conv_weight: Vec<f32>,
     /// Number of input/output channels of the depthwise conv (8192).
-    conv_channels: usize,
+    pub(crate) conv_channels: usize,
     /// Convolution kernel width (4).
-    conv_kernel: usize,
+    pub(crate) conv_kernel: usize,
     /// RMSNormGated weight for the SSM output (128 values, *not* folded +1).
-    norm_weight: Vec<f32>,
+    pub(crate) norm_weight: Vec<f32>,
     /// Output projection `[2048, 4096]`.
-    out_proj: Matrix,
+    pub(crate) out_proj: Matrix,
     /// Number of value heads (32).
-    value_heads: usize,
+    pub(crate) value_heads: usize,
     /// Number of key heads (16).
-    key_heads: usize,
+    pub(crate) key_heads: usize,
     /// Per-head key dimension (128).
-    head_k: usize,
+    pub(crate) head_k: usize,
     /// Per-head value dimension (128).
-    head_v: usize,
+    pub(crate) head_v: usize,
     /// RMSNorm epsilon.
-    eps: f32,
+    pub(crate) eps: f32,
 }
 
 /// GPU-resident state of one SSM layer: recurrent state, conv state, and
@@ -1483,7 +1689,23 @@ impl SsmLayer {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn to_cuda(&mut self) -> Result<(), String> {
+        self.qkv_z = self.qkv_z.to_cuda()?;
+        self.beta = self.beta.to_cuda()?;
+        self.alpha = self.alpha.to_cuda()?;
+        self.out_proj = self.out_proj.to_cuda()?;
+        Ok(())
+    }
+
     pub fn forward(&self, x: &[f32], tokens: usize, state: &mut SsmState, conv_state: &mut Vec<f32>) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let result = self.forward_inner(x, tokens, state, conv_state);
+        SSM_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    fn forward_inner(&self, x: &[f32], tokens: usize, state: &mut SsmState, conv_state: &mut Vec<f32>) -> Result<Vec<f32>, String> {
         if x.len() != tokens * self.qkv_z.cols {
             return Err(format!(
                 "SSM input has {} values, expected {}",

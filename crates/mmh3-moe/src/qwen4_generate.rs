@@ -354,11 +354,15 @@ fn generate_qwen4_impl<C: CachePolicy, D: Device, C2: CachePolicy, D2: Device>(
     if timing {
         let ms = |ns: u64| ns as f64 / 1e6;
         eprintln!(
-            "[timing] decode forwards: {:.1}ms | enter: {:.1}ms | gpu matmul: {:.1}ms ({} calls)",
+            "[timing] decode forwards: {:.1}ms | enter: {:.1}ms | gpu matmul: {:.1}ms ({} calls) | ssm cpu: {:.1}ms | attn cpu: {:.1}ms | predict: {:.1}ms | eval: {:.1}ms",
             forward_ns as f64 / 1e6,
             ms(crate::qwen4_model::ENTER_NS.load(std::sync::atomic::Ordering::Relaxed)),
             ms(crate::qwen4::GPU_MATMUL_NS.load(std::sync::atomic::Ordering::Relaxed)),
             crate::qwen4::GPU_MATMUL_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            ms(crate::qwen4::SSM_NS.load(std::sync::atomic::Ordering::Relaxed)),
+            ms(crate::qwen4_attn::ATTN_NS.load(std::sync::atomic::Ordering::Relaxed)),
+            ms(crate::qwen4_model::PREDICT_NS.load(std::sync::atomic::Ordering::Relaxed)),
+            ms(crate::qwen4_model::EVAL_NS.load(std::sync::atomic::Ordering::Relaxed)),
         );
     }
     Ok(tokenizer.decode(&output_ids))

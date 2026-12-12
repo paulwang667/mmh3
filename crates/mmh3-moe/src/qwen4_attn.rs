@@ -183,6 +183,9 @@ impl KvState {
 }
 
 /// Full-attention layer: QSA sparse masked SDPA with sigmoid output gate.
+/// Cumulative CPU attention forward time (ns), for `MMH3_TIMING` reports.
+pub static ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Clone)]
 pub struct FullAttention {
     pub q: Matrix, pub k: Matrix, pub v: Matrix, pub out: Matrix,
@@ -220,7 +223,25 @@ impl FullAttention {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn to_cuda(&mut self) -> Result<(), String> {
+        self.q = self.q.to_cuda()?;
+        self.k = self.k.to_cuda()?;
+        self.v = self.v.to_cuda()?;
+        self.out = self.out.to_cuda()?;
+        self.indexer.q_proj = self.indexer.q_proj.to_cuda()?;
+        self.indexer.k_proj = self.indexer.k_proj.to_cuda()?;
+        Ok(())
+    }
+
     pub fn forward(&self, hidden: &[f32], tokens: usize, position: usize, cache: &mut KvState, layer: usize) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let result = self.forward_inner(hidden, tokens, position, cache, layer);
+        ATTN_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    fn forward_inner(&self, hidden: &[f32], tokens: usize, position: usize, cache: &mut KvState, layer: usize) -> Result<Vec<f32>, String> {
         let q_raw = self.q.matmul(hidden, tokens)?;
         let k_raw = self.k.matmul(hidden, tokens)?;
         let v_raw = self.v.matmul(hidden, tokens)?;
@@ -481,6 +502,15 @@ impl MoeGate {
         self.gate_shexp = self.gate_shexp.to_gpu(device)?;
         self.up_shexp = self.up_shexp.to_gpu(device)?;
         self.down_shexp = self.down_shexp.to_gpu(device)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn to_cuda(&mut self) -> Result<(), String> {
+        self.router = self.router.to_cuda()?;
+        self.gate_shexp = self.gate_shexp.to_cuda()?;
+        self.up_shexp = self.up_shexp.to_cuda()?;
+        self.down_shexp = self.down_shexp.to_cuda()?;
         Ok(())
     }
 

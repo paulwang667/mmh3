@@ -130,6 +130,27 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Upload every dense matrix (not the embedding table, which is row-
+    /// looked-up on the CPU) to CUDA for the hybrid dense path.
+    #[cfg(target_os = "linux")]
+    pub fn to_cuda(&mut self) -> Result<(), String> {
+        self.head = self.head.to_cuda()?;
+        self.head_down = self.head_down.to_cuda()?;
+        self.head_up = self.head_up.to_cuda()?;
+        for layer in &mut self.layers {
+            layer.attn_hc.to_cuda()?;
+            layer.ffn_hc.to_cuda()?;
+            if let Some(ssm) = &mut layer.ssm {
+                ssm.to_cuda()?;
+            }
+            if let Some(attn) = &mut layer.attn {
+                attn.to_cuda()?;
+            }
+            layer.moe.to_cuda()?;
+        }
+        Ok(())
+    }
+
     /// Clone this model and upload the clone's projections to the GPU,
     /// leaving `self` as the CPU-stored copy for prefill. Q8_0 matrices are
     /// kept quantized on device (`GpuQuant`), so the extra copy costs much
@@ -317,6 +338,10 @@ impl Qwen4Model {
 /// The model forward pass is unchanged either way.
 /// Cumulative enter() time (ns) inside expert evaluation, for `MMH3_TIMING`.
 pub static ENTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cumulative predict_next time (ns).
+pub static PREDICT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Cumulative expert evaluate time (ns, includes enter + compute).
+pub static EVAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Qwen4ExpertStream<'a, C: crate::cache::CachePolicy, D: crate::device::Device> {
     stream: crate::stream::ExpertStream<'a, C, D>,
@@ -345,6 +370,12 @@ impl<'a, C: crate::cache::CachePolicy, D: crate::device::Device> Qwen4ExpertStre
     /// routing the current layer's mixed state directly). No-ops when the
     /// stream has no predictor.
     pub fn predict_next(&mut self, model: &Qwen4Model, layer: usize, residual: &[f32], tokens: usize) {
+        let started = std::time::Instant::now();
+        self.predict_next_inner(model, layer, residual, tokens);
+        PREDICT_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn predict_next_inner(&mut self, model: &Qwen4Model, layer: usize, residual: &[f32], tokens: usize) {
         if tokens == 0 {
             return;
         }
@@ -371,6 +402,16 @@ impl<'a, C: crate::cache::CachePolicy, D: crate::device::Device> Qwen4ExpertStre
     /// Evaluate routed experts for one layer. `chosen`/`weights` are flat
     /// `[tokens * top_k]` slices from [`MoeGate::route`].
     pub fn evaluate(
+        &mut self, layer: usize, hidden: &[f32], tokens: usize,
+        chosen: &[usize], weights: &[f32], top_k: usize,
+    ) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let result = self.evaluate_inner(layer, hidden, tokens, chosen, weights, top_k);
+        EVAL_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    fn evaluate_inner(
         &mut self, layer: usize, hidden: &[f32], tokens: usize,
         chosen: &[usize], weights: &[f32], top_k: usize,
     ) -> Result<Vec<f32>, String> {

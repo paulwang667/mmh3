@@ -35,7 +35,7 @@ fn args() -> HashMap<String, String> {
     let mut iter = std::env::args().skip(1);
     while let Some(argument) = iter.next() {
         if let Some(value) = argument.strip_prefix("--") {
-            if ["no-chat", "no-lookahead", "resident", "no-resident", "full-draft-vocab"].contains(&value) {
+            if ["no-chat", "no-lookahead", "resident", "no-resident", "full-draft-vocab", "preload-experts", "dense-gpu"].contains(&value) {
                 result.insert(value.to_owned(), String::new());
             } else if let Some(next) = iter.next() {
                 result.insert(value.to_owned(), next);
@@ -207,12 +207,13 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
     // the CPU dequantizing dot product; the fused GPU kernel is used where
     // it wins — routed experts (`--device metal`).
 
-    let expert_bytes = expert_slot_bytes(cfg.hidden, cfg.expert_intermediate);
-    let slots = slots_arg.unwrap_or_else(|| {
-        let n = adaptive_slots(expert_bytes);
-        eprintln!("expert arena: {n} slots (memory-adaptive, {} MiB)", n * expert_bytes / (1 << 20));
-        n
-    });
+    let expert_bytes = expert_slot_bytes_for(&set, &cfg);
+    let slots = slots_arg.unwrap_or_else(|| adaptive_slots(expert_bytes));
+    eprintln!(
+        "expert arena: {slots} slots x {} KiB = {} MiB",
+        expert_bytes / 1024,
+        slots * expert_bytes / (1 << 20)
+    );
     // GPU-resident decode is opt-in (`--resident`). Prefill always runs on
     // the CPU-stored `model`; a separate `gpu_model` clone is uploaded for
     // decode only. Q8_0 matrices stay quantized on device (GpuQuant), so
@@ -221,7 +222,15 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
     // One expert device for the whole run. When --resident is set, dense
     // weights are uploaded into the SAME Metal context as the expert kernels,
     // avoiding cross-context copies on every layer.
-    let expert_device = device_for(&args, &cfg, slots);
+    let expert_device = device_for(&args, slots, expert_bytes);
+    // Hybrid dense path (Linux/CUDA): upload dense matrices once; the CPU
+    // forward then dispatches each matmul to the GPU with per-call copies.
+    #[cfg(target_os = "linux")]
+    if args.contains_key("dense-gpu") && !args.contains_key("resident") && matches!(expert_device, ExpertDevice::Cuda(_)) {
+        let started = std::time::Instant::now();
+        model.to_cuda().unwrap_or_else(|error| panic!("dense CUDA upload failed: {error}"));
+        eprintln!("dense weights uploaded to CUDA in {:?}", started.elapsed());
+    }
     // Declared unconditionally so the (non-resident) call sites below type
     // check on Linux too, where --resident does not exist.
     let mut gpu_model_holder: Option<mmh3_moe::qwen4_model::Qwen4Model> = None;
@@ -347,12 +356,12 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
         "crf" => generate_with_cache(
             &set, expert_device, mmh3_moe::cache::CrfCache::with_params(slots, slots / 4, halflife),
             make_predictor(), &model, gpu_model_holder.as_ref(), &cfg, &tokenizer, &options,
-            mtp_draft.as_mut(), draft_depth, resident_device, readers,
+            mtp_draft.as_mut(), draft_depth, resident_device, readers, args.contains_key("preload-experts"), args.contains_key("resident"),
         ),
         "lru" => generate_with_cache(
             &set, expert_device, LruCache::new(slots),
             make_predictor(), &model, gpu_model_holder.as_ref(), &cfg, &tokenizer, &options,
-            mtp_draft.as_mut(), draft_depth, resident_device, readers,
+            mtp_draft.as_mut(), draft_depth, resident_device, readers, args.contains_key("preload-experts"), args.contains_key("resident"),
         ),
         other => {
             eprintln!("unknown cache '{other}' (expected crf or lru)");
@@ -423,6 +432,33 @@ fn expert_slot_bytes(hidden: usize, intermediate: usize) -> usize {
     3 * per_matrix
 }
 
+/// Exact slot size from the checkpoint: the largest gate+up+down expert
+/// slice over all blocks (mixed-quant files vary per layer/matrix).
+/// Falls back to the quant-bound estimate when tensors are unavailable.
+fn expert_slot_bytes_for(
+    set: &mmh3_moe::gguf::GgufSet,
+    cfg: &mmh3_moe::model::Qwen4Config,
+) -> usize {
+    let blocks = set.number("qwen4exp.block_count").unwrap_or(cfg.layers as u32) as usize;
+    let mut max_expert = 0usize;
+    for layer in 0..blocks {
+        let mut total = 0usize;
+        for suffix in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+            if let Some(info) = set.tensor(&format!("blk.{layer}.{suffix}.weight")) {
+                if let Ok(range) = info.expert_bytes(0) {
+                    total += range.len();
+                }
+            }
+        }
+        max_expert = max_expert.max(total);
+    }
+    if max_expert > 0 {
+        max_expert
+    } else {
+        expert_slot_bytes(cfg.hidden, cfg.expert_intermediate)
+    }
+}
+
 fn adaptive_slots(expert_bytes: usize) -> usize {
     match total_memory_bytes() {
         Some(total) => (((total / 6) / expert_bytes as u64).clamp(32, 512)) as usize,
@@ -432,8 +468,8 @@ fn adaptive_slots(expert_bytes: usize) -> usize {
 
 fn device_for(
     args: &HashMap<String, String>,
-    cfg: &mmh3_moe::model::Qwen4Config,
     slots: usize,
+    slot_bytes: usize,
 ) -> ExpertDevice {
     let backend = match get(args, "device", "").as_str() {
         "" => DeviceBackend::default(),
@@ -447,11 +483,10 @@ fn device_for(
             std::process::exit(2);
         }
     };
-    let expert_bytes = expert_slot_bytes(cfg.hidden, cfg.expert_intermediate);
     ExpertDevice::new(DeviceConfig {
         backend,
         slots,
-        slot_bytes: expert_bytes,
+        slot_bytes,
     })
     .unwrap_or_else(|error| panic!("device setup failed: {error}"))
 }
@@ -477,6 +512,8 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     draft_depth: usize,
     resident_device: ResidentDeviceRef<'_>,
     readers: usize,
+    preload: bool,
+    _cuda_resident: bool,
 ) {
     let mut stream = ExpertStream::from_split(set, device, cache, predictor)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -484,6 +521,21 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     // with compute instead of serializing on the generation thread.
     stream.enable_async_reader(set.clone(), readers);
     let mut experts = mmh3_moe::qwen4_model::Qwen4ExpertStream::new(stream, cfg);
+    if preload {
+        let started = std::time::Instant::now();
+        let n = experts.stream_mut().preload_all()
+            .unwrap_or_else(|error| panic!("expert preload failed: {error}"));
+        eprintln!("preloaded {n} experts resident in {:?}", started.elapsed());
+    }
+    #[cfg(target_os = "linux")]
+    if _cuda_resident {
+        let res = mmh3_moe::cuda_resident::CudaResModel::from_model(model)
+            .unwrap_or_else(|error| panic!("CUDA resident upload failed: {error}"));
+        let output = mmh3_moe::cuda_resident::generate(model, &res, experts, tokenizer, options)
+            .unwrap_or_else(|error| panic!("{error}"));
+        print!("{output}");
+        return;
+    }
     #[cfg(target_os = "macos")]
     let output = if let Some(dev) = resident_device {
         mmh3_moe::generate_qwen4_resident(

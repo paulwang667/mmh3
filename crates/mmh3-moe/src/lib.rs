@@ -32,6 +32,8 @@ pub mod qwen4_generate;
 pub mod qwen4_model;
 #[cfg(target_os = "linux")]
 pub mod cuda_device;
+#[cfg(target_os = "linux")]
+pub mod cuda_resident;
 pub mod device_factory;
 pub mod stream;
 pub mod weights;
