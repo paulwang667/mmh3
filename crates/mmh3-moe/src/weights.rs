@@ -4,7 +4,7 @@
 //! else — embeddings, attention, routers, norms — is small enough to keep in RAM. This module maps
 //! GGUF tensor names to plain f32 buffers so the reference decoder has no backend dependency.
 
-use crate::gguf::{GgufFile, TensorInfo};
+use crate::gguf::{GgufFile, GgufSet, TensorInfo};
 use std::collections::HashMap;
 
 /// Model weights excluding the routed experts.
@@ -33,6 +33,27 @@ impl Weights {
             let mut values = vec![0f32; count];
             quant
                 .dequantize_row(&bytes, count, &mut values)
+                .map_err(|error| format!("{name}: {error}"))?;
+            tensors.insert(name.clone(), values);
+        }
+        Ok(Self { tensors })
+    }
+
+    /// Load non-expert tensors from a split checkpoint, skipping tensors larger than `max_bytes`
+    /// (the PLE n-gram table is ~11.5 GiB and must be streamed by row instead).
+    pub fn load_split(set: &GgufSet, max_bytes: usize) -> Result<Self, String> {
+        let mut tensors = HashMap::new();
+        for (name, info) in &set.tensors {
+            if name.contains("_exps") || name.ends_with(".weights") || info.bytes > max_bytes {
+                continue;
+            }
+            let quant = info.dtype.quant().ok_or_else(|| {
+                format!("{name}: {:?} is not a supported non-expert format", info.dtype)
+            })?;
+            let bytes = set.read_tensor(info).map_err(|error| format!("{name}: {error}"))?;
+            let count = info.elements() as usize;
+            let mut values = vec![0f32; count];
+            quant.dequantize_row(&bytes, count, &mut values)
                 .map_err(|error| format!("{name}: {error}"))?;
             tensors.insert(name.clone(), values);
         }

@@ -3,7 +3,7 @@
 //! This module provides a unified interface for creating the appropriate device
 //  implementation based on the target platform and user preferences.
 
-use crate::device::Device;
+use crate::device::{Device, DeviceError};
 use crate::device::CpuDevice;
 
 #[cfg(target_os = "macos")]
@@ -66,6 +66,17 @@ pub enum ExpertDevice {
 }
 
 impl ExpertDevice {
+    /// The underlying Metal device handle, if this is a Metal device.
+    /// Used to upload dense weights into the same Metal context as the
+    /// expert kernels, avoiding cross-context copies.
+    #[cfg(target_os = "macos")]
+    pub fn metal_device(&self) -> Option<mmh3_metal::Device> {
+        match self {
+            Self::Metal(d) => Some(d.device_clone()),
+            _ => None,
+        }
+    }
+
     /// Create a new expert device from configuration.
     pub fn new(config: DeviceConfig) -> Result<Self, String> {
         match config.backend {
@@ -145,6 +156,39 @@ impl Device for ExpertDevice {
             Self::Metal(d) => d.weights(slot),
             #[cfg(target_os = "linux")]
             Self::Cuda(d) => d.weights(slot),
+        }
+    }
+    fn expert_ffn(
+        &mut self,
+        slot: usize,
+        x: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        match self {
+            ExpertDevice::Cpu(device) => device.expert_ffn(slot, x, hidden, intermediate, out),
+            #[cfg(target_os = "macos")]
+            ExpertDevice::Metal(device) => device.expert_ffn(slot, x, hidden, intermediate, out),
+            #[cfg(target_os = "linux")]
+            ExpertDevice::Cuda(device) => device.expert_ffn(slot, x, hidden, intermediate, out),
+        }
+    }
+
+    fn expert_ffn_sum(
+        &mut self,
+        jobs: &[(usize, f32)],
+        x: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        match self {
+            ExpertDevice::Cpu(device) => device.expert_ffn_sum(jobs, x, hidden, intermediate, out),
+            #[cfg(target_os = "macos")]
+            ExpertDevice::Metal(device) => device.expert_ffn_sum(jobs, x, hidden, intermediate, out),
+            #[cfg(target_os = "linux")]
+            ExpertDevice::Cuda(device) => device.expert_ffn_sum(jobs, x, hidden, intermediate, out),
         }
     }
 }

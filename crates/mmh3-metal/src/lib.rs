@@ -373,11 +373,23 @@ impl Device {
         Ok(Self(Arc::new(Context(pointer))))
     }
 
+    /// Identity of the underlying context allocation (for debugging
+    /// cross-device buffer misuse).
+    pub fn context_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
+    }
+
     pub fn name(&self) -> String {
         // SAFETY: the device remains alive while the returned string is copied.
         unsafe { CStr::from_ptr(mmh3_metal_name(self.0.0.as_ptr())) }
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Allocate a buffer holding a copy of `bytes` (for quantized weights the
+    /// kernels consume directly, without a host-side dequantization pass).
+    pub fn buffer_from_bytes(&self, bytes: &[u8]) -> Result<Buffer> {
+        self.alloc(bytes.len(), Some(bytes))
     }
 
     pub(crate) fn alloc(&self, bytes: usize, data: Option<&[u8]>) -> Result<Buffer> {

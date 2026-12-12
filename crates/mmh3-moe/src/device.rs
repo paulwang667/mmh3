@@ -51,6 +51,38 @@ pub trait Device {
     /// from them; a GPU kernel path will read the device buffer directly
     /// instead, at which point the mirror only feeds the CPU reference.
     fn weights(&self, slot: usize) -> Option<&ExpertWeights>;
+    /// Compute one staged expert's SwiGLU FFN for a single token vector:
+    /// `out = down(silu(gate(x)) * up(x))`, with `x` and `out` of length
+    /// `hidden` and intermediate width `intermediate`.
+    ///
+    /// Returns `Ok(Some(()))` when the device computed `out`, and `Ok(None)`
+    /// when this backend does not support device compute for the slot — the
+    /// caller then falls back to computing from the host mirror ([`Self::weights`]).
+    fn expert_ffn(
+        &mut self,
+        _slot: usize,
+        _x: &[f32],
+        _hidden: usize,
+        _intermediate: usize,
+        _out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        Ok(None)
+    }
+
+    /// Evaluate several staged experts for the same input `x` and write
+    /// `sum_i weight_i * ffn_i(x)` into `out`, keeping intermediates on the
+    /// device (one readback for the whole batch). Default `Ok(None)` =
+    /// fall back to per-expert `expert_ffn` calls by the caller.
+    fn expert_ffn_sum(
+        &mut self,
+        _jobs: &[(usize, f32)],
+        _x: &[f32],
+        _hidden: usize,
+        _intermediate: usize,
+        _out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        Ok(None)
+    }
 }
 
 /// CPU reference device: slots are byte buffers in ordinary memory.

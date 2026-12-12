@@ -90,6 +90,8 @@ kernel void unary_op(device const float *x [[buffer(0)]], device float *y [[buff
            : p[1] == 2 ? clamp(v, -s, s)
            : p[1] == 3 ? gelu_tanh(v)
            : p[1] == 4 ? gelu_erf(v)
+           : p[1] == 5 ? 1.0f / (1.0f + exp(-v))
+           : p[1] == 6 ? (v > 20.0f ? v : log(1.0f + exp(v)))
                        : v;
 }
 
@@ -1844,4 +1846,382 @@ kernel void latent_upscaler_resize(device const half *x [[buffer(0)]], device ha
     const float lower = float(plane[(bottom * width + left) * channels]) * (1 - across) +
                         float(plane[(bottom * width + right) * channels]) * across;
     y[i] = half(upper * (1 - down) + lower * down);
+}
+
+// Q8_0 matrix-vector product: y[r] = sum_i dequant(W[r, i]) * x[i], one thread per row.
+// W is GGUF Q8_0 bytes: each row holds cols/32 blocks of 34 bytes
+// (f16 d followed by 32 signed bytes), matching `q8_0_block` in dequant.rs.
+// Keeping the weights quantized on device cuts resident weight traffic by
+// ~2.5x versus the f32 upload while preserving the exact dequantized value.
+static inline int q8_0_sbyte(uchar b) {
+    return int(int(b) << 24) >> 24; // sign-extend the low 8 bits
+}
+
+kernel void q8_0_matvec(device const uchar *w [[buffer(0)]],
+                        device const float *x [[buffer(1)]],
+                        device float *y [[buffer(2)]],
+                        constant uint *p [[buffer(3)]],
+                        uint r [[thread_position_in_grid]]) {
+    const uint rows = p[0];
+    const uint cols = p[1];
+    if (r >= rows)
+        return;
+    const uint blocks = cols / 32;
+    device const uchar *row = w + r * blocks * 34;
+    float sum = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar *blk = row + b * 34;
+        const float d = float(((device const half *)blk)[0]);
+        const uint base = b * 32;
+        device const uchar *v = blk + 2;
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        for (uint j = 0; j < 8; ++j) {
+            const uint at = j * 4;
+            p0 += float(q8_0_sbyte(v[at])) * x[base + at];
+            p1 += float(q8_0_sbyte(v[at + 1])) * x[base + at + 1];
+            p2 += float(q8_0_sbyte(v[at + 2])) * x[base + at + 2];
+            p3 += float(q8_0_sbyte(v[at + 3])) * x[base + at + 3];
+        }
+        // The CPU Q8_0 dot applies the scale once per block after the four
+        // partial sums; mirror that order to keep the error profile.
+        sum += d * ((p0 + p1) + (p2 + p3));
+    }
+    y[r] = sum;
+}
+
+// Q4_K matrix-vector product: y[r] = sum_i dequant(W[r, i]) * x[i], one thread per row.
+// W is GGUF Q4_K bytes: each row holds cols/256 blocks of 144 bytes
+// (f16 d, f16 dmin, 12 scale bytes, 128 nibble bytes), matching the CPU
+// reference `q4_k_block` in mmh3-moe's dequant.rs (llama.cpp ggml-quants.c).
+static inline float q4k_half(device const uchar *p) {
+    return float(((device const half *)p)[0]);
+}
+
+static inline uint2 q4k_scale_min(uint j, device const uchar *q) {
+    if (j < 4) {
+        return uint2(q[j] & 63, q[j + 4] & 63);
+    }
+    uint s = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+    uint m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    return uint2(s, m);
+}
+
+kernel void q4k_matvec(device const uchar *w [[buffer(0)]],
+                       device const float *x [[buffer(1)]],
+                       device float *y [[buffer(2)]],
+                       constant uint *p [[buffer(3)]],
+                       uint r [[thread_position_in_grid]]) {
+    const uint rows = p[0];
+    const uint cols = p[1];
+    if (r >= rows)
+        return;
+    const uint blocks = cols / 256;
+    float sum = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar *blk = w + (r * blocks + b) * 144;
+        const float d = q4k_half(blk);
+        const float dmin = q4k_half(blk + 2);
+        device const uchar *scales = blk + 4;
+        device const uchar *qs = blk + 16;
+        const uint base = b * 256;
+        for (uint sub = 0; sub < 4; ++sub) {
+            uint2 sm1 = q4k_scale_min(2 * sub, scales);
+            uint2 sm2 = q4k_scale_min(2 * sub + 1, scales);
+            const float d1 = d * float(sm1.x);
+            const float w1 = dmin * float(sm1.y);
+            const float d2 = d * float(sm2.x);
+            const float w2 = dmin * float(sm2.y);
+            for (uint i = 0; i < 32; ++i) {
+                const uchar byte = qs[sub * 32 + i];
+                sum += (d1 * float(byte & 0xF) - w1) * x[base + sub * 64 + i];
+                sum += (d2 * float(byte >> 4) - w2) * x[base + sub * 64 + 32 + i];
+            }
+        }
+    }
+    y[r] = sum;
+}
+
+// Fused Q4_K SwiGLU projection pair: y[r] = silu(dot(gate_r, x)) * dot(up_r, x).
+// One thread per row computes both dots (x stays cache-resident), replacing
+// gate/up matvec + concat + swiglu dispatches with one.
+static inline float q4k_row_dot(device const uchar *w, uint r, device const float *x, uint blocks) {
+    float sum = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        device const uchar *blk = w + (r * blocks + b) * 144;
+        const float d = q4k_half(blk);
+        const float dmin = q4k_half(blk + 2);
+        device const uchar *scales = blk + 4;
+        device const uchar *qs = blk + 16;
+        const uint base = b * 256;
+        for (uint sub = 0; sub < 4; ++sub) {
+            uint2 sm1 = q4k_scale_min(2 * sub, scales);
+            uint2 sm2 = q4k_scale_min(2 * sub + 1, scales);
+            const float d1 = d * float(sm1.x);
+            const float w1 = dmin * float(sm1.y);
+            const float d2 = d * float(sm2.x);
+            const float w2 = dmin * float(sm2.y);
+            for (uint i = 0; i < 32; ++i) {
+                const uchar byte = qs[sub * 32 + i];
+                sum += (d1 * float(byte & 0xF) - w1) * x[base + sub * 64 + i];
+                sum += (d2 * float(byte >> 4) - w2) * x[base + sub * 64 + 32 + i];
+            }
+        }
+    }
+    return sum;
+}
+
+kernel void q4k_swiglu(device const uchar *gate [[buffer(0)]],
+                       device const uchar *up [[buffer(1)]],
+                       device const float *x [[buffer(2)]],
+                       device float *y [[buffer(3)]],
+                       constant uint *p [[buffer(4)]],
+                       uint r [[thread_position_in_grid]]) {
+    const uint rows = p[0];
+    const uint cols = p[1];
+    if (r >= rows)
+        return;
+    const uint blocks = cols / 256;
+    const float g = q4k_row_dot(gate, r, x, blocks);
+    const float u = q4k_row_dot(up, r, x, blocks);
+    y[r] = (g / (1.0f + exp(-g))) * u;
+}
+
+// Deinterleave per-head [q | gate] rows: x[t, h, 2*dim] -> q[t, h, dim], g[t, h, dim].
+kernel void deinterleave_qg(device const float *x [[buffer(0)]],
+                            device float *q [[buffer(1)]],
+                            device float *g [[buffer(2)]],
+                            constant uint *p [[buffer(3)]],
+                            uint i [[thread_position_in_grid]]) {
+    const uint tokens = p[0];
+    const uint heads = p[1];
+    const uint dim = p[2];
+    if (i >= tokens * heads * dim)
+        return;
+    const uint t = i / (heads * dim);
+    const uint h = (i / dim) % heads;
+    const uint j = i % dim;
+    const uint src = (t * heads + h) * 2 * dim;
+    q[i] = x[src + j];
+    g[i] = x[src + dim + j];
+}
+
+// Grouped RMSNorm with per-group weights: row_inv_rms computes one
+// rsqrt(mean(x^2)+eps) per row (serial per row; rows are few in decode),
+// grouped_norm_apply scales by inv[row] * w[(row % hc) * cols + col].
+kernel void row_inv_rms(device const float *x [[buffer(0)]],
+                        device float *inv [[buffer(1)]],
+                        constant uint *p [[buffer(2)]],
+                        uint r [[thread_position_in_grid]]) {
+    if (r >= p[0])
+        return;
+    const uint cols = p[1];
+    float ss = 0.0f;
+    for (uint c = 0; c < cols; ++c) {
+        const float v = x[r * cols + c];
+        ss += v * v;
+    }
+    inv[r] = rsqrt(ss / float(cols) + as_type<float>(p[2]));
+}
+
+kernel void grouped_norm_apply(device const float *x [[buffer(0)]],
+                               device const float *inv [[buffer(1)]],
+                               device const float *w [[buffer(2)]],
+                               device float *y [[buffer(3)]],
+                               constant uint *p [[buffer(4)]],
+                               uint i [[thread_position_in_grid]]) {
+    const uint cols = p[1];
+    const uint hc = p[2];
+    if (i >= p[0] * cols)
+        return;
+    const uint r = i / cols;
+    const uint c = i % cols;
+    y[i] = x[i] * inv[r] * w[(r % hc) * cols + c];
+}
+
+// Depthwise causal conv step (kernel=4, dilation=1, single token):
+// state[c*3..c*3+3] holds the last 3 inputs (oldest first); computes
+// silu(sum_k w[c*4+k] * tap_k) with tap = [state0, state1, state2, x],
+// then shifts the state left and appends x. One thread per channel.
+kernel void conv1d_step(device const float *x [[buffer(0)]],
+                        device float *state [[buffer(1)]],
+                        device const float *w [[buffer(2)]],
+                        device float *y [[buffer(3)]],
+                        constant uint *p [[buffer(4)]],
+                        uint c [[thread_position_in_grid]]) {
+    if (c >= p[0])
+        return;
+    float s0 = state[c * 3];
+    float s1 = state[c * 3 + 1];
+    float s2 = state[c * 3 + 2];
+    float xv = x[c];
+    const float acc = w[c * 4] * s0 + w[c * 4 + 1] * s1 + w[c * 4 + 2] * s2 + w[c * 4 + 3] * xv;
+    y[c] = acc / (1.0f + exp(-acc));
+    state[c * 3] = s1;
+    state[c * 3 + 1] = s2;
+    state[c * 3 + 2] = xv;
+}
+
+// Expand post-conv [q | k | v] channels to per-value-head q/k/v:
+// q/k heads repeat key_heads -> value_heads with l2norm (x * rsqrt(sum x^2 + 1e-6)),
+// q additionally scaled by 1/sqrt(head_k); v copies directly.
+// Thread idx: [0, value_heads) q, [value_heads, 2*value_heads) k, rest v.
+kernel void expand_qkv(device const float *x [[buffer(0)]],
+                       device float *q [[buffer(1)]],
+                       device float *k [[buffer(2)]],
+                       device float *v [[buffer(3)]],
+                       constant uint *p [[buffer(4)]],
+                       uint idx [[thread_position_in_grid]]) {
+    const uint key_heads = p[0];
+    const uint value_heads = p[1];
+    const uint head_k = p[2];
+    const uint head_v = p[3];
+    if (idx >= 3 * value_heads)
+        return;
+    const uint k_off = key_heads * head_k;
+    const uint v_off = k_off + key_heads * head_k;
+    if (idx < value_heads) {
+        const uint src = (idx % key_heads) * head_k;
+        float ss = 0.0f;
+        for (uint j = 0; j < head_k; ++j) {
+            const float t = x[src + j];
+            ss += t * t;
+        }
+        const float scale = rsqrt(ss + 1e-6f) / sqrt(float(head_k));
+        for (uint j = 0; j < head_k; ++j) {
+            q[idx * head_k + j] = x[src + j] * scale;
+        }
+    } else if (idx < 2 * value_heads) {
+        const uint h = idx - value_heads;
+        const uint src = k_off + (h % key_heads) * head_k;
+        float ss = 0.0f;
+        for (uint j = 0; j < head_k; ++j) {
+            const float t = x[src + j];
+            ss += t * t;
+        }
+        const float scale = rsqrt(ss + 1e-6f);
+        for (uint j = 0; j < head_k; ++j) {
+            k[h * head_k + j] = x[src + j] * scale;
+        }
+    } else {
+        const uint h = idx - 2 * value_heads;
+        for (uint j = 0; j < head_v; ++j) {
+            v[h * head_v + j] = x[v_off + h * head_v + j];
+        }
+    }
+}
+
+// One recurrent GatedDeltaNet step per head (state S [heads, dk, dv] in place):
+// S *= exp(g); kv = S.k; delta = (v - kv) * beta; S += k (x) delta; out = S.q.
+// q/k arrive l2-normalized (q pre-scaled by 1/sqrt(dk)) from expand_qkv.
+kernel void delta_step(device float *s [[buffer(0)]],
+                       device const float *q [[buffer(1)]],
+                       device const float *k [[buffer(2)]],
+                       device const float *v [[buffer(3)]],
+                       device const float *g [[buffer(4)]],
+                       device const float *beta [[buffer(5)]],
+                       device float *out [[buffer(6)]],
+                       constant uint *p [[buffer(7)]],
+                       uint h [[threadgroup_position_in_grid]],
+                       uint i [[thread_index_in_threadgroup]]) {
+    const uint dk = p[1];
+    const uint dv = p[2];
+    if (h >= p[0] || i >= dv)
+        return;
+    device float *sh = s + h * dk * dv;
+    const float decay = exp(g[h]);
+    for (uint j = 0; j < dk; ++j) {
+        sh[j * dv + i] *= decay;
+    }
+    float kv = 0.0f;
+    for (uint j = 0; j < dk; ++j) {
+        kv += sh[j * dv + i] * k[h * dk + j];
+    }
+    const float d = (v[h * dv + i] - kv) * beta[h];
+    for (uint j = 0; j < dk; ++j) {
+        sh[j * dv + i] += k[h * dk + j] * d;
+    }
+    float sum = 0.0f;
+    for (uint j = 0; j < dk; ++j) {
+        sum += sh[j * dv + i] * q[h * dk + j];
+    }
+    out[h * dv + i] = sum;
+}
+
+// Hyper-connection reductions over the stream axis (layout [tokens][hc][hidden]):
+// hc_mean: out[t, j] = mean_s(in[t, s, j]); hc_combine (in place):
+// residual[t, s, j] += out[t, j] * inject[t, s].
+kernel void hc_mean(device const float *x [[buffer(0)]],
+                    device float *y [[buffer(1)]],
+                    constant uint *p [[buffer(2)]],
+                    uint i [[thread_position_in_grid]]) {
+    const uint tokens = p[0];
+    const uint hidden = p[1];
+    const uint hc = p[2];
+    if (i >= tokens * hidden)
+        return;
+    const uint t = i / hidden;
+    const uint j = i % hidden;
+    float sum = 0.0f;
+    for (uint s = 0; s < hc; ++s) {
+        sum += x[(t * hc + s) * hidden + j];
+    }
+    y[i] = sum / float(hc);
+}
+
+kernel void hc_combine(device float *res [[buffer(0)]],
+                       device const float *out [[buffer(1)]],
+                       device const float *inject [[buffer(2)]],
+                       constant uint *p [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    const uint tokens = p[0];
+    const uint hidden = p[1];
+    const uint hc = p[2];
+    if (i >= tokens * hc * hidden)
+        return;
+    const uint t = i / (hc * hidden);
+    const uint s = (i / hidden) % hc;
+    const uint j = i % hidden;
+    res[i] += out[t * hidden + j] * inject[t * hc + s];
+}
+
+// y[i] = b[i] * sigmoid(sum_j a[j] * w[j]) per row, one threadgroup per row.
+// Used for the shared-expert gate: avoids downloading the activations to
+// the host just to compute one scalar dot per layer. Reduction is a
+// threadgroup tree sum (order differs from the sequential CPU dot by
+// ~1ulp, irrelevant on the resident path).
+kernel void sigmoid_dot_scale(device const float *a [[buffer(0)]],
+                              device const float *w [[buffer(1)]],
+                              device const float *b [[buffer(2)]],
+                              device float *y [[buffer(3)]],
+                              constant uint *p [[buffer(4)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint row [[threadgroup_position_in_grid]]) {
+    const uint cols = p[0];
+    if (row >= p[1])
+        return;
+    device const float *ar = a + row * cols;
+    device const float *wr = w + row * cols;
+    device const float *br = b + row * cols;
+    device float *yr = y + row * cols;
+    threadgroup float partial[256];
+    threadgroup float scale;
+    float s = 0.0f;
+    for (uint j = tid; j < cols; j += 256) {
+        s += ar[j] * wr[j];
+    }
+    partial[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial[tid] += partial[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        scale = 1.0f / (1.0f + exp(-partial[0]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid; j < cols; j += 256) {
+        yr[j] = br[j] * scale;
+    }
 }

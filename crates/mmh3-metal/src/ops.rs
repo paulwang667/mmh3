@@ -197,11 +197,11 @@ impl Array {
         false
     }
 
-    pub(crate) fn device(&self) -> &Device {
+    pub fn device(&self) -> &Device {
         &self.buffer.0.device
     }
 
-    pub(crate) fn reshape(&self, rows: usize, cols: usize) -> Result<Self> {
+    pub fn reshape(&self, rows: usize, cols: usize) -> Result<Self> {
         if size(rows, cols)? / 4 != self.len() {
             return Err(Error::new("reshape changes the number of values".into()));
         }
@@ -235,6 +235,110 @@ impl Array {
                 false,
             )
         })?;
+        Ok(out)
+    }
+
+    /// Matrix-vector product with GGUF Q4_K weights held in `weights` (one thread per
+    /// output row, dequantizing on the fly): `self` is a single row of `cols` inputs and
+    /// the result is `[1, rows]`. `cols` must be a multiple of the 256-value block size
+    /// and `weights` must hold exactly `rows * (cols / 256) * 144` bytes.
+    pub fn linear_q4k(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
+        if self.rows != 1 || self.cols != cols {
+            return Err(Error::new(
+                "q4k_matvec needs a single activation row matching the weight width".into(),
+            ));
+        }
+        if cols % 256 != 0 {
+            return Err(Error::new("q4k_matvec needs a block-aligned width".into()));
+        }
+        let expected = rows * (cols / 256) * 144;
+        if weights.0.bytes != expected {
+            return Err(Error::new(format!(
+                "q4k weights hold {} bytes, expected {expected}",
+                weights.0.bytes
+            )));
+        }
+        if !std::sync::Arc::ptr_eq(&self.device().0, &weights.0.device.0) {
+            return Err(Error::new("q4k weights belong to a different device".into()));
+        }
+        let out = Self::empty(self.device(), 1, rows)?;
+        self.device().run(
+            "q4k_matvec",
+            &[weights, &self.buffer, &out.buffer],
+            &[rows as u32, cols as u32],
+            rows,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Matrix-vector product with GGUF Q8_0 weights held in `weights` (one
+    /// thread per output row, dequantizing on the fly): `self` is a single
+    /// row of `cols` inputs and the result is `[1, rows]`. `cols` must be a
+    /// multiple of 32 and `weights` must hold exactly
+    /// `rows * (cols / 32) * 34` bytes. This keeps dense weights quantized
+    /// on device (~2.5x less traffic than the f32 upload).
+    pub fn linear_q8_0(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
+        if self.rows != 1 || self.cols != cols {
+            return Err(Error::new(
+                "q8_0_matvec needs a single activation row matching the weight width".into(),
+            ));
+        }
+        if cols % 32 != 0 {
+            return Err(Error::new("q8_0_matvec needs a 32-aligned width".into()));
+        }
+        let expected = rows * (cols / 32) * 34;
+        if weights.0.bytes != expected {
+            return Err(Error::new(format!(
+                "q8_0 weights hold {} bytes, expected {expected}",
+                weights.0.bytes
+            )));
+        }
+        if !std::sync::Arc::ptr_eq(&self.device().0, &weights.0.device.0) {
+            return Err(Error::new("q8_0 weights belong to a different device".into()));
+        }
+        let out = Self::empty(self.device(), 1, rows)?;
+        self.device().run(
+            "q8_0_matvec",
+            &[weights, &self.buffer, &out.buffer],
+            &[rows as u32, cols as u32],
+            rows,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Fused gate+up Q4_K projections with SwiGLU: `silu(self @ gate) * (self @ up)`
+    /// in one dispatch (both dots computed per output element).
+    pub fn swiglu_q4k(&self, gate: &Buffer, up: &Buffer, rows: usize, cols: usize) -> Result<Self> {
+        if self.rows != 1 || self.cols != cols {
+            return Err(Error::new(
+                "swiglu_q4k needs a single activation row matching the weight width".into(),
+            ));
+        }
+        if cols % 256 != 0 {
+            return Err(Error::new("swiglu_q4k needs a block-aligned width".into()));
+        }
+        let expected = rows * (cols / 256) * 144;
+        for weights in [gate, up] {
+            if weights.0.bytes != expected {
+                return Err(Error::new(format!(
+                    "swiglu_q4k weights hold {} bytes, expected {expected}",
+                    weights.0.bytes
+                )));
+            }
+            if !std::sync::Arc::ptr_eq(&self.device().0, &weights.0.device.0) {
+                return Err(Error::new("swiglu_q4k weights belong to a different device".into()));
+            }
+        }
+        let out = Self::empty(self.device(), 1, rows)?;
+        self.device().run(
+            "q4k_swiglu",
+            &[gate, up, &self.buffer, &out.buffer],
+            &[rows as u32, cols as u32],
+            rows,
+            false,
+        )?;
         Ok(out)
     }
 
@@ -659,7 +763,7 @@ impl Array {
     }
 
     /// `self + delta × scale`, `scale` a row of `self.cols` values, in one pass.
-    pub(crate) fn add_scaled(&self, delta: &Self, scale: &Self) -> Result<Self> {
+    pub fn add_scaled(&self, delta: &Self, scale: &Self) -> Result<Self> {
         if delta.shape() != self.shape() || scale.len() != self.cols {
             return Err(Error::new("incompatible elementwise shapes".into()));
         }
@@ -703,6 +807,189 @@ impl Array {
             &[self.len() as u32, operation, scale.to_bits()],
             self.len(),
             false,
+        )?;
+        Ok(out)
+    }
+
+    /// `1 / (1 + exp(-x))` elementwise (unary op 5).
+    pub fn sigmoid(&self) -> Result<Self> {
+        self.unary(5, 1.0)
+    }
+
+    /// Rows selected by `indices` (zero-copy gather over uint4 lanes).
+    pub fn gather_rows(&self, indices: &[u32]) -> Result<Self> {
+        if self.cols % 4 != 0 {
+            return Err(Error::new("gather_rows needs a multiple-of-4 width".into()));
+        }
+        let mut bytes = Vec::with_capacity(indices.len() * 4);
+        for &i in indices {
+            bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        let index_buffer = self.device().buffer_from_bytes(&bytes)?;
+        let out = Self::empty(self.device(), indices.len(), self.cols)?;
+        let vectors = (self.cols / 4) as u32;
+        self.device().run(
+            "gather_indexed_rows",
+            &[&self.buffer, &index_buffer, &out.buffer],
+            &[indices.len() as u32, vectors],
+            indices.len() * vectors as usize,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// HF softplus (threshold 20) elementwise (unary op 6).
+    pub fn softplus(&self) -> Result<Self> {
+        self.unary(6, 1.0)
+    }
+
+    /// One depthwise causal conv step (kernel 4, dilation 1, single token):
+    /// `self` is `[1, channels]`, `state` is `[channels, 3]` (mutated in
+    /// place: last 3 inputs, oldest first), `weight` is `[channels, 4]`.
+    /// Returns the silu-activated conv output `[1, channels]`.
+    pub fn conv1d_step(&self, state: &Self, weight: &Self) -> Result<Self> {
+        if self.rows != 1 || state.cols != 3 || weight.cols != 4
+            || state.rows != self.cols || weight.rows != self.cols
+        {
+            return Err(Error::new("conv1d_step shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), 1, self.cols)?;
+        self.device().run(
+            "conv1d_step",
+            &[&self.buffer, &state.buffer, &weight.buffer, &out.buffer],
+            &[self.cols as u32],
+            self.cols,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Expand post-conv `[q | k | v]` (single token row) to per-value-head
+    /// q/k/v with head repeat + l2norm (q pre-scaled by 1/sqrt(head_k)).
+    /// Returns `(q, k, v)` shaped `[value_heads, head_k]`, `[value_heads,
+    /// head_k]`, `[value_heads, head_v]`.
+    pub fn expand_qkv(
+        &self,
+        key_heads: usize,
+        value_heads: usize,
+        head_k: usize,
+        head_v: usize,
+    ) -> Result<(Self, Self, Self)> {
+        let expected = key_heads * head_k * 2 + value_heads * head_v;
+        if self.rows != 1 || self.cols != expected {
+            return Err(Error::new("expand_qkv input shape mismatch".into()));
+        }
+        let dev = self.device();
+        let q = Self::empty(dev, value_heads, head_k)?;
+        let k = Self::empty(dev, value_heads, head_k)?;
+        let v = Self::empty(dev, value_heads, head_v)?;
+        self.device().run(
+            "expand_qkv",
+            &[&self.buffer, &q.buffer, &k.buffer, &v.buffer],
+            &[
+                key_heads as u32,
+                value_heads as u32,
+                head_k as u32,
+                head_v as u32,
+            ],
+            3 * value_heads,
+            false,
+        )?;
+        Ok((q, k, v))
+    }
+
+    /// One recurrent GatedDeltaNet step: `self` is the state
+    /// `[value_heads * dk * dv]` (mutated in place); `q`/`k` are
+    /// `[value_heads, dk]` (normalized), `v` is `[value_heads, dv]`,
+    /// `g`/`beta` are `[1, value_heads]`. Returns `[value_heads, dv]`.
+    pub fn delta_step(
+        &self,
+        q: &Self,
+        k: &Self,
+        v: &Self,
+        g: &Self,
+        beta: &Self,
+        heads: usize,
+        dk: usize,
+        dv: usize,
+    ) -> Result<Self> {
+        if dv > 256
+            || self.len() != heads * dk * dv
+            || q.shape() != [heads, dk]
+            || k.shape() != [heads, dk]
+            || v.shape() != [heads, dv]
+            || g.len() != heads
+            || beta.len() != heads
+        {
+            return Err(Error::new("delta_step shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), heads, dv)?;
+        self.device().run(
+            "delta_step",
+            &[&self.buffer, &q.buffer, &k.buffer, &v.buffer, &g.buffer, &beta.buffer, &out.buffer],
+            &[heads as u32, dk as u32, dv as u32],
+            heads,
+            true,
+        )?;
+        Ok(out)
+    }
+
+    /// Mean over the HC stream axis: `self` is `[tokens, hc * hidden]`,
+    /// result is `[tokens, hidden]`.
+    pub fn hc_mean(&self, hc: usize) -> Result<Self> {
+        if hc == 0 || self.cols % hc != 0 {
+            return Err(Error::new("hc_mean needs a width divisible by hc".into()));
+        }
+        let hidden = self.cols / hc;
+        let out = Self::empty(self.device(), self.rows, hidden)?;
+        self.device().run(
+            "hc_mean",
+            &[&self.buffer, &out.buffer],
+            &[self.rows as u32, hidden as u32, hc as u32],
+            self.rows * hidden,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// In-place `self[t, s, j] += out[t, j] * inject[t, s]` where `self` is
+    /// `[tokens, hc * hidden]`, `out` is `[tokens, hidden]`, `inject` is
+    /// `[tokens, hc]`.
+    pub fn hc_combine_into(&self, out: &Self, inject: &Self, hc: usize) -> Result<()> {
+        if hc == 0 || self.cols % hc != 0 || out.cols * hc != self.cols
+            || inject.cols != hc || out.rows != self.rows || inject.rows != self.rows
+        {
+            return Err(Error::new("hc_combine_into shape mismatch".into()));
+        }
+        let hidden = out.cols;
+        self.device().run(
+            "hc_combine",
+            &[&self.buffer, &out.buffer, &inject.buffer],
+            &[self.rows as u32, hidden as u32, hc as u32],
+            self.len(),
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// `apply * sigmoid(dot(self, w))` per row, computed on device in one
+    /// threadgroup-per-row reduction. All three inputs share one shape.
+    /// Saves a host roundtrip when only the scalar gate would cross.
+    pub fn sigmoid_dot_scale_apply(&self, w: &Self, apply: &Self) -> Result<Self> {
+        if w.shape() != self.shape() || apply.shape() != self.shape() {
+            return Err(Error::new("sigmoid_dot_scale_apply shape mismatch".into()));
+        }
+        let dev = self.device();
+        if !std::sync::Arc::ptr_eq(&dev.0, &w.device().0) || !std::sync::Arc::ptr_eq(&dev.0, &apply.device().0) {
+            return Err(Error::new("sigmoid_dot_scale_apply devices differ".into()));
+        }
+        let out = Self::empty(dev, self.rows, self.cols)?;
+        dev.run(
+            "sigmoid_dot_scale",
+            &[&self.buffer, &w.buffer, &apply.buffer, &out.buffer],
+            &[self.cols as u32, self.rows as u32],
+            self.rows,
+            true,
         )?;
         Ok(out)
     }
@@ -777,6 +1064,51 @@ impl Array {
             };
         }
 
+        Ok(out)
+    }
+
+    /// Split per-head `[q | gate]` rows: `self` is `[tokens, heads * 2 * dim]`,
+    /// returns `(q, gate)` each `[tokens, heads * dim]`.
+    pub fn deinterleave_qg(&self, heads: usize, dim: usize) -> Result<(Self, Self)> {
+        if heads == 0 || self.cols != heads * 2 * dim {
+            return Err(Error::new("deinterleave_qg shape mismatch".into()));
+        }
+        let q = Self::empty(self.device(), self.rows, heads * dim)?;
+        let g = Self::empty(self.device(), self.rows, heads * dim)?;
+        self.device().run(
+            "deinterleave_qg",
+            &[&self.buffer, &q.buffer, &g.buffer],
+            &[self.rows as u32, heads as u32, dim as u32],
+            self.rows * heads * dim,
+            false,
+        )?;
+        Ok((q, g))
+    }
+
+    /// Grouped RMSNorm with per-group weights: `self` is `[rows, cols]`,
+    /// `weight` holds `hc * cols` values (one row of gammas per group,
+    /// group of row `r` is `r % hc`); stored gammas are applied as-is
+    /// (callers pass already-folded `1 + w` weights).
+    pub fn grouped_norm(&self, weight: &Self, hc: usize, epsilon: f32) -> Result<Self> {
+        if hc == 0 || weight.len() != hc * self.cols {
+            return Err(Error::new("grouped_norm weight must hold hc * cols values".into()));
+        }
+        let inv = Self::empty(self.device(), self.rows, 1)?;
+        self.device().run(
+            "row_inv_rms",
+            &[&self.buffer, &inv.buffer],
+            &[self.rows as u32, self.cols as u32, epsilon.to_bits()],
+            self.rows,
+            false,
+        )?;
+        let out = Self::empty(self.device(), self.rows, self.cols)?;
+        self.device().run(
+            "grouped_norm_apply",
+            &[&self.buffer, &inv.buffer, &weight.buffer, &out.buffer],
+            &[self.rows as u32, self.cols as u32, hc as u32],
+            self.len(),
+            false,
+        )?;
         Ok(out)
     }
 
@@ -1812,6 +2144,80 @@ pub(crate) fn convert(
 mod tests {
     use super::*;
     use mmh3_core::numeric::{f32_to_bf16, f32_to_f16};
+
+    /// The Q8_0 matvec must produce the same values as dequantizing each row
+    /// on the host (GGUF Q8_0: f16 scale + 32 signed bytes per 34-byte block).
+    #[test]
+    fn q8_0_matvec_matches_dequantized_dot() {
+        let device = Device::new().unwrap();
+        let (rows, cols) = (16usize, 64usize);
+        let mut bytes = vec![0u8; rows * (cols / 32) * 34];
+        let mut st = 1u32;
+        for b in bytes.iter_mut() {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (st >> 24) as u8;
+        }
+        // Sane f16 scales (1.0) so values stay in range.
+        for r in 0..rows {
+            for blk in 0..(cols / 32) {
+                let at = (r * (cols / 32) + blk) * 34;
+                bytes[at..at + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+            }
+        }
+        let weights = device.buffer_from_bytes(&bytes).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let xa = Array::from_f32(&device, 1, cols, &x).unwrap();
+        let got = xa.linear_q8_0(&weights, rows, cols).unwrap().to_f32().unwrap();
+        for r in 0..rows {
+            let per_row = (cols / 32) * 34;
+            let mut deq = vec![0.0f32; cols];
+            let row = &bytes[r * per_row..(r + 1) * per_row];
+            for (bi, blk) in row.chunks_exact(34).enumerate() {
+                let d = mmh3_core::numeric::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for j in 0..32 {
+                    deq[bi * 32 + j] = (blk[2 + j] as i8) as f32 * d;
+                }
+            }
+            let want: f32 = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
+            assert!(
+                (got[r] - want).abs() <= 2e-3 * (1.0 + want.abs()),
+                "row {r}: q8_0 kernel {} vs reference {want}",
+                got[r]
+            );
+        }
+    }
+
+    /// The sigmoid-dot-scale kernel must match the host reference:
+    /// `b * sigmoid(a . w)` per row (tree reduction order, ~1ulp tolerance).
+    #[test]
+    fn sigmoid_dot_scale_matches_host_reference() {
+        let device = Device::new().unwrap();
+        let (rows, cols) = (3usize, 300usize);
+        let fill = |seed: usize| -> Vec<f32> {
+            (0..rows * cols)
+                .map(|i| (((i * 37 + seed * 101) % 89) as f32 - 44.0) * 0.03)
+                .collect()
+        };
+        let a = fill(1);
+        let w = fill(2);
+        let b = fill(3);
+        let aa = Array::from_f32(&device, rows, cols, &a).unwrap();
+        let ww = Array::from_f32(&device, rows, cols, &w).unwrap();
+        let bb = Array::from_f32(&device, rows, cols, &b).unwrap();
+        let got = aa.sigmoid_dot_scale_apply(&ww, &bb).unwrap().to_f32().unwrap();
+        for r in 0..rows {
+            let dot: f32 = (0..cols).map(|j| a[r * cols + j] * w[r * cols + j]).sum();
+            let scale = 1.0 / (1.0 + (-dot).exp());
+            for j in 0..cols {
+                let want = b[r * cols + j] * scale;
+                let g = got[r * cols + j];
+                assert!(
+                    (g - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                    "row {r} col {j}: {g} vs reference {want}"
+                );
+            }
+        }
+    }
 
     /// The fused pass gives what slicing the projection, normalizing, rotating and attending give
     /// one step at a time, in both precisions and with and without angles.

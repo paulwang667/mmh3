@@ -32,8 +32,11 @@
 //! device there is nothing to prefetch yet, and claiming a generation that was
 //! never loaded would make `ready` lie.
 
+use crate::dequant::Quant;
 use crate::device::{Device, DeviceError};
 use crate::expert::{ExpertId, ExpertSlot, ExpertWeights};
+use mmh3_metal::Buffer;
+use mmh3_metal::ops::Array;
 use mmh3_metal::{Device as MetalDeviceBase, Region, PAGE};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -210,6 +213,10 @@ pub struct MetalDevice {
     /// from the same expert without reading the checkpoint again. Set when an
     /// upload is queued, so it always matches what was asked to be staged.
     mirror: Vec<Option<ExpertWeights>>,
+    /// Quantized gate/up/down GPU buffers per slot for `expert_ffn`, keyed by
+    /// (expert, slot generation). Invalidated when the slot's contents change. The fused Q4_K kernel dequantizes on the fly, so the
+    /// buffers hold the checkpoint bytes as staged.
+    ffn_cache: Vec<Option<(ExpertId, u64, Buffer, Buffer, Buffer)>>,
 }
 
 impl MetalDevice {
@@ -236,6 +243,7 @@ impl MetalDevice {
             answer_buffer: Mutex::new(VecDeque::new()),
             predicted: Vec::new(),
             mirror: vec![None; slots],
+            ffn_cache: (0..slots).map(|_| None).collect(),
         })
     }
 
@@ -248,6 +256,81 @@ impl MetalDevice {
     pub fn region(&self, slot: usize) -> Option<Arc<Region>> {
         self.regions.lock().unwrap().get(slot).cloned().flatten()
     }
+
+    /// Clone of the underlying Metal device handle (for callers that must
+    /// upload activations onto this device's context).
+    pub fn device_clone(&self) -> mmh3_metal::Device {
+        self.metal.clone()
+    }
+
+    /// Fused SwiGLU FFN output for `slot` as a device array (no readback).
+    /// `Ok(None)` when the slot holds no staged Q4_K expert.
+    pub(crate) fn expert_array(
+        &mut self,
+        slot: usize,
+        xa: &Array,
+        hidden: usize,
+        intermediate: usize,
+    ) -> Result<Option<Array>, DeviceError> {
+        let to_dev = |error: mmh3_metal::Error| DeviceError::Copy(error.to_string());
+        let Some(id) = self.mirror.get(slot).and_then(|m| m.as_ref()).map(|w| w.id) else {
+            return Ok(None);
+        };
+        if self.mirror[slot].as_ref().is_some_and(|w| w.quant != Quant::Q4K) {
+            return Ok(None);
+        }
+        // The mirror is visible as soon as the upload is queued; make sure the
+        // region load it mirrors has finished before building GPU buffers.
+        let generation = self.slots[slot].generation;
+        if generation > 0 {
+            self.synchronize(slot, generation)?;
+        }
+        let cached = matches!(&self.ffn_cache[slot], Some((cid, cgen, ..)) if *cid == id && *cgen == generation);
+        if !cached {
+            let built = self.build_ffn_buffers(slot, id, generation, &to_dev)?;
+            self.ffn_cache[slot] = Some(built);
+        }
+        let (gate_b, up_b, down_b) = match &self.ffn_cache[slot] {
+            Some((_, _, g, u, d)) => (g, u, d),
+            None => return Ok(None),
+        };
+        let act = xa.swiglu_q4k(gate_b, up_b, intermediate, hidden).map_err(to_dev)?;
+        let y = act.linear_q4k(down_b, hidden, intermediate).map_err(to_dev)?;
+        Ok(Some(y))
+    }
+
+    /// Build the gate/up/down GPU buffers for the expert staged in `slot`.
+    ///
+    /// First choice is a zero-copy wrap of the slot's page-aligned region
+    /// (the loader already wrote the checkpoint bytes there): no allocation
+    /// and no copy on the cold path. Falls back to copying the mirror bytes
+    /// into fresh buffers when the matrices are not page-aligned in the
+    /// region (small test fixtures) or wrapping fails.
+    fn build_ffn_buffers(
+        &self,
+        slot: usize,
+        id: ExpertId,
+        generation: u64,
+        to_dev: &dyn Fn(mmh3_metal::Error) -> DeviceError,
+    ) -> Result<(ExpertId, u64, Buffer, Buffer, Buffer), DeviceError> {
+        let w = self.mirror[slot].as_ref().expect("mirror checked by caller");
+        let aligned = w.gate.len() % PAGE == 0 && w.up.len() % PAGE == 0;
+        if aligned {
+            if let Some(region) = self.region(slot) {
+                let gate_b = self.metal.wrap(&region, 0, w.gate.len());
+                let up_b = self.metal.wrap(&region, w.gate.len(), w.up.len());
+                let down_b = self.metal.wrap(&region, w.gate.len() + w.up.len(), w.down.len());
+                if let (Ok(gate_b), Ok(up_b), Ok(down_b)) = (gate_b, up_b, down_b) {
+                    return Ok((id, generation, gate_b, up_b, down_b));
+                }
+            }
+        }
+        let gate_b = self.metal.buffer_from_bytes(&w.gate).map_err(to_dev)?;
+        let up_b = self.metal.buffer_from_bytes(&w.up).map_err(to_dev)?;
+        let down_b = self.metal.buffer_from_bytes(&w.down).map_err(to_dev)?;
+        Ok((id, generation, gate_b, up_b, down_b))
+    }
+
 
     /// Record a set of experts predicted to be needed soon.
     ///
@@ -292,6 +375,13 @@ impl Device for MetalDevice {
             }
         }
 
+        // Release any wrapped buffers over this slot's region before the
+        // loader writes it: the loader needs sole ownership of the region
+        // Arc, and the previous expert's kernels have completed
+        // (expert_ffn synchronizes on readback), so dropping the cache
+        // entries frees the region. Must happen before the request is
+        // queued, or the loader races this drop and fails the write.
+        self.ffn_cache[slot] = None;
         let region = self
             .regions
             .lock()
@@ -345,6 +435,89 @@ impl Device for MetalDevice {
         self.mirror[slot].as_ref()
     }
 
+    /// Compute `down(silu(gate(x)) * up(x))` for the expert staged in `slot`
+    /// with the fused Q4_K kernel: gate/up/down stay quantized on the GPU and
+    /// dequantize in-shader. Only Q4_K experts with block-aligned widths take
+    /// this path; anything else returns `Ok(None)` for the CPU fallback.
+    fn expert_ffn(
+        &mut self,
+        slot: usize,
+        x: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        if x.len() != hidden || out.len() != hidden {
+            return Err(DeviceError::Copy(format!(
+                "expert_ffn needs {hidden}-wide vectors, got x={} out={}",
+                x.len(),
+                out.len()
+            )));
+        }
+        if hidden % 256 != 0 || intermediate % 256 != 0 {
+            return Ok(None);
+        }
+        let to_dev = |error: mmh3_metal::Error| DeviceError::Copy(error.to_string());
+        let xa = Array::from_f32(&self.metal, 1, hidden, x).map_err(to_dev)?;
+        let Some(y) = self.expert_array(slot, &xa, hidden, intermediate)? else {
+            return Ok(None);
+        };
+        let vals = y.to_f32().map_err(to_dev)?;
+        if vals.len() != hidden {
+            return Err(DeviceError::Copy(format!(
+                "expert_ffn produced {} values, expected {hidden}",
+                vals.len()
+            )));
+        }
+        out.copy_from_slice(&vals);
+        Ok(Some(()))
+    }
+
+    fn expert_ffn_sum(
+        &mut self,
+        jobs: &[(usize, f32)],
+        x: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        if x.len() != hidden || out.len() != hidden {
+            return Err(DeviceError::Copy(format!(
+                "expert_ffn_sum needs {hidden}-wide vectors, got x={} out={}",
+                x.len(),
+                out.len()
+            )));
+        }
+        if hidden % 256 != 0 || intermediate % 256 != 0 {
+            return Ok(None);
+        }
+        if jobs.is_empty() {
+            out.fill(0.0);
+            return Ok(Some(()));
+        }
+        let to_dev = |error: mmh3_metal::Error| DeviceError::Copy(error.to_string());
+        let xa = Array::from_f32(&self.metal, 1, hidden, x).map_err(to_dev)?;
+        let mut acc = Array::zeros(&self.metal, 1, hidden).map_err(to_dev)?;
+        for &(slot, weight) in jobs {
+            let Some(y) = self.expert_array(slot, &xa, hidden, intermediate)? else {
+                return Ok(None);
+            };
+            // Scalar multiply on device instead of uploading a constant
+            // scale row per job.
+            let scaled = y.unary(0, weight).map_err(to_dev)?;
+            acc = acc.add(&scaled).map_err(to_dev)?;
+        }
+        let vals = acc.to_f32().map_err(to_dev)?;
+        if vals.len() != hidden {
+            return Err(DeviceError::Copy(format!(
+                "expert_ffn_sum produced {} values, expected {hidden}",
+                vals.len()
+            )));
+        }
+        out.copy_from_slice(&vals);
+        Ok(Some(()))
+    }
+
     /// Block until the loader has written `(slot, generation)`, then hand the
     /// region back to the slot.
     ///
@@ -382,7 +555,9 @@ impl Device for MetalDevice {
 }
 
 impl MetalDevice {
-    /// Take a matching answer out of the buffer, if one is there.
+    /// Take a matching answer out of the buffer, if one is there, handing its
+    /// region back to the slot (as the blocking path in `synchronize` does).
+    /// Dropping it here would strand the slot without a region forever.
     fn drain_matching(&self, slot: usize, generation: u64) -> Option<Result<(), String>> {
         let mut buffer = self.answer_buffer.lock().unwrap();
         if let Some(position) = buffer
@@ -390,10 +565,15 @@ impl MetalDevice {
             .position(|answer| answer.slot == slot && answer.generation == generation)
         {
             let answer = buffer.remove(position).expect("position found");
-            return Some(match answer.error {
+            let result = match answer.error {
                 Some(error) => Err(error),
                 None => Ok(()),
-            });
+            };
+            let mut regions = self.regions.lock().unwrap();
+            if regions.get(slot).is_some_and(|region| region.is_none()) {
+                regions[slot] = Some(answer.region);
+            }
+            return Some(result);
         }
         None
     }
@@ -409,6 +589,7 @@ impl Drop for MetalDevice {
 mod tests {
     use super::*;
     use crate::dequant::Quant;
+    use crate::expert::Matrix as ExpertMatrix;
     use std::time::{Duration, Instant};
 
     fn weights(id: ExpertId, byte: u8) -> ExpertWeights {
@@ -452,6 +633,85 @@ mod tests {
         assert_eq!(bytes.len(), 4096usize.div_ceil(PAGE) * PAGE);
         assert!(bytes[..432].iter().all(|&byte| byte == 7));
         device.regions.lock().unwrap()[0] = Some(region);
+    }
+
+    #[test]
+    fn metal_expert_ffn_matches_cpu_reference() {
+        // 512x512 expert: two Q4_K blocks per row; each matrix is a whole
+        // number of pages (9), so the zero-copy region wrap path is taken.
+        // Distinct fill bytes per matrix so a gate/up/down mix-up cannot
+        // pass unnoticed.
+        const H: usize = 512;
+        const BLOCKS: usize = H / 256 * 144 * H; // rows * blocks-per-row * 144 bytes
+        let w = ExpertWeights {
+            id: ExpertId::new(0, 1),
+            quant: Quant::Q4K,
+            gate: vec![0x21; BLOCKS],
+            up: vec![0x72; BLOCKS],
+            down: vec![0x13; BLOCKS],
+        };
+        let mut device = MetalDevice::new(2, 1 << 20).unwrap();
+        device.upload(0, &w).unwrap();
+        let generation = device.slot(0).generation;
+        device.synchronize(0, generation).unwrap();
+
+        let x: Vec<f32> = (0..H).map(|i| (i as f32 * 0.013).sin()).collect();
+        let mut out = vec![0.0f32; H];
+        assert_eq!(device.expert_ffn(0, &x, H, H, &mut out).unwrap(), Some(()));
+
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| p * q).sum::<f32>();
+        let gate = w.dequantize(ExpertMatrix::Gate, H, H).unwrap();
+        let up = w.dequantize(ExpertMatrix::Up, H, H).unwrap();
+        let down = w.dequantize(ExpertMatrix::Down, H, H).unwrap();
+        let mut act = vec![0.0f32; H];
+        for j in 0..H {
+            let g = dot(&gate[j * H..(j + 1) * H], &x);
+            let u = dot(&up[j * H..(j + 1) * H], &x);
+            act[j] = g / (1.0 + (-g).exp()) * u;
+        }
+        for r in 0..H {
+            let want = dot(&down[r * H..(r + 1) * H], &act);
+            assert!(
+                (out[r] - want).abs() <= 1e-3 * (1.0 + want.abs()),
+                "row {r}: got {}, want {want}", out[r]
+            );
+        }
+
+        // A second call hits the per-slot cache and must agree exactly.
+        let mut out2 = vec![0.0f32; H];
+        assert_eq!(device.expert_ffn(0, &x, H, H, &mut out2).unwrap(), Some(()));
+        assert_eq!(out, out2);
+
+        // expert_ffn_sum: weighted sum over two slots in one readback must
+        // match the per-expert results combined on the host.
+        let w2 = ExpertWeights {
+            id: ExpertId::new(0, 2),
+            quant: Quant::Q4K,
+            gate: vec![0x33; BLOCKS],
+            up: vec![0x55; BLOCKS],
+            down: vec![0x77; BLOCKS],
+        };
+        device.upload(1, &w2).unwrap();
+        let generation1 = device.slot(1).generation;
+        device.synchronize(1, generation1).unwrap();
+        let mut out_b = vec![0.0f32; H];
+        assert_eq!(device.expert_ffn(1, &x, H, H, &mut out_b).unwrap(), Some(()));
+        let mut summed = vec![0.0f32; H];
+        assert_eq!(
+            device.expert_ffn_sum(&[(0, 0.3), (1, 0.7)], &x, H, H, &mut summed).unwrap(),
+            Some(())
+        );
+        for r in 0..H {
+            let want = 0.3 * out[r] + 0.7 * out_b[r];
+            assert!(
+                (summed[r] - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                "sum row {r}: got {}, want {want}", summed[r]
+            );
+        }
+        // Empty job list is a defined no-op sum of zero.
+        let mut empty_out = vec![1.0f32; H];
+        assert_eq!(device.expert_ffn_sum(&[], &x, H, H, &mut empty_out).unwrap(), Some(()));
+        assert!(empty_out.iter().all(|&v| v == 0.0));
     }
 
     #[test]

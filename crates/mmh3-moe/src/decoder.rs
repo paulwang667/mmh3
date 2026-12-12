@@ -139,6 +139,13 @@ impl<'a, D: Device> Decoder<'a, D> {
 
         for layer in 0..layers {
             let attended = self.attention(layer, &hidden, position)?;
+            // Residual lookahead: predict the next layer's experts from this
+            // post-attention state and prefetch them while this layer's MoE
+            // computes. A wrong guess degrades to the synchronous read inside
+            // `moe`; the output never depends on the prediction.
+            if layer + 1 < layers {
+                self.lookahead(layer + 1, &attended)?;
+            }
             hidden = self.moe(layer, &attended)?;
         }
 
@@ -146,6 +153,21 @@ impl<'a, D: Device> Decoder<'a, D> {
         rms_norm(&mut hidden, final_norm, 1e-5);
         let head = self.weights.get("output.weight")?;
         matvec(head, &hidden, vocabulary, width)
+    }
+
+    /// Predict layer `layer`'s experts from the hidden state that precedes it and
+    /// prefetch them into the arena.
+    ///
+    /// A no-op when the stream has no predictor, prediction is disabled, or the
+    /// checkpoint lacks the layer's router weights. Prediction only hides latency:
+    /// the real router still decides at [`ExpertStream::enter`] time.
+    fn lookahead(&mut self, layer: usize, state: &[f32]) -> Result<(), DecodeError> {
+        let ids = self.stream.predict(layer, state, self.config.experts_per_token);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.stream.prefetch(&ids).map_err(DecodeError::from)?;
+        Ok(())
     }
 
     /// Reset the KV cache, for a new generation.

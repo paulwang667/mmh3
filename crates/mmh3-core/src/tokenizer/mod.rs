@@ -159,6 +159,63 @@ impl Tokenizer {
         })
     }
 
+    /// Build a tokenizer from an explicit vocabulary and merge list, as stored in a GGUF
+    /// checkpoint (`tokenizer.ggml.tokens` in id order, `tokenizer.ggml.merges` in rank
+    /// order, one `"left right"` pair per entry). Unlike [`Self::from_merges`], ids come
+    /// from the token list itself rather than from merge order.
+    pub fn from_vocab(tokens: &[String], merges: &[String]) -> Result<Self, String> {
+        let characters = byte_characters();
+        let mut vocabulary: HashMap<String, u32> = HashMap::with_capacity(tokens.len());
+        for (id, token) in tokens.iter().enumerate() {
+            vocabulary.insert(token.clone(), id as u32);
+        }
+        let mut merge_map = HashMap::with_capacity(merges.len());
+        for (rank, line) in merges.iter().enumerate() {
+            let (left, right) = line
+                .split_once(' ')
+                .ok_or_else(|| format!("merge {rank} is not a pair"))?;
+            let pair = (
+                *vocabulary
+                    .get(left)
+                    .ok_or_else(|| format!("merge {rank} joins {left:?}, which is not a token"))?,
+                *vocabulary
+                    .get(right)
+                    .ok_or_else(|| format!("merge {rank} joins {right:?}, which is not a token"))?,
+            );
+            let merged = *vocabulary
+                .get(&format!("{left}{right}"))
+                .ok_or_else(|| format!("merge {rank} makes a token that is not in the vocabulary"))?;
+            merge_map.insert(pair, (rank as u32, merged));
+        }
+        let byte_tokens = characters
+            .iter()
+            .map(|character| {
+                vocabulary
+                    .get(&character.to_string())
+                    .copied()
+                    .ok_or_else(|| format!("the vocabulary has no byte token for {character:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let byte_tokens: [u32; 256] = byte_tokens.try_into().expect("256 byte tokens");
+        let character_bytes = characters
+            .iter()
+            .enumerate()
+            .map(|(byte, &character)| (character, byte as u8))
+            .collect();
+        Ok(Tokenizer {
+            vocabulary,
+            tokens: tokens
+                .iter()
+                .enumerate()
+                .map(|(id, token)| (id as u32, token.clone()))
+                .collect(),
+            merges: merge_map,
+            added: Vec::new(),
+            byte_tokens,
+            character_bytes,
+        })
+    }
+
     /// Adds a token that is matched verbatim in the input, like the special tokens of the Qwen
     /// tokenizer.
     pub fn add_token(&mut self, content: &str, id: u32) {

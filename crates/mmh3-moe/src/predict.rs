@@ -13,7 +13,8 @@
 //! expert behind the current layer's compute.
 
 use crate::expert::ExpertId;
-use crate::model::Routing;
+use crate::model::{ModelConfig, Routing};
+use crate::weights::Weights;
 
 /// Predict expert routing for the next layer from the current layer's hidden state.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +44,33 @@ impl RouterPredictor {
     pub fn with_epsilon(mut self, epsilon: f32) -> Self {
         self.epsilon = epsilon;
         self
+    }
+
+    /// Build a predictor from a loaded checkpoint. Layer `L`'s router is
+    /// `blk.L.ffn_gate_inp.weight` (`[experts, hidden]` row-major) and
+    /// `blk.L.ffn_norm.weight` normalizes the state before it reaches the router.
+    ///
+    /// Layers whose router weights are missing keep an empty row, so [`Self::has`]
+    /// reports false for them and prediction degrades to a no-op for that layer
+    /// instead of failing the whole stream.
+    pub fn from_weights(weights: &Weights, config: &ModelConfig) -> Self {
+        let mut routers = Vec::with_capacity(config.layers);
+        let mut norms = Vec::with_capacity(config.layers);
+        for layer in 0..config.layers {
+            routers.push(
+                weights
+                    .get(&format!("blk.{layer}.ffn_gate_inp.weight"))
+                    .map(<[f32]>::to_vec)
+                    .unwrap_or_default(),
+            );
+            norms.push(
+                weights
+                    .get(&format!("blk.{layer}.ffn_norm.weight"))
+                    .map(<[f32]>::to_vec)
+                    .unwrap_or_default(),
+            );
+        }
+        Self::new(routers, norms, config.experts, config.hidden)
     }
 
     /// Whether a predictor exists for layer `layer`.

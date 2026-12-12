@@ -26,6 +26,10 @@ pub mod gguf;
 pub mod model;
 pub mod planner;
 pub mod predict;
+pub mod qwen4;
+pub mod qwen4_attn;
+pub mod qwen4_generate;
+pub mod qwen4_model;
 #[cfg(target_os = "linux")]
 pub mod cuda_device;
 pub mod device_factory;
@@ -38,10 +42,14 @@ pub mod metal_device;
 pub use cache::{CachePolicy, Decision, LruCache, PredictiveCache};
 pub use decoder::{DecodeError, Decoder, RefDecoder, RefStream};
 pub use generate::{GenerateOptions, chat_prompt, generate as generate_text};
+pub use qwen4_generate::{draft_vocab_ids, generate_qwen4, generate_qwen4_speculative, qwen4_predictor, tokenizer_from_gguf};
+#[cfg(target_os = "macos")]
+pub use qwen4_generate::generate_qwen4_resident;
 pub use sample::Sampler;
 pub use expert::{ExpertId, ExpertSlot, ExpertWeights};
 pub use model::{ModelConfig, Routing};
 pub use planner::{Footprint, Plan, plan as plan_memory};
+pub use predict::{PrevLayerPredictor, RouterPredictor};
 pub use stream::{ExpertStream, PrefetchRequest, StreamStats};
 pub use weights::Weights;
 pub use device_factory::{DeviceBackend, DeviceConfig, ExpertDevice};

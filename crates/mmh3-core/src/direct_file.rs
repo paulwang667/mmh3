@@ -39,6 +39,17 @@ pub struct DirectFile {
     direct: bool,
 }
 
+impl Clone for DirectFile {
+    /// Share the same open descriptor via `dup`, so cloned readers keep the
+    /// same direct/NOCACHE flags and independent file offsets for pread.
+    fn clone(&self) -> Self {
+        Self {
+            file: self.file.try_clone().expect("dup a GGUF reader"),
+            direct: self.direct,
+        }
+    }
+}
+
 impl DirectFile {
     /// Opens `path` for direct reads, or, where the file system refuses them, for buffered reads
     /// that drop what they read from the page cache on Linux. On macOS the reads bypass the cache

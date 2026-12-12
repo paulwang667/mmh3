@@ -30,16 +30,19 @@ impl Footprint {
     pub fn estimate(config: &ModelConfig, quant: Quant) -> Self {
         let bytes_per_value = match quant {
             Quant::F32 => 4,
-            Quant::F16 => 2,
-            Quant::Q4K => 9,   // 4.5 bpw -> 9 bits per value, rounded up to bytes below
-            Quant::Q6K => 7,   // 6.5625 bpw -> ~7 bits per value
+            Quant::F16 | Quant::Bf16 => 2,
+            Quant::Q4K | Quant::IQ4Nl => 9,   // 4.5 bpw (IQ4_NL: 18 bytes / 32 values)
+            Quant::Q6K => 7,                 // 6.5625 bpw -> ~7 bits per value
+            Quant::Q8_0 => 9,                // 8 bpw + f16 scale per 32 values
         };
         // Use exact block math for quantized matrices.
         let qsize = |values: usize| -> usize {
             match quant {
                 Quant::Q4K => values.div_ceil(256) * 144,
                 Quant::Q6K => values.div_ceil(256) * 210,
-                Quant::F16 => values * 2,
+                Quant::Q8_0 => values.div_ceil(32) * 34,
+                Quant::IQ4Nl => values.div_ceil(32) * 18,
+                Quant::F16 | Quant::Bf16 => values * 2,
                 Quant::F32 => values * 4,
             }
         };
