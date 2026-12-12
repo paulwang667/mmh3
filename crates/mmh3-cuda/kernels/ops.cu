@@ -674,6 +674,7 @@ __global__ void router_topk_kernel(const float* logits, uint32_t* idx_out,
                                    float* w_out, int experts, int topk) {
     __shared__ float sdata[256];
     __shared__ float red[8];
+    __shared__ int red_i[8];
     __shared__ int sel_idx[16];
     __shared__ float sel_prob[16];
     const int tid = threadIdx.x;
@@ -712,18 +713,42 @@ __global__ void router_topk_kernel(const float* logits, uint32_t* idx_out,
         for (int i = 0; i < 8; ++i) total += red[i];
         const float inv = (total > 0.0f) ? (1.0f / total) : 0.0f;
         for (int i = 0; i < experts; ++i) sdata[i] *= inv;
-        float top_sum = 0.0f;
-        for (int k = 0; k < topk; ++k) {
-            int best = -1;
-            float bestv = -1.0f;
-            for (int i = 0; i < experts; ++i) {
-                if (sdata[i] > bestv) { bestv = sdata[i]; best = i; }
-            }
-            sel_idx[k] = best;
-            sel_prob[k] = bestv;
-            top_sum += bestv;
-            if (best >= 0) sdata[best] = -1.0f;
+    }
+    __syncthreads();
+    // Parallel iterative argmax: block-reduce (value desc, index asc).
+    float top_sum = 0.0f;
+    for (int iter = 0; iter < topk; ++iter) {
+        float bv = sdata[tid];
+        int bi = tid;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, offset);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, offset);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
+        if ((tid % 32) == 0) { red[tid / 32] = bv; red_i[tid / 32] = bi; }
+        __syncthreads();
+        if (tid < 32) {
+            float wv = (tid < 8) ? red[tid] : -1.0f;
+            int wi = (tid < 8) ? red_i[tid] : 0x7fffffff;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, wv, offset);
+                const int oi = __shfl_down_sync(0xffffffffu, wi, offset);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (tid == 0) { red[0] = wv; red_i[0] = wi; }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            sel_idx[iter] = red_i[0];
+            sel_prob[iter] = red[0];
+            top_sum += red[0];
+            sdata[red_i[0]] = -1.0f;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
         const float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 0.0f;
         for (int k = 0; k < topk; ++k) {
             idx_out[k] = static_cast<uint32_t>(sel_idx[k] < 0 ? 0 : sel_idx[k]);
@@ -883,5 +908,114 @@ extern "C" int mmh3_cuda_indexer_scores_ind(const float* q, const float* pooled,
         return static_cast<int>(cudaErrorInvalidValue);
     }
     indexer_scores_ind_kernel<<<4096, 256, 0, stream>>>(q, pooled, scores, groups_ptr, heads, dim);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// DeltaNet step v2: block per (head, column split of 32). The [dk, dv]
+// state tile for the split lives in shared memory; decay, kv, update and
+// output phases run from shared (the v1 kernel was latency-bound on
+// strided global accesses with only `heads` blocks of occupancy).
+__global__ void delta_step_v2_kernel(float* s, const float* q, const float* k,
+                                     const float* v, const float* g, const float* beta,
+                                     float* out, int dk, int dv) {
+    __shared__ float tile[128 * 32];
+    __shared__ float dsh[32];
+    __shared__ float red[8];
+    const int h = blockIdx.x / 4;
+    const int split = blockIdx.x % 4;
+    const int col0 = split * 32;
+    const int tid = threadIdx.x;
+    const float* kh = k + h * dk;
+    const float* qh = q + h * dk;
+    float* sh = s + static_cast<size_t>(h) * dk * dv;
+    const float decay = expf(g[h]);
+    // Load + decay the [dk, 32] tile.
+    for (int idx = tid; idx < dk * 32; idx += 256) {
+        const int j = idx / 32;
+        const int c = idx % 32;
+        tile[idx] = sh[j * dv + col0 + c] * decay;
+    }
+    __syncthreads();
+    // kv + delta for this split's columns.
+    if (tid < 32) {
+        float kv = 0.0f;
+        for (int j = 0; j < dk; ++j) kv += tile[j * 32 + tid] * kh[j];
+        dsh[tid] = (v[h * dv + col0 + tid] - kv) * beta[h];
+    }
+    __syncthreads();
+    // Rank-1 update in shared.
+    for (int idx = tid; idx < dk * 32; idx += 256) {
+        const int j = idx / 32;
+        const int c = idx % 32;
+        tile[idx] += kh[j] * dsh[c];
+    }
+    __syncthreads();
+    // Output for this split's columns + write back.
+    if (tid < 32) {
+        float sum = 0.0f;
+        for (int j = 0; j < dk; ++j) sum += tile[j * 32 + tid] * qh[j];
+        out[h * dv + col0 + tid] = sum;
+    }
+    for (int idx = tid; idx < dk * 32; idx += 256) {
+        const int j = idx / 32;
+        const int c = idx % 32;
+        sh[j * dv + col0 + c] = tile[idx];
+    }
+}
+
+extern "C" int mmh3_cuda_delta_step_v2(float* s, const float* q, const float* k,
+                                       const float* v, const float* g, const float* beta,
+                                       float* out, int heads, int dk, int dv, cudaStream_t stream) {
+    if (heads <= 0 || dk <= 0 || dv <= 0 || dv > 1024 || dk > 128) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (dv % 4 != 0) {
+        // Fall back to the v1 kernel for odd shapes.
+        delta_step_kernel<<<static_cast<uint>(heads), static_cast<uint>(dv), 0, stream>>>(
+            s, q, k, v, g, beta, out, dk, dv);
+        return static_cast<int>(cudaGetLastError());
+    }
+    delta_step_v2_kernel<<<static_cast<uint>(heads * 4), 256, 0, stream>>>(
+        s, q, k, v, g, beta, out, dk, dv);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Parallel expand_qkv: one block per (kind, head); block-reduced sumsq for
+// the l2norm, strided writes. Replaces 96 serial threads.
+__global__ void expand_qkv_par_kernel(const float* x, float* q, float* k, float* v,
+                                      int key_heads, int value_heads, int head_k, int head_v) {
+    __shared__ float red[8];
+    const int idx = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int k_off = key_heads * head_k;
+    const int v_off = k_off + key_heads * head_k;
+    if (idx < value_heads) {
+        const int src = (idx % key_heads) * head_k;
+        float ss = 0.0f;
+        for (int j = tid; j < head_k; j += 256) { const float t = x[src + j]; ss += t * t; }
+        ss = block_reduce_sum(ss, red);
+        const float scale = rsqrtf(ss + 1e-6f) / sqrtf(static_cast<float>(head_k));
+        for (int j = tid; j < head_k; j += 256) q[idx * head_k + j] = x[src + j] * scale;
+    } else if (idx < 2 * value_heads) {
+        const int h = idx - value_heads;
+        const int src = k_off + (h % key_heads) * head_k;
+        float ss = 0.0f;
+        for (int j = tid; j < head_k; j += 256) { const float t = x[src + j]; ss += t * t; }
+        ss = block_reduce_sum(ss, red);
+        const float scale = rsqrtf(ss + 1e-6f);
+        for (int j = tid; j < head_k; j += 256) k[h * head_k + j] = x[src + j] * scale;
+    } else {
+        const int h = idx - 2 * value_heads;
+        for (int j = tid; j < head_v; j += 256) v[h * head_v + j] = x[v_off + h * head_v + j];
+    }
+}
+
+extern "C" int mmh3_cuda_expand_qkv_par(const float* x, float* q, float* k, float* v,
+                                        int key_heads, int value_heads, int head_k, int head_v,
+                                        cudaStream_t stream) {
+    int threads = 3 * value_heads;
+    if (threads <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    expand_qkv_par_kernel<<<static_cast<uint>(threads), 256, 0, stream>>>(
+        x, q, k, v, key_heads, value_heads, head_k, head_v);
     return static_cast<int>(cudaGetLastError());
 }

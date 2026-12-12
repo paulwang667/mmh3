@@ -22,6 +22,7 @@ __global__ void q8_0_matvec_warp_kernel(const uint8_t* w, const float* x, float*
 __global__ void f32_matvec_warp_kernel(const float* w, const float* x, float* y, int rows, int cols);
 __global__ void q4k_swiglu_warp_kernel(const uint8_t* gate, const uint8_t* up, const float* x, float* y, int rows, int cols);
 __global__ void q4k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
+__global__ void f32_bpr_kernel(const float* w, const float* x, float* y, int rows, int cols);
 __global__ void q5k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q6k_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
 __global__ void q8_0_bpr_kernel(const uint8_t* w, const float* x, float* y, int rows, int cols);
@@ -297,8 +298,7 @@ __global__ void f32_matvec_kernel(const float* w, const float* x, float* y,
 extern "C" int mmh3_cuda_f32_matvec(const float* w, const float* x, float* y,
                                     int rows, int cols, cudaStream_t stream) {
     if (rows <= 0 || cols <= 0) return static_cast<int>(cudaErrorInvalidValue);
-    dim3 grid(static_cast<uint>((rows + 7) / 8));
-    f32_matvec_warp_kernel<<<grid, 256, 0, stream>>>(w, x, y, rows, cols);
+    f32_bpr_kernel<<<static_cast<uint>(rows), 256, 0, stream>>>(w, x, y, rows, cols);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -675,8 +675,7 @@ __global__ void q4k_bpr_kernel(const uint8_t* w, const float* x, float* y,
         const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
         const float scale = qk_half(blk) * static_cast<float>(sm.x);
         const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
-        uint32_t packed;
-        __builtin_memcpy(&packed, blk + 16 + sub * 32 + (jj & 31), 4);
+        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(blk + 16 + sub * 32 + (jj & 31)));
         const float4 xv = *reinterpret_cast<const float4*>(x + i0);
         const float xvv[4] = {xv.x, xv.y, xv.z, xv.w};
         #pragma unroll
@@ -709,9 +708,8 @@ __global__ void q5k_bpr_kernel(const uint8_t* w, const float* x, float* y,
         const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
         const float scale = qk_half(blk) * static_cast<float>(sm.x);
         const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
-        uint32_t packed, qhpacked;
-        __builtin_memcpy(&packed, blk + 48 + sub * 32 + (jj & 31), 4);
-        __builtin_memcpy(&qhpacked, blk + 16 + (jj & 31), 4);
+        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(blk + 48 + sub * 32 + (jj & 31)));
+        const uint32_t qhpacked = __ldcs(reinterpret_cast<const uint32_t*>(blk + 16 + (jj & 31)));
         const uint bit = (jj < 32) ? (2 * sub) : (2 * sub + 1);
         const float4 xv = *reinterpret_cast<const float4*>(x + i0);
         const float xvv[4] = {xv.x, xv.y, xv.z, xv.w};
@@ -824,9 +822,78 @@ static __device__ __forceinline__ float moe_warp_dot(const uint8_t* w, uint row,
     const uint lane = threadIdx.x % 32;
     const uint8_t* rowp = w + static_cast<size_t>(row) * (cols / BS) * BSB;
     float acc = 0.0f;
-    for (int i = static_cast<int>(lane); i < cols; i += 32) {
-        acc += moe_elem<Q>(rowp + (static_cast<uint>(i) / BS) * BSB,
-                           static_cast<uint>(i) % BS) * x[i];
+    // 4-element chunks: one scale load and one packed load per 4 elements.
+    for (int i0 = static_cast<int>(lane) * 4; i0 < cols; i0 += 128) {
+        const uint b = static_cast<uint>(i0) / BS;
+        const uint j = static_cast<uint>(i0) % BS;
+        const uint8_t* blk = rowp + b * BSB;
+        const float4 xv = *reinterpret_cast<const float4*>(x + i0);
+        const float xvv[4] = {xv.x, xv.y, xv.z, xv.w};
+        if (Q == 3) {
+            // Q8_0: 32-element blocks, chunk of 4 within one block.
+            const float d = qk_half(blk);
+            uint32_t packed;
+            __builtin_memcpy(&packed, blk + 2 + (j & 31), 4);
+            #pragma unroll
+            for (uint k = 0; k < 4; ++k) {
+                const float q = static_cast<float>(static_cast<int8_t>((packed >> (8 * k)) & 0xFF));
+                acc += d * q * xvv[k];
+            }
+        } else if (Q == 0) {
+            const uint sub = j >> 6;
+            const uint jj = j & 63;
+            const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
+            const float scale = qk_half(blk) * static_cast<float>(sm.x);
+            const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
+            uint32_t packed;
+            __builtin_memcpy(&packed, blk + 16 + sub * 32 + (jj & 31), 4);
+            #pragma unroll
+            for (uint k = 0; k < 4; ++k) {
+                const float q = static_cast<float>(jj < 32
+                    ? ((packed >> (8 * k)) & 0xF) : ((packed >> (8 * k + 4)) & 0xF));
+                acc += (scale * q - minv) * xvv[k];
+            }
+        } else if (Q == 1) {
+            const uint sub = j >> 6;
+            const uint jj = j & 63;
+            const uint2 sm = q4k_scale_min(2 * sub + (jj >= 32 ? 1 : 0), blk + 4);
+            const float scale = qk_half(blk) * static_cast<float>(sm.x);
+            const float minv = qk_half(blk + 2) * static_cast<float>(sm.y);
+            uint32_t packed, qhpacked;
+            __builtin_memcpy(&packed, blk + 48 + sub * 32 + (jj & 31), 4);
+            __builtin_memcpy(&qhpacked, blk + 16 + (jj & 31), 4);
+            const uint bit = (jj < 32) ? (2 * sub) : (2 * sub + 1);
+            #pragma unroll
+            for (uint k = 0; k < 4; ++k) {
+                const uint8_t qhb = static_cast<uint8_t>((qhpacked >> (8 * k)) & 0xFF);
+                const float q = static_cast<float>(jj < 32
+                        ? ((packed >> (8 * k)) & 0xF) : ((packed >> (8 * k + 4)) & 0xF))
+                    + (((qhb >> bit) & 1) ? 16.0f : 0.0f);
+                acc += (scale * q - minv) * xvv[k];
+            }
+        } else {
+            // Q6_K
+            const uint half = j >> 7;
+            const uint jj = j & 127;
+            const uint quad = jj >> 5;
+            const uint l32 = jj & 31;
+            const float d = qk_half(blk + 208);
+            const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+            const float scale = d * static_cast<float>(sc[(l32 >> 4) + 2 * quad]);
+            uint32_t qlpacked, qhpacked;
+            __builtin_memcpy(&qlpacked, blk + half * 64 + (quad % 2) * 32 + l32, 4);
+            __builtin_memcpy(&qhpacked, blk + 128 + half * 32 + l32, 4);
+            const uint shift = 2 * quad;
+            #pragma unroll
+            for (uint k = 0; k < 4; ++k) {
+                const uint8_t byte = static_cast<uint8_t>((qlpacked >> (8 * k)) & 0xFF);
+                const uint8_t qhb = static_cast<uint8_t>((qhpacked >> (8 * k)) & 0xFF);
+                const uint lo4 = (quad < 2) ? (byte & 0xF) : (byte >> 4);
+                const int q = static_cast<int>(static_cast<int8_t>(
+                    lo4 | (((qhb >> shift) & 3) << 4))) - 32;
+                acc += scale * static_cast<float>(q) * xvv[k];
+            }
+        }
     }
     return warp_reduce_sum(acc);
 }
@@ -923,4 +990,22 @@ extern "C" int mmh3_cuda_moe_down(void* arena, size_t slot_bytes, const void* ta
         static_cast<const uint8_t*>(table), static_cast<const uint32_t*>(indices),
         weights, act, acc, layer, experts_per_layer, topk, hidden, intermediate);
     return static_cast<int>(cudaGetLastError());
+}
+
+// F32 block-per-row matvec (router/beta/alpha in the resident path).
+__global__ void f32_bpr_kernel(const float* w, const float* x, float* y,
+                               int rows, int cols) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+    const float* row = w + static_cast<size_t>(r) * cols;
+    float acc = 0.0f;
+    for (int i0 = tid * 4; i0 < cols; i0 += 1024) {
+        const float4 wv = *reinterpret_cast<const float4*>(row + i0);
+        const float4 xv = *reinterpret_cast<const float4*>(x + i0);
+        acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
+    acc = bpr_reduce_sum(acc, red);
+    if (tid == 0) y[r] = acc;
 }

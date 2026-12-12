@@ -40,6 +40,8 @@ unsafe extern "C" {
     fn mmh3_cuda_conv1d_step(x: *const f32, state: *mut f32, w: *const f32, y: *mut f32, channels: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_expand_qkv(x: *const f32, q: *mut f32, k: *mut f32, v: *mut f32, key_heads: c_int, value_heads: c_int, head_k: c_int, head_v: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_delta_step(s: *mut f32, q: *const f32, k: *const f32, v: *const f32, g: *const f32, beta: *const f32, out: *mut f32, heads: c_int, dk: c_int, dv: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_delta_step_v2(s: *mut f32, q: *const f32, k: *const f32, v: *const f32, g: *const f32, beta: *const f32, out: *mut f32, heads: c_int, dk: c_int, dv: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_expand_qkv_par(x: *const f32, q: *mut f32, k: *mut f32, v: *mut f32, key_heads: c_int, value_heads: c_int, head_k: c_int, head_v: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_g_beta(alpha: *const f32, beta_pre: *const f32, dt_bias: *const f32, neg_exp_a: *const f32, g: *mut f32, beta: *mut f32, n: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_hc_mean(x: *const f32, y: *mut f32, tokens: c_int, hidden: c_int, hc: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_hc_combine(res: *mut f32, out: *const f32, inject: *const f32, tokens: c_int, hidden: c_int, hc: c_int, stream: *mut c_void) -> c_int;
@@ -762,12 +764,12 @@ impl CudaResModel {
                              layer.value_heads as c_int, sc.stream)
         })?;
         launch(unsafe {
-            mmh3_cuda_expand_qkv(fptr(&sc.conv_out), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
+            mmh3_cuda_expand_qkv_par(fptr(&sc.conv_out), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
                                  layer.key_heads as c_int, layer.value_heads as c_int,
                                  layer.head_k as c_int, layer.head_v as c_int, sc.stream)
         })?;
         launch(unsafe {
-            mmh3_cuda_delta_step(fptr(&gpu.state), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
+            mmh3_cuda_delta_step_v2(fptr(&gpu.state), fptr(&sc.q_h), fptr(&sc.k_h), fptr(&sc.v_h),
                                  fptr(&sc.g), fptr(&sc.beta), fptr(&sc.delta_out),
                                  layer.value_heads as c_int, layer.head_k as c_int,
                                  layer.head_v as c_int, sc.stream)
