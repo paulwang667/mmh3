@@ -177,6 +177,7 @@ impl GgmlType {
     pub fn quant(self) -> Option<Quant> {
         match self {
             Self::Q4K => Some(Quant::Q4K),
+            Self::Q5K => Some(Quant::Q5K),
             Self::Q6K => Some(Quant::Q6K),
             Self::Q8_0 => Some(Quant::Q8_0),
             Self::IQ4Nl => Some(Quant::IQ4Nl),

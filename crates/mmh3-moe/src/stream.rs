@@ -76,10 +76,14 @@ fn read_expert_from(
     for info in tensors {
         matrices.push(set.read_expert(info, id.expert).map_err(|e| format!("{id:?}: {e}"))?);
     }
-    let quant = tensors[0].dtype.quant().ok_or("the expert tensor is not Q4_K/Q6_K/F16/F32")?;
+    let mut quants = [crate::dequant::Quant::Q4K; 3];
+    for (i, info) in tensors.iter().enumerate() {
+        quants[i] = info.dtype.quant()
+            .ok_or("an expert tensor is not a supported quant (Q4_K/Q5_K/Q6_K/Q8_0/F16/F32)")?;
+    }
     Ok(ExpertWeights {
         id,
-        quant,
+        quants,
         gate: matrices.remove(0),
         up: matrices.remove(0),
         down: matrices.remove(0),
@@ -520,10 +524,14 @@ impl<'a, C: CachePolicy, D: Device> ExpertStream<'a, C, D> {
         }
         self.stats.bytes_read += bytes;
         self.stats.read_time += started.elapsed();
-        let quant = tensors[0].dtype.quant().ok_or("the expert tensor is not Q4_K/Q6_K/F16/F32")?;
+        let mut quants = [crate::dequant::Quant::Q4K; 3];
+        for (i, info) in tensors.iter().enumerate() {
+            quants[i] = info.dtype.quant()
+                .ok_or("an expert tensor is not a supported quant (Q4_K/Q5_K/Q6_K/Q8_0/F16/F32)")?;
+        }
         Ok(ExpertWeights {
             id,
-            quant,
+            quants,
             gate: matrices.remove(0),
             up: matrices.remove(0),
             down: matrices.remove(0),

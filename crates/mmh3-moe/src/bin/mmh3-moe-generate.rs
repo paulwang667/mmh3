@@ -84,10 +84,7 @@ fn main() {
     let weights = Weights::load(&file).unwrap_or_else(|error| panic!("{error}"));
     eprintln!("loaded {} tensors", weights.len());
 
-    let expert_bytes = 3 * mmh3_moe::dequant::row_bytes(
-        mmh3_moe::dequant::Quant::Q4K,
-        config.hidden * config.expert_intermediate,
-    ).unwrap();
+    let expert_bytes = expert_slot_bytes(config.hidden, config.expert_intermediate);
     let backend = match get(&args, "device", "").as_str() {
         "" => DeviceBackend::default(),
         "cpu" => DeviceBackend::Cpu,
@@ -210,10 +207,7 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
     // the CPU dequantizing dot product; the fused GPU kernel is used where
     // it wins — routed experts (`--device metal`).
 
-    let expert_bytes = 3 * mmh3_moe::dequant::row_bytes(
-        mmh3_moe::dequant::Quant::Q4K,
-        cfg.hidden * cfg.expert_intermediate,
-    ).unwrap();
+    let expert_bytes = expert_slot_bytes(cfg.hidden, cfg.expert_intermediate);
     let slots = slots_arg.unwrap_or_else(|| {
         let n = adaptive_slots(expert_bytes);
         eprintln!("expert arena: {n} slots (memory-adaptive, {} MiB)", n * expert_bytes / (1 << 20));
@@ -228,7 +222,8 @@ fn run_qwen4(args: &HashMap<String, String>, model_path: &str) {
     // weights are uploaded into the SAME Metal context as the expert kernels,
     // avoiding cross-context copies on every layer.
     let expert_device = device_for(&args, &cfg, slots);
-    #[cfg(target_os = "macos")]
+    // Declared unconditionally so the (non-resident) call sites below type
+    // check on Linux too, where --resident does not exist.
     let mut gpu_model_holder: Option<mmh3_moe::qwen4_model::Qwen4Model> = None;
     #[cfg(target_os = "macos")]
     let resident_holder: Option<mmh3_metal::Device> = if args.contains_key("resident") {
@@ -413,6 +408,21 @@ fn total_memory_bytes() -> Option<u64> {
 /// clamped to [32, 512]. One decode token touches ~320 experts
 /// (40 layers x top-8), so arena size trades RAM directly for avoided
 /// disk reads and pipeline stalls.
+/// Bytes one arena slot must hold: gate+up+down for one expert, sized for
+/// the largest supported expert quant. Mixed-quant files (e.g. Unsloth UD)
+/// store Q4_K/Q5_K/Q6_K experts in different layers and matrices, so a
+/// Q4_K-only estimate would reject valid experts at upload time.
+fn expert_slot_bytes(hidden: usize, intermediate: usize) -> usize {
+    use mmh3_moe::dequant::{Quant, row_bytes};
+    let values = hidden * intermediate;
+    let per_matrix = [Quant::Q4K, Quant::Q5K, Quant::Q6K, Quant::Q8_0]
+        .iter()
+        .filter_map(|&q| row_bytes(q, values))
+        .max()
+        .expect("Q4K always fits");
+    3 * per_matrix
+}
+
 fn adaptive_slots(expert_bytes: usize) -> usize {
     match total_memory_bytes() {
         Some(total) => (((total / 6) / expert_bytes as u64).clamp(32, 512)) as usize,
@@ -437,10 +447,7 @@ fn device_for(
             std::process::exit(2);
         }
     };
-    let expert_bytes = 3 * mmh3_moe::dequant::row_bytes(
-        mmh3_moe::dequant::Quant::Q4K,
-        cfg.hidden * cfg.expert_intermediate,
-    ).unwrap();
+    let expert_bytes = expert_slot_bytes(cfg.hidden, cfg.expert_intermediate);
     ExpertDevice::new(DeviceConfig {
         backend,
         slots,
@@ -462,7 +469,7 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     cache: C,
     predictor: Option<mmh3_moe::RouterPredictor>,
     model: &mmh3_moe::qwen4_model::Qwen4Model,
-    gpu_model: Option<&mmh3_moe::qwen4_model::Qwen4Model>,
+    _gpu_model: Option<&mmh3_moe::qwen4_model::Qwen4Model>,
     cfg: &mmh3_moe::model::Qwen4Config,
     tokenizer: &Tokenizer,
     options: &GenerateOptions,
@@ -481,7 +488,7 @@ fn generate_with_cache<C: mmh3_moe::cache::CachePolicy>(
     let output = if let Some(dev) = resident_device {
         mmh3_moe::generate_qwen4_resident(
             model,
-            gpu_model.expect("a GPU model is uploaded with --resident"),
+            _gpu_model.expect("a GPU model is uploaded with --resident"),
             &mut experts, dev, tokenizer, options,
         )
     } else {

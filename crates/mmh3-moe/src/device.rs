@@ -148,7 +148,7 @@ mod tests {
     fn weights(id: ExpertId) -> ExpertWeights {
         ExpertWeights {
             id,
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![0; 144],
             up: vec![0; 144],
             down: vec![0; 144],

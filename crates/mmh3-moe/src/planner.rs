@@ -32,6 +32,7 @@ impl Footprint {
             Quant::F32 => 4,
             Quant::F16 | Quant::Bf16 => 2,
             Quant::Q4K | Quant::IQ4Nl => 9,   // 4.5 bpw (IQ4_NL: 18 bytes / 32 values)
+            Quant::Q5K => 6,                 // 5.5 bpw -> ~6 bits per value
             Quant::Q6K => 7,                 // 6.5625 bpw -> ~7 bits per value
             Quant::Q8_0 => 9,                // 8 bpw + f16 scale per 32 values
         };
@@ -39,6 +40,7 @@ impl Footprint {
         let qsize = |values: usize| -> usize {
             match quant {
                 Quant::Q4K => values.div_ceil(256) * 144,
+                Quant::Q5K => values.div_ceil(256) * 176,
                 Quant::Q6K => values.div_ceil(256) * 210,
                 Quant::Q8_0 => values.div_ceil(32) * 34,
                 Quant::IQ4Nl => values.div_ceil(32) * 18,

@@ -149,13 +149,21 @@ impl Qwen4Config {
                 _ => default,
             }
         };
-        let layers = number("qwen4exp.block_count")?;
-        let recurrent_bools = set.array("qwen4exp.attention.recurrent_layers")
+        let block_count = number("qwen4exp.block_count")?;
+        // UD quants embed the MTP (nextn) block in the main file:
+        // block_count includes it (41 = 40 trunk + 1 MTP), and the
+        // recurrent/compress arrays carry entries for every block. The
+        // trunk is the first `layers` blocks; the trailing nextn blocks
+        // are not trunk layers.
+        let nextn_layers = number("qwen4exp.nextn_predict_layers").unwrap_or(0);
+        let layers = block_count.saturating_sub(nextn_layers).max(1);
+        let recurrent_bools: Vec<bool> = set.array("qwen4exp.attention.recurrent_layers")
             .and_then(Value::as_bool_array)
-            .ok_or("missing qwen4exp.attention.recurrent_layers")?;
+            .ok_or("missing qwen4exp.attention.recurrent_layers")?
+            .into_iter().take(layers).collect();
         let compress: Vec<i32> = match set.array("qwen4exp.attention.compress_ratios") {
-            Some(Value::ArrayI32(v)) => v.clone(),
-            Some(v) => v.as_u64_array().unwrap_or_default().into_iter().map(|x| x as i32).collect(),
+            Some(Value::ArrayI32(v)) => v.iter().copied().take(layers).collect(),
+            Some(v) => v.as_u64_array().unwrap_or_default().into_iter().map(|x| x as i32).take(layers).collect(),
             None => return Err("missing qwen4exp.attention.compress_ratios".into()),
         };
         let rope_sections = array_u64("qwen4exp.rope.dimension_sections")?

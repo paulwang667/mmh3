@@ -28,6 +28,8 @@ const KVALUES_IQ4NL: [f32; 16] = [
 pub const QK_K: usize = 256;
 /// Bytes in one Q4_K block: `2 * f16 + 12 scales + 128 quants`.
 pub const Q4_K_BYTES: usize = 144;
+/// Bytes in one Q5_K block: `2 f16 + 12 scales + 32 high-bit + 128 low-nibble`.
+pub const Q5_K_BYTES: usize = 176;
 /// Bytes in one Q6_K block: `128 low + 64 high + 16 scales + 2 f16`.
 pub const Q6_K_BYTES: usize = 210;
 
@@ -75,26 +77,62 @@ pub fn q4_k_block(block: &[u8], mut out: &mut [f32]) {
     }
 }
 
+/// Dequantize one Q5_K block into `256` f32 values. Layout per
+/// llama.cpp `dequantize_row_q5_K`: f16 d/dmin, 12 packed scale/min bytes
+/// (same `get_scale_min_k4` packing as Q4_K), `qh` high-bit bytes, then
+/// `qs` low nibbles; value = nibble + 16 * high_bit.
+pub fn q5_k_block(block: &[u8], mut out: &mut [f32]) {
+    assert!(block.len() >= Q5_K_BYTES, "a Q5_K block is 176 bytes");
+    assert!(out.len() >= QK_K, "a Q5_K block yields 256 values");
+    let d = f16(&block[0..2]);
+    let min = f16(&block[2..4]);
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    let mut qs = &block[48..176];
+    let mut is = 0;
+    let (mut u1, mut u2) = (1u8, 2u8);
+    for _ in (0..QK_K).step_by(64) {
+        let (s1, m1) = get_scale_min_k4(is, scales);
+        let (d1, m1) = (d * s1 as f32, min * m1 as f32);
+        let (s2, m2) = get_scale_min_k4(is + 1, scales);
+        let (d2, m2) = (d * s2 as f32, min * m2 as f32);
+        for l in 0..32 {
+            out[l] = d1 * ((qs[l] & 0xF) as f32 + if qh[l] & u1 != 0 { 16.0 } else { 0.0 }) - m1;
+            out[32 + l] = d2 * ((qs[l] >> 4) as f32 + if qh[l] & u2 != 0 { 16.0 } else { 0.0 }) - m2;
+        }
+        qs = &qs[32..];
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+        out = &mut out[64..];
+    }
+}
+
 /// Dequantize one Q6_K block into `256` f32 values.
 pub fn q6_k_block(block: &[u8], mut out: &mut [f32]) {
     assert!(block.len() >= Q6_K_BYTES, "a Q6_K block is 210 bytes");
     assert!(out.len() >= QK_K, "a Q6_K block yields 256 values");
     let d = f16(&block[208..210]);
-    let ql = &block[..128];
-    let qh = &block[128..192];
-    let scales = &block[192..208];
-    for _n in (0..QK_K).step_by(128) {
+    let mut ql = &block[..128];
+    let mut qh = &block[128..192];
+    let mut scales = &block[192..208];
+    // Two 128-value halves per block; each consumes the next slice of
+    // ql (64 bytes), qh (32) and scales (8) — mirroring llama.cpp.
+    for _ in 0..2 {
         for l in 0..32 {
             let is = l / 16;
             let q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) as i8 - 32;
             let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
             let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
             let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
-            out[l] = d * scales[is] as f32 * q1 as f32;
-            out[l + 32] = d * scales[is + 2] as f32 * q2 as f32;
-            out[l + 64] = d * scales[is + 4] as f32 * q3 as f32;
-            out[l + 96] = d * scales[is + 6] as f32 * q4 as f32;
+            out[l] = d * (scales[is] as i8) as f32 * q1 as f32;
+            out[l + 32] = d * (scales[is + 2] as i8) as f32 * q2 as f32;
+            out[l + 64] = d * (scales[is + 4] as i8) as f32 * q3 as f32;
+            out[l + 96] = d * (scales[is + 6] as i8) as f32 * q4 as f32;
         }
+        ql = &ql[64..];
+        qh = &qh[32..];
+        scales = &scales[8..];
         out = &mut out[128..];
     }
 }
@@ -130,6 +168,7 @@ fn bf16(bits: u16) -> f32 {
 pub fn row_bytes(quant: Quant, count: usize) -> Option<usize> {
     match quant {
         Quant::Q4K => (count % QK_K == 0).then(|| count / QK_K * Q4_K_BYTES),
+        Quant::Q5K => (count % QK_K == 0).then(|| count / QK_K * Q5_K_BYTES),
         Quant::Q6K => (count % QK_K == 0).then(|| count / QK_K * Q6_K_BYTES),
         Quant::Q8_0 => (count % QK8_0 == 0).then(|| count / QK8_0 * Q8_0_BYTES),
         Quant::IQ4Nl => (count % QK4_NL == 0).then(|| count / QK4_NL * IQ4_NL_BYTES),
@@ -142,6 +181,7 @@ pub fn row_bytes(quant: Quant, count: usize) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quant {
     Q4K,
+    Q5K,
     Q6K,
     Q8_0,
     IQ4Nl,
@@ -166,6 +206,14 @@ impl Quant {
                     .zip(out.chunks_exact_mut(QK_K))
                 {
                     q4_k_block(block, target);
+                }
+            }
+            Quant::Q5K => {
+                for (block, target) in bytes[..needed]
+                    .chunks_exact(Q5_K_BYTES)
+                    .zip(out.chunks_exact_mut(QK_K))
+                {
+                    q5_k_block(block, target);
                 }
             }
             Quant::Q6K => {
@@ -282,6 +330,39 @@ impl Quant {
                     }
                 }
             }
+            Quant::Q5K => {
+                for (block, xv) in bytes.chunks_exact(Q5_K_BYTES).zip(x.chunks_exact(QK_K)) {
+                    let d = f16(&block[0..2]);
+                    let min = f16(&block[2..4]);
+                    let scales = &block[4..16];
+                    let qh = &block[16..48];
+                    let mut qs = &block[48..176];
+                    let mut is = 0;
+                    let (mut u1, mut u2) = (1u8, 2u8);
+                    for group in 0..4 {
+                        let (s1, m1) = get_scale_min_k4(is, scales);
+                        let (d1, m1v) = (d * s1 as f32, min * m1 as f32);
+                        let (s2, m2) = get_scale_min_k4(is + 1, scales);
+                        let (d2, m2v) = (d * s2 as f32, min * m2 as f32);
+                        let xg = &xv[group * 64..group * 64 + 64];
+                        let mut p1 = [0.0f32; 4];
+                        let mut p2 = [0.0f32; 4];
+                        let (mut sx1, mut sx2) = (0.0f32, 0.0f32);
+                        for l in 0..32 {
+                            p1[l & 3] += ((qs[l] & 0xF) as f32 + if qh[l] & u1 != 0 { 16.0 } else { 0.0 }) * xg[l];
+                            sx1 += xg[l];
+                            p2[l & 3] += ((qs[l] >> 4) as f32 + if qh[l] & u2 != 0 { 16.0 } else { 0.0 }) * xg[32 + l];
+                            sx2 += xg[32 + l];
+                        }
+                        total += d1 * ((p1[0] + p1[1]) + (p1[2] + p1[3])) - m1v * sx1
+                            + d2 * ((p2[0] + p2[1]) + (p2[2] + p2[3])) - m2v * sx2;
+                        qs = &qs[32..];
+                        is += 2;
+                        u1 <<= 2;
+                        u2 <<= 2;
+                    }
+                }
+            }
             Quant::Q6K => {
                 for (block, xv) in bytes.chunks_exact(Q6_K_BYTES).zip(x.chunks_exact(QK_K)) {
                     let d = f16(&block[208..210]);
@@ -290,6 +371,10 @@ impl Quant {
                     let scales = &block[192..208];
                     let mut streams = [0.0f32; 4];
                     for half in 0..2 {
+                        // Second half consumes the next ql/qh/scales slices.
+                        let ql = &ql[half * 64..];
+                        let qh = &qh[half * 32..];
+                        let scales = &scales[half * 8..];
                         let xo = &xv[half * 128..half * 128 + 128];
                         for l in 0..32 {
                             let is = l / 16;
@@ -297,10 +382,10 @@ impl Quant {
                             let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
                             let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
                             let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
-                            streams[0] += d * scales[is] as f32 * q1 as f32 * xo[l];
-                            streams[1] += d * scales[is + 2] as f32 * q2 as f32 * xo[l + 32];
-                            streams[2] += d * scales[is + 4] as f32 * q3 as f32 * xo[l + 64];
-                            streams[3] += d * scales[is + 6] as f32 * q4 as f32 * xo[l + 96];
+                            streams[0] += d * (scales[is] as i8) as f32 * q1 as f32 * xo[l];
+                            streams[1] += d * (scales[is + 2] as i8) as f32 * q2 as f32 * xo[l + 32];
+                            streams[2] += d * (scales[is + 4] as i8) as f32 * q3 as f32 * xo[l + 64];
+                            streams[3] += d * (scales[is + 6] as i8) as f32 * q4 as f32 * xo[l + 96];
                         }
                     }
                     total += (streams[0] + streams[1]) + (streams[2] + streams[3]);
@@ -441,6 +526,10 @@ mod tests {
         let mut q6 = patterned(Q6_K_BYTES, 5);
         q6[208..210].copy_from_slice(&one);
         check(Quant::Q6K, &q6);
+        let mut q5 = patterned(Q5_K_BYTES, 9);
+        q5[0..2].copy_from_slice(&one);
+        q5[2..4].copy_from_slice(&half);
+        check(Quant::Q5K, &q5);
         // F32 fallback (dequantize + partial-sum dot): sane finite values.
         let mut f32_bytes = Vec::with_capacity(256 * 4);
         for i in 0..256 {
@@ -496,4 +585,49 @@ mod tests {
         Quant::Bf16.dequantize_row(&bytes, 1, &mut out).unwrap();
         assert_eq!(out[0], 1.0);
     }
+
+    /// Q5_K block from a real UD file (blk.40.attn_q block 0), checked
+    /// against an independent port of llama.cpp `dequantize_row_q5_K`.
+    #[test]
+    fn q5k_real_block_matches_reference() {
+        let hex = "8005521164598fd9bfb4e0f981447b0f9a6504ba30313a07340b3e36211607061b3b143c207602181f38351a313f311d78cfff7f09b10f14af33fc0df216617f7209dedbcf3e00af795df1099446d4b262d1f03ff3d74ebaff89ea7316d482f420030e657965ef7935bec72ae32790e66f2e973f35208ed970f0b9fd368dece00266d11cab2ee8ff5c0431c232a0b962f85469793e794b994b92675b767b7444ad7638f4787f50a84979680a3c774b87";
+        let mut block = vec![0u8; hex.len() / 2];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        let mut out = vec![0.0f32; 256];
+        Quant::Q5K.dequantize_row(&block, 256, &mut out).unwrap();
+        let expected_first8 = [-0.016745567321777344, 0.052742958068847656, 0.004403114318847656, 0.004403114318847656, -0.013724327087402344, 0.010445594787597656, 0.004403114318847656, 0.019509315490722656];
+        for i in 0..8 {
+            assert!((out[i] - expected_first8[i]).abs() < 1e-6, "index {i}: {} vs {}", out[i], expected_first8[i]);
+        }
+        let sum: f32 = out.iter().sum();
+        assert!((sum - 0.3307647705078125).abs() < 1e-4, "sum {sum} vs 0.3307647705078125");
+    }
+
+
+/// Q6_K block from a real UD file (blk.16.ffn_down_exps block 0),
+    /// checked against an independent port of llama.cpp
+    /// `dequantize_row_q6_K` (both 128-value halves, signed int8 scales).
+    #[test]
+    fn q6k_real_block_matches_reference() {
+        let hex = "09f598f66933562b016e766b47a3f4c3659530dfa29c3e4d4a5eb31368ed212031ad57b999d717106c1a11b4618b4eefce48302d98b4f7f9100bca4592bec10a98abf70fa093a38e3016252557f974296018fe22a6d45bf94585f43ff12f0f058c1ceac830e5423b3bf4a7bba27bf80e80f500fafffef7d5e2c4cba2c09e7f7faa94465a704a16e284f06926547199657a96c19566295d9926fd9e4f6a81badc98694e7f8057de289589bbe047d4a21bbb791aa6405a117daa7a54baa097854f78878aabb5b1ad66aa34625669a49e805881";
+        let mut block = vec![0u8; hex.len() / 2];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        let mut out = vec![0.0f32; 256];
+        Quant::Q6K.dequantize_row(&block, 256, &mut out).unwrap();
+        let expected_first8 = [-0.022144317626953125, 0.06643295288085938, -0.019683837890625, -0.01476287841796875, 0.056591033935546875, -0.007381439208984375, -0.01476287841796875, -0.027065277099609375];
+        for i in 0..8 {
+            assert!((out[i] - expected_first8[i]).abs() < 1e-6, "index {i}: {} vs {}", out[i], expected_first8[i]);
+        }
+        let expected_second_half = [-0.04232025146484375, -0.008816719055175781, 0.012343406677246094, 0.054663658142089844, -0.056427001953125, 0.03350353240966797, 0.005290031433105469, -0.03174018859863281];
+        for i in 0..8 {
+            assert!((out[128 + i] - expected_second_half[i]).abs() < 1e-6, "index {}: {} vs {}", 128 + i, out[128 + i], expected_second_half[i]);
+        }
+        let sum: f32 = out.iter().sum();
+        assert!((sum - 0.09105825424194336).abs() < 1e-4, "sum {sum} vs 0.09105825424194336");
+    }
+
 }

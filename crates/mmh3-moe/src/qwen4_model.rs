@@ -461,19 +461,22 @@ impl<'a, C: crate::cache::CachePolicy, D: crate::device::Device> Qwen4ExpertStre
                     // `Quant::dot_row` (factored scales, 4 partials).
                     let ew = self.stream.device().weights(dev_slot)
                         .ok_or_else(|| format!("expert {expert} is not staged"))?;
-                    let quant = ew.quant;
-                    let gate_per = crate::dequant::row_bytes(quant, self.hidden)
+                    // Per-matrix quants: mixed-quant files differ per matrix.
+                    let [gate_q, up_q, down_q] = ew.quants;
+                    let gate_per = crate::dequant::row_bytes(gate_q, self.hidden)
                         .ok_or("gate row is not block-aligned")?;
-                    let down_per = crate::dequant::row_bytes(quant, self.expert_intermediate)
+                    let up_per = crate::dequant::row_bytes(up_q, self.hidden)
+                        .ok_or("up row is not block-aligned")?;
+                    let down_per = crate::dequant::row_bytes(down_q, self.expert_intermediate)
                         .ok_or("down row is not block-aligned")?;
                     let mut act = vec![0.0f32; self.expert_intermediate];
                     for j in 0..self.expert_intermediate {
-                        let g = quant.dot_row(&ew.gate[j * gate_per..(j + 1) * gate_per], input)?;
-                        let u = quant.dot_row(&ew.up[j * gate_per..(j + 1) * gate_per], input)?;
+                        let g = gate_q.dot_row(&ew.gate[j * gate_per..(j + 1) * gate_per], input)?;
+                        let u = up_q.dot_row(&ew.up[j * up_per..(j + 1) * up_per], input)?;
                         act[j] = (g / (1.0 + (-g).exp())) * u;
                     }
                     for r in 0..self.hidden {
-                        expert_out[r] = quant.dot_row(&ew.down[r * down_per..(r + 1) * down_per], &act)?;
+                        expert_out[r] = down_q.dot_row(&ew.down[r * down_per..(r + 1) * down_per], &act)?;
                     }
                 }
                 for r in 0..self.hidden {

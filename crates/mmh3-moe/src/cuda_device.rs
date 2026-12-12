@@ -46,6 +46,50 @@ unsafe extern "C" {
     ) -> c_int;
     fn mmh3_cuda_get_device(device: *mut c_int) -> c_int;
     fn mmh3_cuda_set_device(device: c_int) -> c_int;
+    // Fused quantized expert kernels (kernels/experts.cu in mmh3-cuda).
+    // Launched on the legacy default stream (null): every call is bracketed
+    // by the loader-event synchronize and synchronous copies, so ordering
+    // against the loader stream is already guaranteed.
+    fn mmh3_cuda_q4k_matvec(
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn mmh3_cuda_q4k_swiglu(
+        gate: *const c_void,
+        up: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn mmh3_cuda_q8_0_matvec(
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        rows: c_int,
+        cols: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn mmh3_cuda_swiglu(
+        a: *const f32,
+        b: *const f32,
+        y: *mut f32,
+        n: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn mmh3_cuda_axpy(acc: *mut f32, y: *const f32, w: f32, n: c_int, stream: *mut c_void)
+        -> c_int;
+    fn mmh3_cuda_memset_async(
+        ptr: *mut c_void,
+        value: c_int,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> c_int;
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +317,13 @@ pub struct CudaDevice {
     /// compute from the same expert without re-reading the checkpoint. Set when
     /// an upload is queued, so it always matches what was asked to be staged.
     mirror: Vec<Option<ExpertWeights>>,
+    /// Compute scratch, grown on demand to the largest expert shape seen:
+    /// input activations, SwiGLU activations, a temp/output row, and the
+    /// weighted-sum accumulator for `expert_ffn_sum`.
+    x_dev: Option<DeviceBuffer>,
+    act: Option<DeviceBuffer>,
+    tmp: Option<DeviceBuffer>,
+    acc: Option<DeviceBuffer>,
 }
 
 impl CudaDevice {
@@ -309,12 +360,21 @@ impl CudaDevice {
             resolved: Mutex::new(HashMap::new()),
             predicted: Vec::new(),
             mirror: vec![None; slots],
+            x_dev: None,
+            act: None,
+            tmp: None,
+            acc: None,
         })
     }
 
     /// Whether the load of `(slot, generation)` is still in flight: its
-    /// answer has neither been consumed nor buffered yet.
+    /// answer has neither been consumed nor buffered yet. Generations that
+    /// were never issued (past the slot's current generation) are not
+    /// pending by definition.
     fn load_pending(&self, slot: usize, generation: u64) -> bool {
+        if generation > self.slots[slot].generation {
+            return false;
+        }
         let key = (slot, generation);
         if self.resolved.lock().unwrap().contains_key(&key) {
             return false;
@@ -336,6 +396,168 @@ impl CudaDevice {
     pub fn predict_prefetch(&mut self, experts: &[ExpertId]) -> Result<(), DeviceError> {
         self.predicted.extend(experts.iter().copied());
         Ok(())
+    }
+
+    /// Grow one scratch buffer to hold at least `floats` f32 values.
+    fn ensure(buffer: &mut Option<DeviceBuffer>, floats: usize) -> Result<(), DeviceError> {
+        let bytes = floats * std::mem::size_of::<f32>();
+        let fits = buffer.as_ref().is_some_and(|b: &DeviceBuffer| b.bytes() >= bytes);
+        if !fits {
+            *buffer = Some(
+                DeviceBuffer::new(bytes).map_err(|e| DeviceError::Copy(e.to_string()))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Ensure all compute scratch buffers can hold one expert of the given
+    /// shape (`x`/`acc`: hidden, `act`: intermediate, `tmp`: max of both).
+    fn ensure_scratch(&mut self, hidden: usize, intermediate: usize) -> Result<(), DeviceError> {
+        Self::ensure(&mut self.x_dev, hidden)?;
+        Self::ensure(&mut self.act, intermediate)?;
+        Self::ensure(&mut self.tmp, hidden.max(intermediate))?;
+        Self::ensure(&mut self.acc, hidden)?;
+        Ok(())
+    }
+
+    /// Upload `x` (hidden f32) into the input scratch buffer.
+    fn upload_x(&mut self, x: &[f32]) -> Result<(), DeviceError> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * std::mem::size_of::<f32>())
+        };
+        self.x_dev
+            .as_mut()
+            .expect("ensure_scratch ran first")
+            .copy_from_host(bytes)
+            .map_err(|e| DeviceError::Copy(e.to_string()))
+    }
+
+    /// Run the expert staged in `slot` on the already-uploaded input into
+    /// the accumulator (`into_acc`) or the temp buffer's first `hidden`
+    /// floats. `Ok(None)` = unsupported quant/shape (CPU fallback applies).
+    fn run_expert(
+        &mut self,
+        slot: usize,
+        hidden: usize,
+        intermediate: usize,
+        into_acc: bool,
+    ) -> Result<Option<()>, DeviceError> {
+        use crate::dequant::{Quant, row_bytes};
+        let (quants, gate_len, up_len, down_len) = match self.mirror.get(slot).and_then(|m| m.as_ref()) {
+            Some(w) => (w.quants, w.gate.len(), w.up.len(), w.down.len()),
+            None => return Ok(None),
+        };
+        // The fused kernels need one quant for gate+up and the down matvec;
+        // mixed-quant experts (e.g. Q5_K gate with Q6_K down in UD files)
+        // fall back to the CPU reference.
+        let quant = quants[0];
+        let supported = quants[1] == quant
+            && quants[2] == quant
+            && match quant {
+                Quant::Q4K => {
+                    hidden % 256 == 0
+                        && intermediate % 256 == 0
+                        && gate_len == intermediate * row_bytes(quant, hidden).unwrap_or(usize::MAX)
+                        && up_len == gate_len
+                        && down_len == hidden * row_bytes(quant, intermediate).unwrap_or(usize::MAX)
+                }
+                Quant::Q8_0 => {
+                    hidden % 32 == 0
+                        && intermediate % 32 == 0
+                        && gate_len == intermediate * row_bytes(quant, hidden).unwrap_or(usize::MAX)
+                        && up_len == gate_len
+                        && down_len == hidden * row_bytes(quant, intermediate).unwrap_or(usize::MAX)
+                }
+                _ => false,
+            };
+        if !supported {
+            return Ok(None);
+        }
+        let generation = self.slots[slot].generation;
+        if generation > 0 {
+            self.synchronize(slot, generation)?;
+        }
+        self.ensure_scratch(hidden, intermediate)?;
+        let dev_err = |e: mmh3_cuda::CudaError| DeviceError::Copy(e.to_string());
+        let gate_ptr = self.gpu[slot].buffer.pointer().cast::<u8>();
+        let up_ptr = unsafe { gate_ptr.add(gate_len) };
+        let down_ptr = unsafe { gate_ptr.add(gate_len + up_len) };
+        // SAFETY: scratch buffers were sized by ensure_scratch above; the
+        // slot buffer holds gate||up||down at the mirror's lengths (upload
+        // stages exactly those bytes); scalar dims were validated against
+        // the quant block sizes.
+        let (x_ptr, act_ptr, tmp_ptr, acc_ptr) = (
+            self.x_dev.as_ref().unwrap().pointer().cast::<f32>(),
+            self.act.as_ref().unwrap().pointer().cast::<f32>(),
+            self.tmp.as_ref().unwrap().pointer().cast::<f32>(),
+            self.acc.as_ref().unwrap().pointer().cast::<f32>(),
+        );
+        let out_ptr = if into_acc { acc_ptr } else { tmp_ptr };
+        let null_stream = std::ptr::null_mut();
+        unsafe {
+            match quant {
+                Quant::Q4K => {
+                    check(mmh3_cuda_q4k_swiglu(
+                        gate_ptr.cast(),
+                        up_ptr.cast(),
+                        x_ptr,
+                        act_ptr,
+                        intermediate as c_int,
+                        hidden as c_int,
+                        null_stream,
+                    ))
+                    .map_err(dev_err)?;
+                    check(mmh3_cuda_q4k_matvec(
+                        down_ptr.cast(),
+                        act_ptr,
+                        out_ptr,
+                        hidden as c_int,
+                        intermediate as c_int,
+                        null_stream,
+                    ))
+                    .map_err(dev_err)?;
+                }
+                Quant::Q8_0 => {
+                    check(mmh3_cuda_q8_0_matvec(
+                        gate_ptr.cast(),
+                        x_ptr,
+                        tmp_ptr,
+                        intermediate as c_int,
+                        hidden as c_int,
+                        null_stream,
+                    ))
+                    .map_err(dev_err)?;
+                    check(mmh3_cuda_q8_0_matvec(
+                        up_ptr.cast(),
+                        x_ptr,
+                        act_ptr,
+                        intermediate as c_int,
+                        hidden as c_int,
+                        null_stream,
+                    ))
+                    .map_err(dev_err)?;
+                    check(mmh3_cuda_swiglu(
+                        tmp_ptr,
+                        act_ptr,
+                        act_ptr,
+                        intermediate as c_int,
+                        null_stream,
+                    ))
+                    .map_err(dev_err)?;
+                    check(mmh3_cuda_q8_0_matvec(
+                        down_ptr.cast(),
+                        act_ptr,
+                        out_ptr,
+                        hidden as c_int,
+                        intermediate as c_int,
+                        null_stream,
+                    ))
+                    .map_err(dev_err)?;
+                }
+                _ => unreachable!("supported checked above"),
+            }
+        }
+        Ok(Some(()))
     }
 
     /// Take a matching answer out of the buffer, if one is there.
@@ -422,6 +644,111 @@ impl Device for CudaDevice {
         self.mirror[slot].as_ref()
     }
 
+    /// Compute `down(silu(gate(x)) * up(x))` for the expert staged in
+    /// `slot` with the fused block-quant kernels. Only Q4_K/Q8_0 experts
+    /// with block-aligned widths take this path; anything else returns
+    /// `Ok(None)` for the CPU fallback.
+    fn expert_ffn(
+        &mut self,
+        slot: usize,
+        x: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        if x.len() != hidden || out.len() != hidden {
+            return Err(DeviceError::Copy(format!(
+                "expert_ffn needs {hidden}-wide vectors, got x={} out={}",
+                x.len(),
+                out.len()
+            )));
+        }
+        self.ensure_scratch(hidden, intermediate)?;
+        self.upload_x(x)?;
+        if self.run_expert(slot, hidden, intermediate, false)?.is_none() {
+            return Ok(None);
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                out.as_mut_ptr().cast::<u8>(),
+                hidden * std::mem::size_of::<f32>(),
+            )
+        };
+        self.tmp
+            .as_ref()
+            .expect("ensure_scratch ran first")
+            .copy_to_host(bytes)
+            .map_err(|e| DeviceError::Copy(e.to_string()))?;
+        Ok(Some(()))
+    }
+
+    /// Weighted sum of several staged experts with a single host readback:
+    /// the first job writes the accumulator directly, later jobs add via
+    /// the device axpy kernel. `Ok(None)` falls back to per-pick CPU work.
+    fn expert_ffn_sum(
+        &mut self,
+        jobs: &[(usize, f32)],
+        x: &[f32],
+        hidden: usize,
+        intermediate: usize,
+        out: &mut [f32],
+    ) -> Result<Option<()>, DeviceError> {
+        if x.len() != hidden || out.len() != hidden {
+            return Err(DeviceError::Copy(format!(
+                "expert_ffn_sum needs {hidden}-wide vectors, got x={} out={}",
+                x.len(),
+                out.len()
+            )));
+        }
+        if jobs.is_empty() {
+            out.fill(0.0);
+            return Ok(Some(()));
+        }
+        self.ensure_scratch(hidden, intermediate)?;
+        self.upload_x(x)?;
+        // Zero the accumulator, then every job (including the first, which
+        // is just one weighted add) follows the same run+axpy shape.
+        let acc_ptr = self.acc.as_ref().unwrap().pointer().cast::<f32>();
+        unsafe {
+            check(mmh3_cuda_memset_async(
+                acc_ptr.cast(),
+                0,
+                hidden * std::mem::size_of::<f32>(),
+                std::ptr::null_mut(),
+            ))
+            .map_err(|e| DeviceError::Copy(e.to_string()))?;
+        }
+        for &(slot, weight) in jobs {
+            if self.run_expert(slot, hidden, intermediate, false)?.is_none() {
+                return Ok(None);
+            }
+            let acc_ptr = self.acc.as_ref().unwrap().pointer().cast::<f32>();
+            let tmp_ptr = self.tmp.as_ref().unwrap().pointer().cast::<f32>();
+            unsafe {
+                check(mmh3_cuda_axpy(
+                    acc_ptr,
+                    tmp_ptr,
+                    weight,
+                    hidden as c_int,
+                    std::ptr::null_mut(),
+                ))
+                .map_err(|e| DeviceError::Copy(e.to_string()))?;
+            }
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                out.as_mut_ptr().cast::<u8>(),
+                hidden * std::mem::size_of::<f32>(),
+            )
+        };
+        self.acc
+            .as_ref()
+            .expect("ensure_scratch ran first")
+            .copy_to_host(bytes)
+            .map_err(|e| DeviceError::Copy(e.to_string()))?;
+        Ok(Some(()))
+    }
+
     /// Block until the loader has copied `(slot, generation)` to the device.
     ///
     /// Answers come back in loader order. An answer for another slot is
@@ -483,7 +810,7 @@ mod tests {
     fn weights(id: ExpertId, byte: u8) -> ExpertWeights {
         ExpertWeights {
             id,
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![byte; 144],
             up: vec![byte; 144],
             down: vec![byte; 144],
@@ -589,6 +916,105 @@ mod tests {
         assert!(!device.load_pending(1, 1));
     }
 
+    /// Build a synthetic expert with sane scales: Q4_K blocks carry
+    /// d = 0.125 (f16 0x1E00) and scale/min fields of 8/0, so effective
+    /// weights are (nibble * 1.0); Q8_0 blocks carry d = 1.0 (f16 0x3C00).
+    /// Nibbles/bytes follow a deterministic pattern seeded per matrix.
+    fn patterned_expert(id: ExpertId, quant: Quant, rows: usize, cols: usize, seed: usize) -> ExpertWeights {
+        let make = |offset: usize| -> Vec<u8> {
+            match quant {
+                Quant::Q4K => {
+                    let blocks = cols / 256;
+                    let mut bytes = vec![0u8; rows * blocks * 144];
+                    for (i, chunk) in bytes.chunks_exact_mut(144).enumerate() {
+                        chunk[0] = 0x00;
+                        chunk[1] = 0x1E; // d = 0.125
+                        chunk[2] = 0x00;
+                        chunk[3] = 0x00; // dmin = 0
+                        for s in &mut chunk[4..16] {
+                            *s = 8; // every 6-bit scale = 8, min = 0
+                        }
+                        for (j, q) in chunk[16..].iter_mut().enumerate() {
+                            let n = ((i + j + offset + seed) * 7) % 16;
+                            *q = ((n << 4) | (n + 1) % 16) as u8;
+                        }
+                    }
+                    bytes
+                }
+                Quant::Q8_0 => {
+                    let blocks = cols / 32;
+                    let mut bytes = vec![0u8; rows * blocks * 34];
+                    for (i, chunk) in bytes.chunks_exact_mut(34).enumerate() {
+                        chunk[0] = 0x00;
+                        chunk[1] = 0x3C; // d = 1.0
+                        for (j, v) in chunk[2..].iter_mut().enumerate() {
+                            *v = (((i + j + offset + seed) * 13) % 31) as u8;
+                        }
+                    }
+                    bytes
+                }
+                _ => unreachable!(),
+            }
+        };
+        ExpertWeights {
+            id,
+            quants: [quant; 3],
+            gate: make(0),
+            up: make(1),
+            down: make(2),
+        }
+    }
+
+    /// CPU reference for one expert: fused dot_row per row, silu*mul.
+    fn cpu_expert(w: &ExpertWeights, x: &[f32], hidden: usize, intermediate: usize) -> Vec<f32> {
+        let [gate_q, up_q, down_q] = w.quants;
+        let gate_per = crate::dequant::row_bytes(gate_q, hidden).unwrap();
+        let up_per = crate::dequant::row_bytes(up_q, hidden).unwrap();
+        let down_per = crate::dequant::row_bytes(down_q, intermediate).unwrap();
+        let mut act = vec![0.0f32; intermediate];
+        for j in 0..intermediate {
+            let g = gate_q.dot_row(&w.gate[j * gate_per..(j + 1) * gate_per], x).unwrap();
+            let u = up_q.dot_row(&w.up[j * up_per..(j + 1) * up_per], x).unwrap();
+            act[j] = (g / (1.0 + (-g).exp())) * u;
+        }
+        (0..hidden)
+            .map(|r| down_q.dot_row(&w.down[r * down_per..(r + 1) * down_per], &act).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device and correct block-aligned dims"]
+    fn cuda_expert_ffn_sum_matches_cpu_reference() {
+        for quant in [Quant::Q4K, Quant::Q8_0] {
+            let (hidden, intermediate) = (512usize, 512usize);
+            let a = patterned_expert(ExpertId::new(0, 0), quant, intermediate, hidden, 3);
+            let b = patterned_expert(ExpertId::new(0, 1), quant, intermediate, hidden, 5);
+            let mut device = CudaDevice::new(2, 1 << 20).unwrap();
+            device.upload(0, &a).unwrap();
+            device.upload(1, &b).unwrap();
+            let x: Vec<f32> = (0..hidden).map(|i| ((i * 37) % 17) as f32 * 0.11 - 0.8).collect();
+            // Update gate/up rows of gate/up matrices have cols=hidden; down
+            // rows have cols=intermediate. patterned_expert stored `hidden`
+            // cols for every matrix, which matches rows=intermediate for
+            // gate/up and rows=hidden for down (both 512 here).
+            let mut out = vec![0.0f32; hidden];
+            let computed = device
+                .expert_ffn_sum(&[(0, 0.25), (1, 0.75)], &x, hidden, intermediate, &mut out)
+                .unwrap();
+            assert_eq!(computed, Some(()), "quant {quant:?} must take the GPU path");
+            let ra = cpu_expert(&a, &x, hidden, intermediate);
+            let rb = cpu_expert(&b, &x, hidden, intermediate);
+            for i in 0..hidden {
+                let want = 0.25 * ra[i] + 0.75 * rb[i];
+                assert!(
+                    (out[i] - want).abs() <= 1e-3 * (1.0 + want.abs()),
+                    "quant {quant:?} index {i}: {} vs cpu {want}",
+                    out[i]
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires CUDA device"]
     fn oversized_expert_is_rejected() {
@@ -597,7 +1023,7 @@ mod tests {
         // overflowing the device buffer.
         let weights = ExpertWeights {
             id: ExpertId::new(0, 0),
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![1; 8192],
             up: vec![2; 8192],
             down: vec![3; 8192],

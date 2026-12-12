@@ -138,6 +138,9 @@ fn generate_qwen4_impl<C: CachePolicy, D: Device, C2: CachePolicy, D2: Device>(
     options: &GenerateOptions,
 ) -> Result<String, String> {
     let prompt_ids = tokenizer.encode(&options.prompt);
+    if std::env::var_os("MMH3_DEBUG_PROMPT_IDS").is_some() {
+        eprintln!("prompt_ids={prompt_ids:?}");
+    }
     if prompt_ids.is_empty() {
         return Ok(String::new());
     }
@@ -327,6 +330,13 @@ fn generate_qwen4_impl<C: CachePolicy, D: Device, C2: CachePolicy, D2: Device>(
         )?;
         for step in 0..options.max_tokens {
             let last = &logits[logits.len() - vocab..];
+            if step == 0 && std::env::var_os("MMH3_DEBUG_LOGITS").is_some() {
+                let non_finite = last.iter().filter(|v| !v.is_finite()).count();
+                let mut idx: Vec<usize> = (0..last.len()).collect();
+                idx.sort_by(|&a, &b| last[b].total_cmp(&last[a]));
+                let top5: Vec<String> = idx[..5].iter().map(|&i| format!("{i}:{:.4}", last[i])).collect();
+                eprintln!("[logits] non_finite={non_finite} top5={top5:?} first4={:?}", &last[..4]);
+            }
             let token = options.sampler.sample(last, &mut state);
             if stopped(token, &stop) {
                 break;

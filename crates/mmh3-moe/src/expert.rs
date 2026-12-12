@@ -51,7 +51,10 @@ impl ExpertId {
 #[derive(Clone, Debug)]
 pub struct ExpertWeights {
     pub id: ExpertId,
-    pub quant: Quant,
+    /// Per-matrix quant formats (gate, up, down). Mixed-quant files (e.g.
+    /// Unsloth UD) store different formats per matrix, so a single quant
+    /// for the whole expert would misinterpret the odd matrix out.
+    pub quants: [Quant; 3],
     pub gate: Vec<u8>,
     pub up: Vec<u8>,
     pub down: Vec<u8>,
@@ -71,7 +74,12 @@ impl ExpertWeights {
             Matrix::Down => &self.down,
         };
         let mut values = vec![0f32; rows * columns];
-        self.quant.dequantize_row(bytes, rows * columns, &mut values)?;
+        let quant = match matrix {
+            Matrix::Gate => self.quants[0],
+            Matrix::Up => self.quants[1],
+            Matrix::Down => self.quants[2],
+        };
+        quant.dequantize_row(bytes, rows * columns, &mut values)?;
         Ok(values)
     }
 }

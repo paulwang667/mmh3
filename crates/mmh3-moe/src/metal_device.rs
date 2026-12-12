@@ -276,7 +276,7 @@ impl MetalDevice {
         let Some(id) = self.mirror.get(slot).and_then(|m| m.as_ref()).map(|w| w.id) else {
             return Ok(None);
         };
-        if self.mirror[slot].as_ref().is_some_and(|w| w.quant != Quant::Q4K) {
+        if self.mirror[slot].as_ref().is_some_and(|w| w.quants != [Quant::Q4K; 3]) {
             return Ok(None);
         }
         // The mirror is visible as soon as the upload is queued; make sure the
@@ -595,7 +595,7 @@ mod tests {
     fn weights(id: ExpertId, byte: u8) -> ExpertWeights {
         ExpertWeights {
             id,
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![byte; 144],
             up: vec![byte; 144],
             down: vec![byte; 144],
@@ -645,7 +645,7 @@ mod tests {
         const BLOCKS: usize = H / 256 * 144 * H; // rows * blocks-per-row * 144 bytes
         let w = ExpertWeights {
             id: ExpertId::new(0, 1),
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![0x21; BLOCKS],
             up: vec![0x72; BLOCKS],
             down: vec![0x13; BLOCKS],
@@ -686,7 +686,7 @@ mod tests {
         // match the per-expert results combined on the host.
         let w2 = ExpertWeights {
             id: ExpertId::new(0, 2),
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![0x33; BLOCKS],
             up: vec![0x55; BLOCKS],
             down: vec![0x77; BLOCKS],
@@ -790,7 +790,7 @@ mod tests {
         // past that are rejected instead of overflowing the allocation.
         let weights = ExpertWeights {
             id: ExpertId::new(0, 0),
-            quant: Quant::Q4K,
+            quants: [Quant::Q4K; 3],
             gate: vec![1; 8192],
             up: vec![2; 8192],
             down: vec![3; 8192],
