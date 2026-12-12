@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn mmh3_cuda_copy_device(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn mmh3_cuda_unary(x: *const f32, y: *mut f32, n: c_int, op: c_int, scale: f32, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_silu_mul(a: *const f32, b: *const f32, y: *mut f32, n: c_int, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_hc_combine_norm(wide: *mut f32, out: *const f32, inject: *const f32, gamma: *const f32, normed: *mut f32, hidden: c_int, hc: c_int, eps: f32, stream: *mut c_void) -> c_int;
+    fn mmh3_cuda_q8_0_swiglu(gate: *const u8, up: *const u8, x: *const f32, act: *mut f32, rows: c_int, cols: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_binary(a: *const f32, b: *const f32, y: *mut f32, n: c_int, op: c_int, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_rms_norm(x: *const f32, gamma: *const f32, y: *mut f32, rows: c_int, cols: c_int, hc: c_int, eps: f32, stream: *mut c_void) -> c_int;
     fn mmh3_cuda_rms_gate(x: *const f32, gamma: *const f32, z: *const f32, y: *mut f32, rows: c_int, cols: c_int, eps: f32, stream: *mut c_void) -> c_int;
@@ -783,6 +785,22 @@ impl CudaResModel {
             mmh3_cuda_rms_norm_par(fptr(&sc.wide), fptr(&hc.norm), fptr(&sc.normed),
                                    streams as c_int, hidden as c_int, streams as c_int, eps, sc.stream)
         })?;
+        self.mix_body(hc, sc)
+    }
+
+    /// Fused combine + grouped norm into sc.normed (replaces combine()
+    /// followed by the norm inside the next mix()).
+    fn combine_norm(&self, hc: &ResHc, sc: &mut Scratch) -> Result<(), String> {
+        launch(unsafe {
+            mmh3_cuda_hc_combine_norm(fptr(&sc.wide), fptr(&sc.block_out), fptr(&sc.inject),
+                                      fptr(&hc.norm), fptr(&sc.normed),
+                                      self.hidden as c_int, self.hc as c_int, self.eps, sc.stream)
+        })
+    }
+
+    /// Mix body assuming sc.normed already holds the grouped-normed input.
+    fn mix_body(&self, hc: &ResHc, sc: &mut Scratch) -> Result<(), String> {
+        let (hidden, streams) = (self.hidden, self.hc);
         matvec_silu_scale(&hc.down, fptr(&sc.normed) as *mut c_void, fptr(&sc.low) as *mut c_void, 1.0 / streams as f32, sc.stream)?;
         matvec(&hc.up, fptr(&sc.low) as *mut c_void, fptr(&sc.gate) as *mut c_void, sc.stream)?;
         launch(unsafe { mmh3_cuda_hc_mean_sigmoid(fptr(&sc.normed), fptr(&sc.gate), fptr(&sc.mixed), hidden as c_int, streams as c_int, sc.stream) })?;
@@ -1080,12 +1098,26 @@ impl CudaResModel {
             })?;
         }
         // Shared expert: down(silu(gate)*up) * sigmoid(shared_gate . x).
-        matvec(&layer.moe.gate_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_gate_out) as *mut c_void, sc.stream)?;
-        matvec(&layer.moe.up_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_up) as *mut c_void, sc.stream)?;
-        launch(unsafe {
-            mmh3_cuda_silu_mul(fptr(&sc.shared_gate_out), fptr(&sc.shared_up), fptr(&sc.act),
-                               self.shared_intermediate as c_int, sc.stream)
-        })?;
+        // Fused dual matvec when both projections are Q8_0 (one launch,
+        // activation read once, silu in-register); else the 3-kernel chain.
+        if layer.moe.gate_shexp.quant == crate::dequant::Quant::Q8_0
+            && layer.moe.up_shexp.quant == crate::dequant::Quant::Q8_0
+            && std::env::var_os("MMH3_NO_SHEXPFUSE").is_none()
+        {
+            launch(unsafe {
+                mmh3_cuda_q8_0_swiglu(layer.moe.gate_shexp.ptr().cast::<u8>(),
+                                      layer.moe.up_shexp.ptr().cast::<u8>(),
+                                      mixed_ptr, fptr(&sc.act),
+                                      self.shared_intermediate as c_int, hidden as c_int, sc.stream)
+            })?;
+        } else {
+            matvec(&layer.moe.gate_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_gate_out) as *mut c_void, sc.stream)?;
+            matvec(&layer.moe.up_shexp, mixed_ptr as *mut c_void, fptr(&sc.shared_up) as *mut c_void, sc.stream)?;
+            launch(unsafe {
+                mmh3_cuda_silu_mul(fptr(&sc.shared_gate_out), fptr(&sc.shared_up), fptr(&sc.act),
+                                   self.shared_intermediate as c_int, sc.stream)
+            })?;
+        }
         matvec(&layer.moe.down_shexp, fptr(&sc.act) as *mut c_void, fptr(&sc.shared_down) as *mut c_void, sc.stream)?;
         launch(unsafe {
             mmh3_cuda_sigmoid_dot_scale(mixed_ptr, fptr(&layer.moe.shared_gate),
@@ -1215,8 +1247,13 @@ impl CudaResModel {
                     }
                     m2.mix(&layer.attn_hc, sc)?;
                     m2.ssm_forward(ssm, gpu, sc)?;
-                    m2.combine(sc)?;
-                    m2.mix(&layer.ffn_hc, sc)?;
+                    if std::env::var_os("MMH3_NO_COMBINEFUSE").is_none() && hidden % 4 == 0 {
+                        m2.combine_norm(&layer.ffn_hc, sc)?;
+                        m2.mix_body(&layer.ffn_hc, sc)?;
+                    } else {
+                        m2.combine(sc)?;
+                        m2.mix(&layer.ffn_hc, sc)?;
+                    }
                     m2.route_and_moe(layer, stream, sc, il, experts_resident, batched)?;
                     m2.combine(sc)?;
                     Ok(false)
@@ -1304,8 +1341,13 @@ impl CudaResModel {
                 flush_params(sc)?;
                 self.run_segment(sc, seg, use_graphs, |m2, sc| {
                     m2.attn_part2(attn, kv, sc)?;
-                    m2.combine(sc)?;
-                    m2.mix(&layer.ffn_hc, sc)?;
+                    if std::env::var_os("MMH3_NO_COMBINEFUSE").is_none() && hidden % 4 == 0 {
+                        m2.combine_norm(&layer.ffn_hc, sc)?;
+                        m2.mix_body(&layer.ffn_hc, sc)?;
+                    } else {
+                        m2.combine(sc)?;
+                        m2.mix(&layer.ffn_hc, sc)?;
+                    }
                     m2.route_and_moe(layer, stream, sc, il, experts_resident, batched)?;
                     m2.combine(sc)?;
                     Ok(false)

@@ -1312,3 +1312,56 @@ extern "C" int mmh3_cuda_moe_swiglu_cp(void* arena, size_t slot_bytes, const voi
     }
 }
 
+
+// Fused shared-expert gate/up: act[r] = silu(gate_row . x) * (up_row . x),
+// warp per row, activation chunk loaded once for both matrices.
+__global__ void q8_0_swiglu_dual_kernel(const uint8_t* gate, const uint8_t* up,
+                                        const float* x, float* act,
+                                        int rows, int cols) {
+    const uint lane = threadIdx.x % 32;
+    const uint warp = threadIdx.x / 32;
+    const uint r = blockIdx.x * 8 + warp;
+    if (static_cast<int>(r) >= rows) return;
+    const uint blocks = static_cast<uint>(cols) / 32;
+    const uint8_t* grow = gate + static_cast<size_t>(r) * blocks * 34;
+    const uint8_t* urow = up + static_cast<size_t>(r) * blocks * 34;
+    float dg = 0.0f, du = 0.0f;
+    for (int i0 = static_cast<int>(lane) * 4; i0 < cols; i0 += 128) {
+        const float4 xv = *reinterpret_cast<const float4*>(x + i0);
+        const float xvv[4] = {xv.x, xv.y, xv.z, xv.w};
+        {
+            const uint8_t* blk = grow + (static_cast<uint>(i0) >> 5) * 34;
+            const float d = qk_half(blk);
+            uint32_t packed;
+            __builtin_memcpy(&packed, blk + 2 + (i0 & 31), 4);
+            #pragma unroll
+            for (uint k = 0; k < 4; ++k) {
+                dg += d * static_cast<float>(static_cast<int8_t>((packed >> (8 * k)) & 0xFF)) * xvv[k];
+            }
+        }
+        {
+            const uint8_t* blk = urow + (static_cast<uint>(i0) >> 5) * 34;
+            const float d = qk_half(blk);
+            uint32_t packed;
+            __builtin_memcpy(&packed, blk + 2 + (i0 & 31), 4);
+            #pragma unroll
+            for (uint k = 0; k < 4; ++k) {
+                du += d * static_cast<float>(static_cast<int8_t>((packed >> (8 * k)) & 0xFF)) * xvv[k];
+            }
+        }
+    }
+    dg = warp_reduce_sum(dg);
+    du = warp_reduce_sum(du);
+    if (lane == 0) act[r] = silu_f(dg) * du;
+}
+
+extern "C" int mmh3_cuda_q8_0_swiglu(const uint8_t* gate, const uint8_t* up,
+                                     const float* x, float* act,
+                                     int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || cols % 32 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    dim3 grid(static_cast<uint>((rows + 7) / 8));
+    q8_0_swiglu_dual_kernel<<<grid, 256, 0, stream>>>(gate, up, x, act, rows, cols);
+    return static_cast<int>(cudaGetLastError());
+}

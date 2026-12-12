@@ -1042,3 +1042,50 @@ extern "C" int mmh3_cuda_hc_mean_sigmoid(const float* normed, const float* gate,
     hc_mean_sigmoid_kernel<<<grid, 256, 0, stream>>>(normed, gate, y, hidden, hc);
     return static_cast<int>(cudaGetLastError());
 }
+
+// Fused hc_combine + grouped RMSNorm: wide[s,j] += out[j]*inject[s] (in
+// place), then normed[s,j] = wide[s,j]*rsqrt(mean_s(wide[s,:]^2)+eps)*gamma[s,j].
+// One block (256 threads) per stream row; combined values are recomputed
+// from L1 in the second pass (no register array assumptions on hidden).
+__global__ void hc_combine_norm_kernel(float* wide, const float* out,
+                                       const float* inject, const float* gamma,
+                                       float* normed, int hidden, int hc, float eps) {
+    __shared__ float red[8];
+    const int s = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (s >= hc) return;
+    float* wrow = wide + static_cast<size_t>(s) * hidden;
+    const float inj = inject[s];
+    float ss = 0.0f;
+    for (int i = tid * 4; i < hidden; i += 1024) {
+        float4 v = *reinterpret_cast<float4*>(wrow + i);
+        const float4 o = *reinterpret_cast<const float4*>(out + i);
+        v.x += o.x * inj; v.y += o.y * inj; v.z += o.z * inj; v.w += o.w * inj;
+        *reinterpret_cast<float4*>(wrow + i) = v;
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = block_reduce_sum(ss, red);
+    const float scale = rsqrtf(ss / static_cast<float>(hidden) + eps);
+    const float* grow = gamma + static_cast<size_t>(s) * hidden;
+    float* nrow = normed + static_cast<size_t>(s) * hidden;
+    for (int i = tid * 4; i < hidden; i += 1024) {
+        const float4 v = *reinterpret_cast<const float4*>(wrow + i);
+        const float4 g = *reinterpret_cast<const float4*>(grow + i);
+        float4 r;
+        r.x = v.x * scale * g.x; r.y = v.y * scale * g.y;
+        r.z = v.z * scale * g.z; r.w = v.w * scale * g.w;
+        *reinterpret_cast<float4*>(nrow + i) = r;
+    }
+}
+
+extern "C" int mmh3_cuda_hc_combine_norm(float* wide, const float* out,
+                                         const float* inject, const float* gamma,
+                                         float* normed, int hidden, int hc, float eps,
+                                         cudaStream_t stream) {
+    if (hidden <= 0 || hc <= 0 || hidden % 4 != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    hc_combine_norm_kernel<<<static_cast<uint>(hc), 256, 0, stream>>>(
+        wide, out, inject, gamma, normed, hidden, hc, eps);
+    return static_cast<int>(cudaGetLastError());
+}
