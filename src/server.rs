@@ -22,6 +22,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 mod lanes;
+#[cfg(any(test, feature = "cuda"))]
+mod budget;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -43,11 +45,12 @@ const USAGE: &str = "usage: mmh3 server [--listen ADDR] [--jobs DIR] [--format m
                      [--models DIR] [--dit FILE] [--text-encoder FILE] \
                      [--video-vae FILE] [--audio-vae FILE] [--devices CARD,CARD... | --parallel-devices CARD,CARD...] \
                      [--worker HOST[:PORT] [--worker-units UNITS]]... [--local-worker [--worker-units UNITS]] \
-                     [--token FILE] [--vram-budget GB] [--consistent] [--ffmpeg ARGS...]";
+                     [--token FILE] [--vram-budget GB] [--device-vram-budget CARD=GiB] [--consistent] [--ffmpeg ARGS...]";
 /// The options that are the server's own rather than a generation's. `--image-dit` and
 /// `--image-vae` are a picture's `--dit` and `--vae`.
 const SERVER_OPTIONS: &[&str] = &[
     "parallel-devices",
+    "device-vram-budget",
     "listen",
     "jobs",
     "format",
@@ -354,6 +357,19 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             cards.into_iter().map(Some).collect()
         }
     };
+    if let Some(value) = options.get("device-vram-budget") {
+        #[cfg(feature = "cuda")]
+        {
+            let (device, bytes) = budget::parse(value, &cards)?;
+            mmh3_cuda::set_device_ceiling(device, bytes)?;
+            println!("CUDA device {device} allocation ceiling {} MiB", bytes >> 20);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = value;
+            return Err("--device-vram-budget requires CUDA".into());
+        }
+    }
     let server = Arc::new(Server {
         jobs: Mutex::new(HashMap::new()),
         queue: lanes::Queue::new(cards.len()),

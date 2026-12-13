@@ -409,6 +409,30 @@ static ALLOCATED: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; M
 /// The most this process will hold on one device, or zero for as much as the device will give.
 static LIMIT: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; MAX_DEVICES];
 
+/// The server installs these once, before starting workers. Per-job budgets
+/// can further restrict them, but cannot lift a reservation on another card.
+static CEILING: [AtomicUsize; MAX_DEVICES] = [const { AtomicUsize::new(0) }; MAX_DEVICES];
+
+pub fn set_device_ceiling(device: usize, bytes: usize) -> Result<(), &'static str> {
+    CEILING.get(device).ok_or("device exceeds CUDA allocation table")?
+        .store(bytes, Ordering::Relaxed);
+    Ok(())
+}
+
+fn effective_limit(ceiling: usize, budget: usize) -> usize {
+    match (ceiling, budget) {
+        (0, x) | (x, 0) => x,
+        (a, b) => a.min(b),
+    }
+}
+
+fn device_limit(device: usize) -> usize {
+    effective_limit(
+        CEILING[device].load(Ordering::Relaxed),
+        LIMIT[device].load(Ordering::Relaxed),
+    )
+}
+
 /// Bytes in live device allocations on the device this thread computes on.
 pub fn allocated_bytes() -> usize {
     current_device().map_or(0, |device| ALLOCATED[device].load(Ordering::Relaxed))
@@ -441,7 +465,7 @@ pub fn free_bytes_on(device: usize) -> Result<usize, CudaError> {
 
 /// `free` held to what the limit of `device` leaves.
 fn within_limit(device: usize, free: usize) -> usize {
-    match LIMIT[device].load(Ordering::Relaxed) {
+    match device_limit(device) {
         0 => free,
         limit => free.min(limit.saturating_sub(ALLOCATED[device].load(Ordering::Relaxed))),
     }
@@ -473,7 +497,7 @@ unsafe impl Sync for DeviceBuffer {}
 impl DeviceBuffer {
     pub fn new(bytes: usize) -> Result<Self, CudaError> {
         let device = current_device()?;
-        match LIMIT[device].load(Ordering::Relaxed) {
+        match device_limit(device) {
             0 => {}
             limit if ALLOCATED[device].load(Ordering::Relaxed) + bytes > limit => {
                 return Err(CudaError {
@@ -657,4 +681,15 @@ impl Drop for DeviceBuffer {
             mmh3_cuda_free_on(self.device as c_int, self.pointer);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn device_ceiling_survives_new_jobs() {
+    let limits = [0, 33];
+    assert_eq!(effective_limit(limits[0], 0),0);
+    assert_eq!(effective_limit(limits[1], 0),33);
+    assert_eq!(effective_limit(limits[1], 25),25);
+    assert_eq!(effective_limit(limits[1], 45),33);
+    assert_eq!(effective_limit(limits[0], 45),45);
 }
