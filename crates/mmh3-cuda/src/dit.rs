@@ -3,6 +3,9 @@
 //! The residual stream stays in FP32. Linear layers take BF16 inputs and run through the INT8
 //! ConvRot GEMM for quantized weights and through cuBLASLt for BF16 and FP32 weights.
 
+mod layout_ptd;
+mod ptd;
+
 use crate::attention::{
     AttentionInputs, AttentionLayout, AttentionPrecision, HEAD_DIM, PreparedAttention,
     QuantizedWorkspace, RouteOverlap, SparseWorkspace, VsaWorkspace, dense_bf16_pointers,
@@ -394,6 +397,9 @@ pub struct CudaDit {
     stream: RefCell<Stream>,
     /// Whether a LoRA was merged into the weights, which the checkpoint then no longer holds.
     merged: bool,
+    ptd: Option<ptd::Bank>,
+    /// A patch may overwrite checkpoint tensors even in adapter mode.
+    patched: bool,
     /// Low-rank adapters by layer name.
     adapters: HashMap<String, LowRank>,
     /// NVFP4 versions of block linear layers by name, with their adapters, which run the video
@@ -536,6 +542,8 @@ impl CudaDit {
             tensors: RefCell::new(tensors),
             stream: RefCell::new(stream),
             merged: false,
+            ptd: None,
+            patched: false,
             adapters: HashMap::new(),
             nvfp4: HashMap::new(),
             nvfp4_scales: HashMap::new(),
@@ -618,6 +626,9 @@ impl CudaDit {
     /// otherwise fail for want of memory. What this one's calls learned stays behind, as a DiT
     /// just read has learned nothing.
     pub fn copy_here(&self, fitting: bool) -> Result<CudaDit, Error> {
+        if self.ptd.is_some() {
+            return Err(Error::Model("cannot copy a PTD bank".into()));
+        }
         let (stream, tensors) = self
             .stream
             .borrow()
@@ -641,6 +652,8 @@ impl CudaDit {
             tensors: RefCell::new(tensors),
             stream: RefCell::new(stream),
             merged: self.merged,
+            ptd: None,
+            patched: self.patched,
             adapters,
             nvfp4,
             nvfp4_scales,
@@ -747,6 +760,31 @@ impl CudaDit {
         self.tensors().pointer(name)
     }
 
+    /// Drop only independent adapters. Merged, patched and converted weights need a
+    /// fresh checkpoint. The next file must not replace any checkpoint tensors either.
+    pub fn detach_for_adapter(&mut self, next: &SafeTensors) -> bool {
+        if self.merged
+            || self.patched
+            || !self.nvfp4.is_empty()
+            || (self.adapters.is_empty() && self.ptd.is_none())
+            || next.tensors().is_empty()
+            || !Self::is_ptd(next)
+                && !next.tensors().iter().all(|tensor| {
+                    tensor.name.starts_with("diffusion_model.")
+                        && [".lora_A.weight", ".lora_B.weight", ".alpha"]
+                            .iter()
+                            .any(|suffix| tensor.name.ends_with(suffix))
+                })
+        {
+            return false;
+        }
+        self.detach_ptd();
+        self.adapters.clear();
+        // Refiner states depend on the adapters. Release old workspaces before the upload.
+        *self.buffers.get_mut() = ForwardBuffers::default();
+        true
+    }
+
     /// Adds the LoRA of a ComfyUI LoRA file at `strength`: every layer `{name}` with
     /// `{name}.lora_A.weight`, `{name}.lora_B.weight` and `{name}.alpha` gains
     /// `strength · alpha / rank · B · A` on top of its weight, in the way `mode` says for INT8
@@ -761,6 +799,11 @@ impl CudaDit {
         strength: f32,
         mode: LoraMode,
     ) -> Result<usize, Error> {
+        if self.ptd.is_some() || Self::is_ptd(file) {
+            return Err(Error::Model(
+                "PTD6 requires a dedicated worker session".into(),
+            ));
+        }
         const PREFIX: &str = "diffusion_model.";
         // A DiT holding its blocks as it loaded them, on a device without the room for this file
         // beside them, reads them on the way from now on, which leaves the file's tensors of the
@@ -878,6 +921,7 @@ impl CudaDit {
             {
                 continue;
             }
+            self.patched = true;
             if name == "adaln_t_table" {
                 self.adaln_table = host_tensor(file, &info.name)?;
             } else {
@@ -2931,6 +2975,12 @@ impl CudaDit {
         }
         let audio_velocity = project(audio, "final_layer.audio_out", config.audio_channels)?;
         if context.is_some() {
+            if self.ptd.is_some() && matches!(sparse_pass, Some(SparsePass::Sol { .. })) {
+                println!(
+                    "PTD Sol-Attn routed {:.1}%",
+                    100.0 * routed / config.layers as f64
+                );
+            }
             // The rows of one rank cannot be unpatchified on their own, and in VSA's order they are
             // not even the rows the video wants. `assemble_velocity` puts the parts together.
             return Ok(DitOutputs {

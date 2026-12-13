@@ -16,6 +16,10 @@ pub mod image;
 #[cfg(feature = "metal")]
 pub mod metal;
 pub mod models;
+#[cfg(feature = "cuda")]
+mod ptd;
+#[cfg(feature = "cuda")]
+mod reference_cache;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 pub mod resident;
 #[cfg(feature = "server")]

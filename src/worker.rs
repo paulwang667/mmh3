@@ -1723,13 +1723,13 @@ fn session(
                         Err(error) => Err(error),
                     }
                 };
-                let served = lent.and_then(|(key, dit)| {
+                let served = lent.and_then(|(key, mut dit)| {
                     // What else this card holds goes first when a step runs short of memory, since
                     // the DiT is lent and a step that has reached its peers cannot run again.
                     let served = serve_shard(
                         &mut reader,
                         &mut writer,
-                        &dit,
+                        &mut dit,
                         &open,
                         &body[payload..],
                         token,
@@ -3720,7 +3720,11 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
     #[cfg(feature = "cuda")]
     if let Some((key, dit, device)) = {
         kept.take_dit();
-        kept.copy_dit(checkpoint.digest)
+        if crate::generation::PARALLEL.load(std::sync::atomic::Ordering::Relaxed) {
+            None
+        } else {
+            kept.copy_dit(checkpoint.digest)
+        }
     } {
         println!(
             "copied the DiT from device {device} in {:.1} s",
@@ -3751,6 +3755,13 @@ fn prepare_dit(kept: &mut Models, models: &Path, checkpoint: &worker::Checkpoint
     }
 }
 
+#[cfg(feature = "cuda")]
+fn switch_candidate(old: &DitKey, new: &DitKey) -> bool {
+    let single =
+        |key: &DitKey| matches!(key.adapters.as_slice(), [(_, _, worker::Adapter::ADAPTER)]);
+    old.checkpoint == new.checkpoint && old != new && single(old) && single(new)
+}
+
 /// The DiT a session opens with. Adapters only ever add, so a kept DiT from the same checkpoint
 /// whose adapters begin this session's is the one it wants once it has taken the rest, which is
 /// how the DiT read before the session opened is the DiT the session runs.
@@ -3762,6 +3773,24 @@ fn session_dit<'a>(
 ) -> Result<&'a mut Dit, Box<dyn Error>> {
     let wanted = dit_key(open);
     let taken = kept.take_dit();
+    #[cfg(feature = "cuda")]
+    let taken = match taken {
+        Some((mut key, mut dit))
+            if switch_candidate(&key, &wanted)
+                && std::env::var_os("MMH3_DISABLE_ADAPTER_SWAP").is_none() =>
+        {
+            // Reuse the ordinary add path. Until every upload succeeds, the modified
+            // DiT stays outside the resident table and is dropped on error.
+            if let Some(path) = find_checkpoint(models, wanted.adapters[0].0, &["loras", "patches"])
+                && dit.detach_for_adapter(&SafeTensors::open(&path)?)
+            {
+                key.adapters.clear();
+                println!("adapter switch: kept the DiT checkpoint");
+            }
+            Some((key, dit))
+        }
+        other => other,
+    };
     let reusable = matches!(&taken, Some((key, _)) if wanted.builds_on(key));
     let (mut dit, applied) = match reusable {
         true => {
@@ -3799,7 +3828,35 @@ fn session_dit<'a>(
                 )
             })?;
         let started = Instant::now();
-        let layers = add_adapter(&mut dit, &SafeTensors::open(&path)?, adapter)?;
+        let file = SafeTensors::open(&path)?;
+        #[cfg(feature = "cuda")]
+        if Dit::is_ptd(&file) {
+            if open.steps != 6
+                || open.shift_video != 12.0
+                || open.shift_audio != 3.0
+                || open.adapters.len() != 1
+                || adapter.strength != 1.0
+                || adapter.mode != worker::Adapter::ADAPTER
+                || !crate::ptd::selected(&path.to_string_lossy())
+            {
+                return Err(
+                    "PTD6 requires one full-strength adapter and its six-step schedule".into(),
+                );
+            }
+            if let Err(error) = kept.read(|| dit.install_ptd(&file)) {
+                if !crate::resident::out_of_memory(&*error) || !dit.give_up_blocks()? {
+                    return Err(error);
+                }
+                println!("streaming DiT blocks to fit PTD beside other services");
+                kept.read(|| dit.install_ptd(&file))?;
+            }
+            println!(
+                "installed PTD bank in {:.2} s",
+                started.elapsed().as_secs_f64()
+            );
+            continue;
+        }
+        let layers = add_adapter(&mut dit, &file, adapter)?;
         println!(
             "added {} to {layers} layers at strength {} in {:.1} s",
             path.display(),
@@ -3816,7 +3873,7 @@ fn session_dit<'a>(
 fn serve_shard(
     reader: &mut BufReader<TcpStream>,
     writer: &mut BufWriter<TcpStream>,
-    dit: &Dit,
+    dit: &mut Dit,
     open: &OpenSession,
     payload: &[u8],
     token: &str,
@@ -3959,6 +4016,8 @@ fn serve_shard(
         inputs.video = Tensor::new(video_shape.clone(), floats[..video_values].to_vec());
         inputs.audio = Tensor::new(audio_shape.clone(), floats[video_values..].to_vec());
         inputs.sigma = step.sigma;
+        #[cfg(feature = "cuda")]
+        dit.select_ptd_step(step.step as usize, open.steps as usize, step.sigma)?;
 
         let started = Instant::now();
         let step_sparse =
@@ -4428,5 +4487,33 @@ mod tests {
         let new = with_speed(old, "A third GPU", "bf16", speed(90.0));
         assert!(new.starts_with(&format!("{SPEED_HEADER}\n")));
         assert_eq!(new.lines().count(), 2);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod ref2va_switch_tests {
+    use super::{DitKey, switch_candidate};
+    use mmh3_core::worker::Adapter;
+
+    #[test]
+    fn ref2va_switch_needs_a_single_unmerged_adapter_and_same_checkpoint() {
+        let old = DitKey {
+            checkpoint: 1,
+            adapters: vec![(4, 0.5f32.to_bits(), Adapter::ADAPTER)],
+        };
+        let mut new = old.clone();
+        assert!(!switch_candidate(&old, &new));
+        new.adapters[0].0 = 8;
+        assert!(switch_candidate(&old, &new));
+        new.checkpoint = 2;
+        assert!(!switch_candidate(&old, &new));
+        new.checkpoint = 1;
+        new.adapters[0].2 = Adapter::MERGE;
+        assert!(!switch_candidate(&old, &new));
+        assert!(!switch_candidate(&new, &old));
+        new.adapters.push(old.adapters[0]);
+        assert!(!switch_candidate(&old, &new));
+        new.adapters.clear();
+        assert!(!switch_candidate(&old, &new));
     }
 }

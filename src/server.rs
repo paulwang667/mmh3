@@ -2,8 +2,8 @@
 //! wrote.
 //!
 //! A form field stands for the option of the same name, so what a request asks for is turned into
-//! the arguments the command would have had and handed to the same generation. There is one
-//! device, so there is one generation at a time: requests queue, and the answer to a request is
+//! the arguments the command would have had and handed to the same generation. Independent lanes
+//! each run one generation at a time from a shared queue. The answer to a request is
 //! the job it made rather than the video, which is not there yet.
 //!
 //! There is no authentication here. That is somebody else's to add in front, which is why this
@@ -21,7 +21,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::mpsc::{Sender, channel};
+mod lanes;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -41,12 +41,13 @@ const WATCH: Duration = Duration::from_millis(250);
 const USAGE: &str = "usage: mmh3 server [--listen ADDR] [--jobs DIR] [--format mp4|webm] \
                      [--idle-unload SECONDS] [--image-dit FILE] [--image-vae FILE] \
                      [--models DIR] [--dit FILE] [--text-encoder FILE] \
-                     [--video-vae FILE] [--audio-vae FILE] [--devices CARD,CARD...] \
+                     [--video-vae FILE] [--audio-vae FILE] [--devices CARD,CARD... | --parallel-devices CARD,CARD...] \
                      [--worker HOST[:PORT] [--worker-units UNITS]]... [--local-worker [--worker-units UNITS]] \
                      [--token FILE] [--vram-budget GB] [--consistent] [--ffmpeg ARGS...]";
 /// The options that are the server's own rather than a generation's. `--image-dit` and
 /// `--image-vae` are a picture's `--dit` and `--vae`.
 const SERVER_OPTIONS: &[&str] = &[
+    "parallel-devices",
     "listen",
     "jobs",
     "format",
@@ -167,6 +168,8 @@ impl Stage {
 /// One generation the server was asked for.
 struct Job {
     state: Stage,
+    device: Option<usize>,
+    progress: Option<crate::generation::ProgressSlot>,
     /// What the generation was told, in the form the command would have been told it.
     arguments: Vec<String>,
     /// Where this job's uploads and what it wrote live.
@@ -186,12 +189,14 @@ struct Job {
 
 impl Job {
     fn describe(&self, id: &str) -> serde_json::Value {
-        // Only the generation that is running is the one the steps belong to.
-        let progress = (self.state == Stage::Running)
-            .then(crate::generation::progress)
-            .flatten();
+        let progress = self.progress.as_ref().and_then(|slot| {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         json!({
             "id": id,
+            "device": self.device,
             "state": self.state.name(),
             "queued": self.queued.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             "seconds": self.seconds,
@@ -207,7 +212,8 @@ impl Job {
 struct Server {
     jobs: Mutex<HashMap<String, Job>>,
     /// Ids in the order they were asked for, which is the order they run in.
-    queue: Sender<String>,
+    queue: lanes::Queue,
+    capacity: usize,
     /// What every generation is told before what its own request said: the machine options the
     /// server was given.
     defaults: Vec<String>,
@@ -328,10 +334,30 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     // told to use machines of its own is left alone: it lends its cards only with --local-worker.
     crate::generation::keep_models();
 
-    let (queue, waiting) = channel();
+    let cards = match options.get("parallel-devices") {
+        None => vec![None],
+        Some(text) => {
+            if ["devices", "worker", "local-worker", "worker-units"]
+                .iter()
+                .any(|k| options.contains_key(k))
+            {
+                return Err(
+                    "--parallel-devices cannot be combined with --devices or workers".into(),
+                );
+            }
+            #[cfg(feature = "cuda")]
+            let count = crate::resident::device_count();
+            #[cfg(not(feature = "cuda"))]
+            let count = 0;
+            let cards = lanes::devices(text, count)?;
+            crate::generation::PARALLEL.store(true, std::sync::atomic::Ordering::Relaxed);
+            cards.into_iter().map(Some).collect()
+        }
+    };
     let server = Arc::new(Server {
         jobs: Mutex::new(HashMap::new()),
-        queue,
+        queue: lanes::Queue::new(cards.len()),
+        capacity: cards.len(),
         defaults,
         image_defaults,
         models: crate::models::models_directory(&options),
@@ -340,16 +366,27 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         directory: directory.clone(),
     });
 
-    // The generations run here, one after another, off the runtime that answers the requests. A
-    // generation holds the device for minutes and answers nothing while it does.
-    let generating = Arc::clone(&server);
-    std::thread::Builder::new()
-        .name("generate".to_owned())
-        .spawn(move || {
-            for id in waiting {
-                generate(&generating, &id);
-            }
-        })?;
+    for (lane, device) in cards.into_iter().enumerate() {
+        let generating = Arc::clone(&server);
+        std::thread::Builder::new()
+            .name(format!("generate-{lane}"))
+            .spawn(move || {
+                loop {
+                    let id = generating.queue.next(lane);
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        generate(&generating, &id, device)
+                    }));
+                    if run.is_err()
+                        && let Some(job) = generating.jobs.lock().expect("the jobs").get_mut(&id)
+                    {
+                        job.state = Stage::Failed;
+                        job.progress = None;
+                        job.failure = Some("generation thread panicked".into());
+                    }
+                    generating.queue.release(lane);
+                }
+            })?;
+    }
 
     let application = Router::new()
         .route("/v1/generations", post(create).get(list))
@@ -377,26 +414,26 @@ pub fn serve(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 /// Runs one job to its end, whichever end that is.
-fn generate(server: &Server, id: &str) {
+fn generate(server: &Server, id: &str, device: Option<usize>) {
+    crate::generation::starting();
     let (arguments, output) = {
         let mut jobs = server.jobs.lock().expect("the jobs");
         let Some(job) = jobs.get_mut(id) else {
             return;
         };
         job.state = Stage::Running;
+        job.device = device;
+        job.progress = Some(crate::generation::progress_slot());
         job.started = Some(Instant::now());
         (job.arguments.clone(), job.output)
     };
-    println!("generation {id} begins");
-    crate::generation::starting();
-    let generated = match output {
-        Output::Video => crate::generate::run(&arguments, USAGE),
-        Output::Picture => crate::image::run(&arguments),
-    };
+    println!("generation {id} begins on {device:?}");
+    let generated = run_on(device, arguments, output);
     let mut jobs = server.jobs.lock().expect("the jobs");
     let Some(job) = jobs.get_mut(id) else {
         return;
     };
+    job.progress = None;
     job.seconds = job.started.map(|started| started.elapsed().as_secs_f64());
     match generated {
         Ok(()) => {
@@ -408,6 +445,24 @@ fn generate(server: &Server, id: &str) {
             println!("generation {id} failed: {error}");
             job.failure = Some(error.to_string());
         }
+    }
+}
+
+fn run_on(
+    device: Option<usize>,
+    mut arguments: Vec<String>,
+    output: Output,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(card) = device {
+        #[cfg(feature = "cuda")]
+        crate::resident::bind_device(card)?;
+        if output == Output::Video {
+            arguments.splice(0..0, ["--devices".to_owned(), card.to_string()]);
+        }
+    }
+    match output {
+        Output::Video => crate::generate::run(&arguments, USAGE),
+        Output::Picture => crate::image::run(&arguments),
     }
 }
 
@@ -427,24 +482,42 @@ async fn create(
     arguments.push("--out".to_owned());
     arguments.push(video.to_string_lossy().into_owned());
 
-    let client_id = match read_fields(&server, &mut form, &directory, &mut arguments, field_kind)
-        .await
+    #[cfg(feature = "cuda")]
+    let begin = arguments.len();
+    let client_id =
+        match read_fields(&server, &mut form, &directory, &mut arguments, field_kind).await {
+            Ok(client_id) => client_id,
+            Err(failure) => {
+                // A refused request leaves nothing behind, not even the files it sent before the field
+                // that was refused.
+                let _ = tokio::fs::remove_dir_all(&directory).await;
+                return Err(failure);
+            }
+        };
+    #[cfg(feature = "cuda")]
     {
-        Ok(client_id) => client_id,
-        Err(failure) => {
-            // A refused request leaves nothing behind, not even the files it sent before the field
-            // that was refused.
+        let mut request = arguments.split_off(begin);
+        if let Err(message) = crate::ptd::profile(&mut request) {
             let _ = tokio::fs::remove_dir_all(&directory).await;
-            return Err(failure);
+            return Err(Failure::asked(&message));
         }
-    };
+        arguments.extend(request);
+    }
     // Last, since generate takes everything after --ffmpeg as ffmpeg's.
     if let Some(ffmpeg) = &server.ffmpeg {
         arguments.push("--ffmpeg".to_owned());
         arguments.extend(ffmpeg.iter().cloned());
     }
 
-    queue_job(&server, id, Output::Video, arguments, directory, video, client_id)
+    queue_job(
+        &server,
+        id,
+        Output::Video,
+        arguments,
+        directory,
+        video,
+        client_id,
+    )
 }
 
 /// Takes a picture with MiniMax H3 Image, the way `create` takes a video: the form's fields are
@@ -476,7 +549,15 @@ async fn create_image(
             return Err(failure);
         }
     };
-    queue_job(&server, id, Output::Picture, arguments, directory, picture, client_id)
+    queue_job(
+        &server,
+        id,
+        Output::Picture,
+        arguments,
+        directory,
+        picture,
+        client_id,
+    )
 }
 
 /// Queues a job and answers with it.
@@ -504,6 +585,8 @@ fn queue_job(
     }
     let job = Job {
         state: Stage::Queued,
+        device: None,
+        progress: None,
         arguments,
         directory,
         output,
@@ -516,10 +599,8 @@ fn queue_job(
     };
     let described = job.describe(&id);
     jobs.insert(id.clone(), job);
+    server.queue.push(id.clone());
     drop(jobs);
-    if server.queue.send(id.clone()).is_err() {
-        return Err(Failure::gone("nothing is generating any more"));
-    }
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/v1/generations/{id}"))],
@@ -551,8 +632,8 @@ async fn read_fields(
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let text = String::from_utf8(bytes)
-                .map_err(|_| Failure::asked("client-id is not text"))?;
+            let text =
+                String::from_utf8(bytes).map_err(|_| Failure::asked("client-id is not text"))?;
             if !valid_client_id(&text) {
                 return Err(Failure::asked(
                     "client-id takes 1 to 128 letters, digits, '-' or '_'",
@@ -648,20 +729,24 @@ async fn list(State(server): State<Arc<Server>>) -> Response {
 /// What this machine is doing and what it is holding, for a client deciding whether to ask it for
 /// anything.
 async fn status(State(server): State<Arc<Server>>) -> Response {
-    let (generating, queued, generations) = {
+    let (running, queued, generations) = {
         let jobs = server.jobs.lock().expect("the jobs");
-        let generating = jobs
+        let mut running: Vec<_> = jobs
             .iter()
-            .find(|(_, job)| job.state == Stage::Running)
-            .map(|(id, _)| id.clone());
+            .filter(|(_, j)| j.state == Stage::Running)
+            .map(|(id, j)| (j.device, id.clone()))
+            .collect();
+        running.sort();
         let queued = jobs
             .values()
             .filter(|job| job.state == Stage::Queued)
             .count();
-        (generating, queued, jobs.len())
+        (running, queued, jobs.len())
     };
     Json(json!({
-        "generating": generating,
+        "generating": running.first().map(|(_,id)|id),
+        "running": running.iter().map(|(device,id)|json!({"id":id,"device":device})).collect::<Vec<_>>(),
+        "capacity": server.capacity,
         "queued": queued,
         "generations": generations,
         // None rather than an empty list: a generation has the models, and saying it holds

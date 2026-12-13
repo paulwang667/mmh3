@@ -149,20 +149,30 @@ pub struct Progress {
     pub seconds: f64,
 }
 
-/// What the run here has reached. There is one device and so one run at a time, which is what
-/// makes one of these enough to say where it is.
-static PROGRESS: std::sync::Mutex<Option<Progress>> = std::sync::Mutex::new(None);
+/// Local workers of independent requests must not wait to copy each other's DiT.
+#[cfg(any(feature = "server", feature = "cuda"))]
+pub(crate) static PARALLEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) type ProgressSlot = std::sync::Arc<std::sync::Mutex<Option<Progress>>>;
+thread_local! {
+    static PROGRESS:ProgressSlot=ProgressSlot::default();
+}
+/// Each generation thread shares its progress only with its current job.
+pub(crate) fn progress_slot() -> ProgressSlot {
+    PROGRESS.with(std::sync::Arc::clone)
+}
 
 /// Where the generation running here has got to, or None before one has taken a step.
 pub fn progress() -> Option<Progress> {
-    *PROGRESS
+    *progress_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Says what the run here has reached.
 pub fn reached(progress: Progress) {
-    *PROGRESS
+    *progress_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
 }
@@ -170,7 +180,7 @@ pub fn reached(progress: Progress) {
 /// Forgets where the run before this one had got to, so that a run is not reported at a step it
 /// has not taken.
 pub fn starting() {
-    *PROGRESS
+    *progress_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
@@ -504,6 +514,11 @@ impl Settings {
         let references = references
             .into_iter()
             .map(|picture| {
+                #[cfg(feature = "cuda")]
+                if options.get("lora").is_some_and(|p| crate::ptd::selected(p)) {
+                    let (w, h) = mmh3_core::picture::canvas_for(picture.width, picture.height);
+                    return picture.resize(w, h);
+                }
                 let (reference_width, reference_height) = mmh3_core::picture::reference_size(
                     picture.width,
                     picture.height,
@@ -596,6 +611,12 @@ pub fn sample(
         _ => return Err("pass either --prompt or --prompt-file".into()),
     };
     // The prompt holds the keyframes or the references, whichever the settings have.
+    #[cfg(feature = "cuda")]
+    let cache_pictures: &[_] = if settings.keyframes.is_empty() {
+        &settings.references
+    } else {
+        &[]
+    };
     let pictures: Vec<Tensor> = settings
         .keyframes
         .iter()
@@ -708,21 +729,47 @@ pub fn sample(
                                 let embeddings = if pictures.is_empty() && clip_blocks.is_empty() {
                                     Vec::new()
                                 } else {
-                                    #[allow(unused_mut)]
-                                    let mut vision = VisionEncoder::load(&file)?;
-                                    #[cfg(feature = "metal")]
-                                    vision.set_precision(
-                                        crate::metal::default_linear_precision(),
-                                        crate::metal::attention_precision(options)?,
-                                    )?;
-                                    let mut embeddings = pictures
-                                        .iter()
-                                        .map(|picture| vision.encode(picture))
-                                        .collect::<Result<Vec<_>, _>>()?;
+                                    let mut tower = None;
+                                    let vision = |tower: &mut Option<VisionEncoder>| -> Result<(), Box<dyn Error>> {
+                                        if tower.is_none() {
+                                            #[allow(unused_mut)]
+                                            let mut encoder = VisionEncoder::load(&file)?;
+                                            #[cfg(feature = "metal")]
+                                            encoder.set_precision(crate::metal::default_linear_precision(), crate::metal::attention_precision(options)?)?;
+                                            *tower = Some(encoder);
+                                        }
+                                        Ok(())
+                                    };
+                                    #[cfg(feature = "cuda")]
+                                    let mut cache =
+                                        crate::reference_cache::Batch::new(&file, cache_pictures);
+                                    let mut embeddings = Vec::with_capacity(pictures.len());
+                                    for picture in &pictures {
+                                        #[allow(unused_mut)]
+                                        let mut encode = || -> Result<_, Box<dyn Error>> {
+                                            vision(&mut tower)?;
+                                            Ok(tower
+                                                .as_ref()
+                                                .expect("loaded tower")
+                                                .encode(picture)?)
+                                        };
+                                        #[cfg(feature = "cuda")]
+                                        let value = cache.vision(embeddings.len(), encode)?;
+                                        #[cfg(feature = "metal")]
+                                        let value = encode()?;
+                                        embeddings.push(value);
+                                    }
+                                    #[cfg(feature = "cuda")]
+                                    cache.report("vision");
                                     for blocks in &clip_blocks {
                                         for pair in blocks.chunks(2) {
-                                            embeddings
-                                                .push(vision.encode_frames(&pair[0], &pair[1])?);
+                                            vision(&mut tower)?;
+                                            embeddings.push(
+                                                tower
+                                                    .as_ref()
+                                                    .expect("loaded tower")
+                                                    .encode_frames(&pair[0], &pair[1])?,
+                                            );
                                         }
                                     }
                                     embeddings
@@ -778,7 +825,13 @@ pub fn sample(
         return Err("keyframes and references need a prompt, not --context".into());
     }
     #[cfg(any(feature = "cuda", feature = "metal"))]
-    let latents = encode_pictures(options, settings.seed, &pictures)?;
+    let latents = encode_pictures(
+        options,
+        settings.seed,
+        &pictures,
+        #[cfg(feature = "cuda")]
+        cache_pictures,
+    )?;
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     let latents: Vec<Tensor> = Vec::new();
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1258,6 +1311,7 @@ fn encode_pictures(
     options: &HashMap<&str, &str>,
     seed: u64,
     pictures: &[Tensor],
+    #[cfg(feature = "cuda")] cache_pictures: &[mmh3_core::picture::Picture],
 ) -> Result<Vec<Tensor>, Box<dyn Error>> {
     use mmh3_core::dit::timestep::VIDEO_CONDITION_TIMESTEP;
     use mmh3_core::random::NormalSampler;
@@ -1276,20 +1330,39 @@ fn encode_pictures(
     }
     let started = Instant::now();
     let path = video_vae_path(options)?;
-    let encoder = VideoEncoder::load(
-        &SafeTensors::open(Path::new(&path))?,
-        Temporal::Frame,
-        DEFAULT_TILE_SIZE,
-        DEFAULT_TILE_OVERLAP_MIN,
-    )?;
+    let file = SafeTensors::open(Path::new(&path))?;
+    #[cfg(feature = "cuda")]
+    let mut cache = crate::reference_cache::Batch::new(&file, cache_pictures);
+    let mut encoder = None;
     let mut noise = NormalSampler::new(seed ^ KEYFRAME_NOISE_STREAM);
     let latents = pictures
         .iter()
-        .map(|picture| {
-            let posterior = encoder.encode_picture(picture)?;
-            let count = posterior.mean.data.len();
-            let mut latent = posterior
-                .sampled_latent(&NormalSampler::new(KEYFRAME_POSTERIOR_SEED).samples(count));
+        .enumerate()
+        .map(|(_index, picture)| {
+            #[allow(unused_mut)]
+            let mut encode = || -> Result<Tensor, Box<dyn Error>> {
+                if encoder.is_none() {
+                    encoder = Some(VideoEncoder::load(
+                        &file,
+                        Temporal::Frame,
+                        DEFAULT_TILE_SIZE,
+                        DEFAULT_TILE_OVERLAP_MIN,
+                    )?);
+                }
+                let posterior = encoder
+                    .as_ref()
+                    .expect("loaded VAE")
+                    .encode_picture(picture)?;
+                let count = posterior.mean.data.len();
+                Ok(posterior
+                    .sampled_latent(&NormalSampler::new(KEYFRAME_POSTERIOR_SEED).samples(count)))
+            };
+            #[cfg(feature = "cuda")]
+            let mut latent = cache.latent(_index, encode)?;
+            #[cfg(feature = "metal")]
+            let mut latent = encode()?;
+            // Hits and misses consume the same sequence of request-dependent samples.
+            let count = latent.data.len();
             for (value, noise) in latent.data.iter_mut().zip(noise.samples(count)) {
                 *value =
                     VIDEO_CONDITION_TIMESTEP * *value + (1.0 - VIDEO_CONDITION_TIMESTEP) * noise;
@@ -1297,6 +1370,8 @@ fn encode_pictures(
             Ok(latent)
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    #[cfg(feature = "cuda")]
+    cache.report("vae");
     println!(
         "encoded {} pictures with {path} in {:.1} s",
         latents.len(),

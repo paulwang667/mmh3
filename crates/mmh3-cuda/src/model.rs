@@ -116,6 +116,14 @@ impl DeviceTensor {
 pub(crate) struct DeviceTensors(HashMap<String, DeviceTensor>);
 
 impl DeviceTensors {
+    /// Both buffers have the same dtype and shape, checked when the bank was built.
+    pub(crate) fn swap_buffer(&mut self, name: &str, buffer: &mut DeviceBuffer) {
+        std::mem::swap(
+            &mut self.0.get_mut(name).expect("validated output head").buffer,
+            buffer,
+        );
+    }
+
     /// The tensors `keep` names, again on the device this thread computes on.
     pub(crate) fn copied_where(&self, keep: impl Fn(&str) -> bool) -> Result<Self, CudaError> {
         let mut copies = HashMap::new();
