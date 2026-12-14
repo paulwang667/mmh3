@@ -300,6 +300,7 @@ pub struct LmMetal {
     kv_states: std::collections::HashMap<usize, ResidentKv>,
     weights: LmWeights,
     final_norm: Array,
+    embed_gpu: std::cell::OnceCell<Array>,
     pub capture_layers: bool,
     pub layer_outputs: Vec<Vec<f32>>,
 }
@@ -347,6 +348,7 @@ impl LmMetal {
             kv_states: std::collections::HashMap::new(),
             weights,
             final_norm,
+            embed_gpu: std::cell::OnceCell::new(),
             capture_layers: false,
             layer_outputs: Vec::new(),
         })
@@ -411,5 +413,22 @@ impl LmMetal {
         boundary.reset_token();
         let normed = err(stream.norm(&self.final_norm, 1e-6, false))?;
         err(normed.to_f32())
+    }
+
+    /// Tied-embedding logits for a final hidden state (embed table
+    /// uploaded once, lazily).
+    pub fn logits(&self, hidden: &[f32]) -> MR<Vec<f32>> {
+        let vocab = self.weights.shape("model.language_model.embed_tokens.weight").and_then(|s| s.first().copied()).unwrap_or(280845);
+        let embed = self.embed_gpu.get_or_init(|| {
+            let data = self
+                .weights
+                .f32_tensor("model.language_model.embed_tokens.weight")
+                .expect("embed tensor");
+            Array::from_f32(&self.device, vocab, self.cfg.hidden_size, &data)
+                .expect("embed upload")
+        });
+        let x = err(Array::from_f32(&self.device, 1, self.cfg.hidden_size, hidden))?;
+        let y = err(x.linear(embed))?;
+        err(y.to_f32())
     }
 }
