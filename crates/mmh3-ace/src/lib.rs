@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod cpu_ops;
+pub mod generate;
 pub mod lm;
 pub mod lm_cpu;
 pub mod lm_weights;
