@@ -749,9 +749,9 @@ struct DraftState {
 impl DraftState {
     fn new(model: &CudaResModel, draft: &ResDraft) -> Result<Self, String> {
         let kv_dim = model.kv_heads * model.head_dim;
-        let kv = KvGpu::new(16384, kv_dim)?;
+        let kv = KvGpu::new(1024, kv_dim)?;
         let idx = &draft.layer.attn.as_ref().expect("draft attn").indexer;
-        let cap = 16384usize;
+        let cap = 1024usize;
         Ok(Self {
             kv,
             indexer: IndexerGpu {
@@ -892,7 +892,7 @@ impl CudaResidentState {
             kvv.push(match &layer.attn {
                 Some(_) => {
                     let count = kv.len(il);
-                    let cap = (count * 2).max(16384);
+                    let cap = (count * 2).max(1024);
                     let mut gpu = KvGpu::new(cap, kv_dim)?;
                     let (keys, values) = kv.get(il);
                     if count > 0 {
@@ -912,7 +912,7 @@ impl CudaResidentState {
                 Some(attn) => {
                     let idx = &attn.indexer;
                     let count = kv.len(il);
-                    let cap = (count * 2).max(16384);
+                    let cap = (count * 2).max(1024);
                     let mut raw = zeros_f32(cap * idx.dim)?;
                     if count > 0 {
                         if let Some(keys) = kv.indexer_keys(il) {
@@ -962,13 +962,13 @@ impl CudaResidentState {
                 None => None,
             });
             kvv.push(match &layer.attn {
-                Some(_) => Some(KvGpu::new(16384, kv_dim)?),
+                Some(_) => Some(KvGpu::new(1024, kv_dim)?),
                 None => None,
             });
             indexer_gpu.push(match &layer.attn {
                 Some(attn) => {
                     let idx = &attn.indexer;
-                    let cap = 16384usize;
+                    let cap = 1024usize;
                     Some(IndexerGpu {
                         raw: zeros_f32(cap * idx.dim)?,
                         pooled: zeros_f32((cap / idx.ratio + 1) * idx.dim)?,
