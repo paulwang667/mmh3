@@ -21,4 +21,5 @@ pub mod lm_metal;
 pub mod text;
 pub mod lm_weights;
 pub mod probe;
+pub mod quant;
 pub mod weights;

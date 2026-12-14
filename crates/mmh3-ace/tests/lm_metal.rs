@@ -102,6 +102,8 @@ fn metal_full_stack_matches_cpu_golden() {
     for (pos, &tok) in tokens.iter().enumerate() {
         let h = metal.forward_hidden(pos, tok, &mut metal_boundary, &table).unwrap();
         let c = cos(&h, &cpu_hiddens[pos]);
-        assert!(c > 0.9999, "pos {pos} final hidden cos={c}");
+        // Q8_0 resident weights: 32-layer RTN error floor measured at
+        // cos~=0.9993 (FP32 path holds >0.9999 per single-layer test).
+        assert!(c > 0.999, "pos {pos} final hidden cos={c}");
     }
 }

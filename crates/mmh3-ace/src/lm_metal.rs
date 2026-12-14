@@ -12,13 +12,45 @@
 
 use crate::config::LmTextConfig;
 use crate::lm_weights::LmWeights;
+use crate::quant::encode_q8_0;
 use mmh3_metal::ops::Array;
+use mmh3_metal::Buffer;
 use mmh3_metal::Device;
 
 type MR<T> = Result<T, String>;
 
 fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
     r.map_err(|e| e.to_string())
+}
+
+/// A resident linear weight: FP32 Array or Q8_0 quantized bytes.
+/// Decode is single-row, so Q8_0's GEMV kernel fits exactly.
+pub enum LinAlg {
+    F32(Array),
+    Q8 { buf: Buffer, rows: usize, cols: usize },
+}
+
+fn lin(x: &Array, w: &LinAlg) -> MR<Array> {
+    match w {
+        LinAlg::F32(a) => err(x.linear(a)),
+        LinAlg::Q8 { buf, rows, cols } => err(x.linear_q8_0(buf, *rows, *cols)),
+    }
+}
+
+fn up_quant(
+    weights: &LmWeights,
+    device: &Device,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> MR<LinAlg> {
+    let data = weights.f32_tensor(name)?;
+    if data.len() != rows * cols {
+        return Err(format!("{name}: {} elements, expected {rows}x{cols}", data.len()));
+    }
+    let bytes = encode_q8_0(&data, rows, cols);
+    let buf = err(device.buffer_from_bytes(&bytes))?;
+    Ok(LinAlg::Q8 { buf, rows, cols })
 }
 
 pub struct ResidentLinearState {
@@ -44,20 +76,20 @@ impl ResidentLinearState {
 }
 
 pub struct ResidentLinearLayer {
-    w_qkv: Array,
-    w_z: Array,
+    w_qkv: LinAlg,
+    w_z: LinAlg,
     w_a: Array,
     w_b: Array,
-    w_out: Array,
+    w_out: LinAlg,
     conv_w: Array,
     dt_bias: Array,
     neg_exp_a: Array,
     norm_w: Array,
     in_ln: Array,
     post_ln: Array,
-    w_gate: Array,
-    w_up: Array,
-    w_down: Array,
+    w_gate: LinAlg,
+    w_up: LinAlg,
+    w_down: LinAlg,
     value_heads: usize,
     key_dim: usize,
     value_dim: usize,
@@ -94,11 +126,11 @@ impl ResidentLinearLayer {
         let a_log = weights.f32_tensor(&format!("{p}linear_attn.A_log"))?;
         let neg_exp_a: Vec<f32> = a_log.iter().map(|a| -a.exp()).collect();
         Ok(Self {
-            w_qkv: up(&format!("{p}linear_attn.in_proj_qkv.weight"), 3 * vh * vd, hidden)?,
-            w_z: up(&format!("{p}linear_attn.in_proj_z.weight"), vh * vd, hidden)?,
+            w_qkv: up_quant(weights, device, &format!("{p}linear_attn.in_proj_qkv.weight"), 3 * vh * vd, hidden)?,
+            w_z: up_quant(weights, device, &format!("{p}linear_attn.in_proj_z.weight"), vh * vd, hidden)?,
             w_a: up(&format!("{p}linear_attn.in_proj_a.weight"), vh, hidden)?,
             w_b: up(&format!("{p}linear_attn.in_proj_b.weight"), vh, hidden)?,
-            w_out: up(&format!("{p}linear_attn.out_proj.weight"), hidden, vh * vd)?,
+            w_out: up_quant(weights, device, &format!("{p}linear_attn.out_proj.weight"), hidden, vh * vd)?,
             conv_w: up(
                 &format!("{p}linear_attn.conv1d.weight"),
                 3 * vh * vd,
@@ -109,9 +141,9 @@ impl ResidentLinearLayer {
             norm_w: up(&format!("{p}linear_attn.norm.weight"), 1, vd)?,
             in_ln: up_folded(&format!("{p}input_layernorm.weight"), hidden)?,
             post_ln: up_folded(&format!("{p}post_attention_layernorm.weight"), hidden)?,
-            w_gate: up(&format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
-            w_up: up(&format!("{p}mlp.up_proj.weight"), inter, hidden)?,
-            w_down: up(&format!("{p}mlp.down_proj.weight"), hidden, inter)?,
+            w_gate: up_quant(weights, device, &format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
+            w_up: up_quant(weights, device, &format!("{p}mlp.up_proj.weight"), inter, hidden)?,
+            w_down: up_quant(weights, device, &format!("{p}mlp.down_proj.weight"), hidden, inter)?,
             value_heads: vh,
             key_dim: kd,
             value_dim: vd,
@@ -122,8 +154,8 @@ impl ResidentLinearLayer {
     /// Returns (attn_out, layer_out).
     pub fn forward(&self, x: &Array, st: &mut ResidentLinearState) -> MR<(Array, Array)> {
         let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
-        let qkv = err(normed.linear(&self.w_qkv))?;
-        let z = err(normed.linear(&self.w_z))?;
+        let qkv = lin(&normed, &self.w_qkv)?;
+        let z = lin(&normed, &self.w_z)?;
         let a = err(normed.linear(&self.w_a))?;
         let b = err(normed.linear(&self.w_b))?;
         let mixed = err(qkv.conv1d_step(&st.conv, &self.conv_w))?;
@@ -152,14 +184,14 @@ impl ResidentLinearLayer {
         let silu_z = err(z_reshaped.unary(1, 1.0))?;
         let gated = err(normed_o.mul(&silu_z))?;
         let gated_flat = err(gated.reshape(1, self.value_heads * self.value_dim))?;
-        let attn_out = err(gated_flat.linear(&self.w_out))?;
+        let attn_out = lin(&gated_flat, &self.w_out)?;
         let stream = err(x.add(&attn_out))?;
         let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
-        let gate = err(y.linear(&self.w_gate))?;
-        let up = err(y.linear(&self.w_up))?;
+        let gate = lin(&y, &self.w_gate)?;
+        let up = lin(&y, &self.w_up)?;
         let both = err(Array::concat(&[gate, up], true))?;
         let act = err(both.swiglu())?;
-        let mlp_out = err(act.linear(&self.w_down))?;
+        let mlp_out = lin(&act, &self.w_down)?;
         let out = err(stream.add(&mlp_out))?;
         Ok((attn_out, out))
     }
@@ -172,17 +204,17 @@ pub struct ResidentKv {
 }
 
 pub struct ResidentFullLayer {
-    w_q: Array,
-    w_k: Array,
-    w_v: Array,
-    w_o: Array,
+    w_q: LinAlg,
+    w_k: LinAlg,
+    w_v: LinAlg,
+    w_o: LinAlg,
     q_norm: Array,
     k_norm: Array,
     in_ln: Array,
     post_ln: Array,
-    w_gate: Array,
-    w_up: Array,
-    w_down: Array,
+    w_gate: LinAlg,
+    w_up: LinAlg,
+    w_down: LinAlg,
     heads: usize,
     kv_heads: usize,
     dim: usize,
@@ -214,17 +246,17 @@ impl ResidentFullLayer {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         Ok(Self {
-            w_q: up(&format!("{p}self_attn.q_proj.weight"), cfg.num_attention_heads * cfg.head_dim * 2, hidden)?,
-            w_k: up(&format!("{p}self_attn.k_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
-            w_v: up(&format!("{p}self_attn.v_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
-            w_o: up(&format!("{p}self_attn.o_proj.weight"), hidden, cfg.num_attention_heads * cfg.head_dim)?,
+            w_q: up_quant(weights, device, &format!("{p}self_attn.q_proj.weight"), cfg.num_attention_heads * cfg.head_dim * 2, hidden)?,
+            w_k: up_quant(weights, device, &format!("{p}self_attn.k_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
+            w_v: up_quant(weights, device, &format!("{p}self_attn.v_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
+            w_o: up_quant(weights, device, &format!("{p}self_attn.o_proj.weight"), hidden, cfg.num_attention_heads * cfg.head_dim)?,
             q_norm: up_folded(&format!("{p}self_attn.q_norm.weight"), cfg.head_dim)?,
             k_norm: up_folded(&format!("{p}self_attn.k_norm.weight"), cfg.head_dim)?,
             in_ln: up_folded(&format!("{p}input_layernorm.weight"), hidden)?,
             post_ln: up_folded(&format!("{p}post_attention_layernorm.weight"), hidden)?,
-            w_gate: up(&format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
-            w_up: up(&format!("{p}mlp.up_proj.weight"), inter, hidden)?,
-            w_down: up(&format!("{p}mlp.down_proj.weight"), hidden, inter)?,
+            w_gate: up_quant(weights, device, &format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
+            w_up: up_quant(weights, device, &format!("{p}mlp.up_proj.weight"), inter, hidden)?,
+            w_down: up_quant(weights, device, &format!("{p}mlp.down_proj.weight"), hidden, inter)?,
             heads: cfg.num_attention_heads,
             kv_heads: cfg.num_key_value_heads,
             dim: cfg.head_dim,
@@ -239,9 +271,9 @@ impl ResidentFullLayer {
         position: usize,
     ) -> MR<(Array, Array)> {
         let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
-        let q_raw = err(normed.linear(&self.w_q))?;
-        let k_raw = err(normed.linear(&self.w_k))?;
-        let v_raw = err(normed.linear(&self.w_v))?;
+        let q_raw = lin(&normed, &self.w_q)?;
+        let k_raw = lin(&normed, &self.w_k)?;
+        let v_raw = lin(&normed, &self.w_v)?;
         let (q_split, gate) = err(q_raw.deinterleave_qg(self.heads, self.dim))?;
         // Per-head q/k RMSNorm (rows = heads after reshape), then RoPE
         // on the [1, heads*dim] layout.
@@ -273,14 +305,14 @@ impl ResidentFullLayer {
         let v_all = st.v.as_ref().unwrap();
         let attn = err(q.attention(k_all, v_all, self.heads, self.kv_heads, false))?;
         let gated = err(attn.mul(&err(gate.sigmoid())?))?;
-        let attn_out = err(gated.linear(&self.w_o))?;
+        let attn_out = lin(&gated, &self.w_o)?;
         let stream = err(x.add(&attn_out))?;
         let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
-        let gate_mlp = err(y.linear(&self.w_gate))?;
-        let up = err(y.linear(&self.w_up))?;
+        let gate_mlp = lin(&y, &self.w_gate)?;
+        let up = lin(&y, &self.w_up)?;
         let both = err(Array::concat(&[gate_mlp, up], true))?;
         let act = err(both.swiglu())?;
-        let mlp_out = err(act.linear(&self.w_down))?;
+        let mlp_out = lin(&act, &self.w_down)?;
         let out = err(stream.add(&mlp_out))?;
         Ok((attn_out, out))
     }
@@ -300,7 +332,7 @@ pub struct LmMetal {
     kv_states: std::collections::HashMap<usize, ResidentKv>,
     weights: LmWeights,
     final_norm: Array,
-    embed_gpu: std::cell::OnceCell<Array>,
+    embed_gpu: std::cell::OnceCell<LinAlg>,
     pub capture_layers: bool,
     pub layer_outputs: Vec<Vec<f32>>,
 }
@@ -424,11 +456,19 @@ impl LmMetal {
                 .weights
                 .f32_tensor("model.language_model.embed_tokens.weight")
                 .expect("embed tensor");
-            Array::from_f32(&self.device, vocab, self.cfg.hidden_size, &data)
-                .expect("embed upload")
+            let bytes = encode_q8_0(&data, vocab, self.cfg.hidden_size);
+            let buf = self
+                .device
+                .buffer_from_bytes(&bytes)
+                .expect("embed upload");
+            LinAlg::Q8 {
+                buf,
+                rows: vocab,
+                cols: self.cfg.hidden_size,
+            }
         });
         let x = err(Array::from_f32(&self.device, 1, self.cfg.hidden_size, hidden))?;
-        let y = err(x.linear(embed))?;
+        let y = lin(&x, embed)?;
         err(y.to_f32())
     }
 }
