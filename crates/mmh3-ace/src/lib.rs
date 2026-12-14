@@ -6,4 +6,5 @@
 //! `ace-music/IMPLEMENTATION_PLAN.md`.
 
 pub mod config;
+pub mod lm;
 pub mod probe;
