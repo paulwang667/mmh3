@@ -26,6 +26,10 @@ impl LmWeights {
         self.file.get(name).is_some()
     }
 
+    pub fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.file.get(name).map(|t| t.shape.clone())
+    }
+
     /// Decodes one BF16/F16/F32 tensor to F32 (row-major, as stored).
     pub fn f32_tensor(&self, name: &str) -> Result<Vec<f32>, String> {
         let tensor = self

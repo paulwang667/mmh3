@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 mmh3-core = { path = "../mmh3-core" }
+mmh3-metal = { path = "../mmh3-metal" }

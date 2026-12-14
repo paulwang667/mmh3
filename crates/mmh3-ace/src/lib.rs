@@ -12,6 +12,8 @@ pub mod dit_cpu;
 pub mod generate;
 pub mod lm;
 pub mod lm_cpu;
+#[cfg(target_os = "macos")]
+pub mod lm_metal;
 pub mod text;
 pub mod lm_weights;
 pub mod probe;

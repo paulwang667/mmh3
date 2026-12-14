@@ -1,0 +1,415 @@
+//! Metal resident linear-attention layer for the ACE LM (macOS).
+//!
+//! Composes mmh3-metal's existing ops (`linear`, `conv1d_step`,
+//! `expand_qkv`, `delta_step`, `norm`, SiLU unary) — no new kernels.
+//! Two weight conventions are kept apart:
+//! - input/post RMSNorms: checkpoint stores offset gains, uploaded
+//!   pre-folded as `1 + w` (Metal `norm` multiplies the raw weight);
+//! - gated output norm (`linear_attn.norm`): direct stored weight.
+//! The output gate is SiLU (Qwen3.5), unlike mmh3-moe's sigmoid.
+
+#![cfg(target_os = "macos")]
+
+use crate::config::LmTextConfig;
+use crate::lm_weights::LmWeights;
+use mmh3_metal::ops::Array;
+use mmh3_metal::Device;
+
+type MR<T> = Result<T, String>;
+
+fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
+    r.map_err(|e| e.to_string())
+}
+
+pub struct ResidentLinearState {
+    /// [1, value_heads*key_dim*value_dim], mutated in place by delta_step.
+    pub s: Array,
+    /// [channels, kernel-1], mutated in place by conv1d_step.
+    pub conv: Array,
+}
+
+impl ResidentLinearState {
+    pub fn zero(
+        device: &Device,
+        value_heads: usize,
+        key_dim: usize,
+        value_dim: usize,
+        channels: usize,
+    ) -> MR<Self> {
+        Ok(Self {
+            s: err(Array::zeros(device, 1, value_heads * key_dim * value_dim))?,
+            conv: err(Array::zeros(device, channels, 3))?,
+        })
+    }
+}
+
+pub struct ResidentLinearLayer {
+    w_qkv: Array,
+    w_z: Array,
+    w_a: Array,
+    w_b: Array,
+    w_out: Array,
+    conv_w: Array,
+    dt_bias: Array,
+    neg_exp_a: Array,
+    norm_w: Array,
+    in_ln: Array,
+    post_ln: Array,
+    w_gate: Array,
+    w_up: Array,
+    w_down: Array,
+    value_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+}
+
+impl ResidentLinearLayer {
+    pub fn from_weights(
+        device: &Device,
+        weights: &LmWeights,
+        cfg: &LmTextConfig,
+        physical: usize,
+    ) -> MR<Self> {
+        let p = LmWeights::layer_prefix(physical);
+        let up = |name: &str, rows: usize, cols: usize| -> MR<Array> {
+            let data = weights.f32_tensor(name)?;
+            if data.len() != rows * cols {
+                return Err(format!("{name}: {} elements, expected {rows}x{cols}", data.len()));
+            }
+            err(Array::from_f32(device, rows, cols, &data))
+        };
+        let up_folded = |name: &str, cols: usize| -> MR<Array> {
+            let data: Vec<f32> = weights
+                .f32_tensor(name)?
+                .iter()
+                .map(|w| 1.0 + w)
+                .collect();
+            err(Array::from_f32(device, 1, cols, &data))
+        };
+        let hidden = cfg.hidden_size;
+        let vh = cfg.linear_num_value_heads;
+        let kd = cfg.linear_key_head_dim;
+        let vd = cfg.linear_value_head_dim;
+        let inter = cfg.intermediate_size;
+        let a_log = weights.f32_tensor(&format!("{p}linear_attn.A_log"))?;
+        let neg_exp_a: Vec<f32> = a_log.iter().map(|a| -a.exp()).collect();
+        Ok(Self {
+            w_qkv: up(&format!("{p}linear_attn.in_proj_qkv.weight"), 3 * vh * vd, hidden)?,
+            w_z: up(&format!("{p}linear_attn.in_proj_z.weight"), vh * vd, hidden)?,
+            w_a: up(&format!("{p}linear_attn.in_proj_a.weight"), vh, hidden)?,
+            w_b: up(&format!("{p}linear_attn.in_proj_b.weight"), vh, hidden)?,
+            w_out: up(&format!("{p}linear_attn.out_proj.weight"), hidden, vh * vd)?,
+            conv_w: up(
+                &format!("{p}linear_attn.conv1d.weight"),
+                3 * vh * vd,
+                cfg.linear_conv_kernel_dim,
+            )?,
+            dt_bias: up(&format!("{p}linear_attn.dt_bias"), 1, vh)?,
+            neg_exp_a: err(Array::from_f32(device, 1, vh, &neg_exp_a))?,
+            norm_w: up(&format!("{p}linear_attn.norm.weight"), 1, vd)?,
+            in_ln: up_folded(&format!("{p}input_layernorm.weight"), hidden)?,
+            post_ln: up_folded(&format!("{p}post_attention_layernorm.weight"), hidden)?,
+            w_gate: up(&format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
+            w_up: up(&format!("{p}mlp.up_proj.weight"), inter, hidden)?,
+            w_down: up(&format!("{p}mlp.down_proj.weight"), hidden, inter)?,
+            value_heads: vh,
+            key_dim: kd,
+            value_dim: vd,
+        })
+    }
+
+    /// One token step: `x` is the [1, hidden] residual stream.
+    /// Returns (attn_out, layer_out).
+    pub fn forward(&self, x: &Array, st: &mut ResidentLinearState) -> MR<(Array, Array)> {
+        let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
+        let qkv = err(normed.linear(&self.w_qkv))?;
+        let z = err(normed.linear(&self.w_z))?;
+        let a = err(normed.linear(&self.w_a))?;
+        let b = err(normed.linear(&self.w_b))?;
+        let mixed = err(qkv.conv1d_step(&st.conv, &self.conv_w))?;
+        let (q, k, v) = err(mixed.expand_qkv(
+            self.value_heads,
+            self.value_heads,
+            self.key_dim,
+            self.value_dim,
+        ))?;
+        let a_dt = err(a.add(&self.dt_bias))?;
+        let sp = err(a_dt.softplus())?;
+        let g = err(sp.mul(&self.neg_exp_a))?;
+        let beta = err(b.sigmoid())?;
+        let o = err(st.s.delta_step(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            self.value_heads,
+            self.key_dim,
+            self.value_dim,
+        ))?;
+        let normed_o = err(o.norm(&self.norm_w, 1e-6, false))?;
+        let z_reshaped = err(z.reshape(self.value_heads, self.value_dim))?;
+        let silu_z = err(z_reshaped.unary(1, 1.0))?;
+        let gated = err(normed_o.mul(&silu_z))?;
+        let gated_flat = err(gated.reshape(1, self.value_heads * self.value_dim))?;
+        let attn_out = err(gated_flat.linear(&self.w_out))?;
+        let stream = err(x.add(&attn_out))?;
+        let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
+        let gate = err(y.linear(&self.w_gate))?;
+        let up = err(y.linear(&self.w_up))?;
+        let both = err(Array::concat(&[gate, up], true))?;
+        let act = err(both.swiglu())?;
+        let mlp_out = err(act.linear(&self.w_down))?;
+        let out = err(stream.add(&mlp_out))?;
+        Ok((attn_out, out))
+    }
+}
+
+#[derive(Default)]
+pub struct ResidentKv {
+    pub k: Option<Array>,
+    pub v: Option<Array>,
+}
+
+pub struct ResidentFullLayer {
+    w_q: Array,
+    w_k: Array,
+    w_v: Array,
+    w_o: Array,
+    q_norm: Array,
+    k_norm: Array,
+    in_ln: Array,
+    post_ln: Array,
+    w_gate: Array,
+    w_up: Array,
+    w_down: Array,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+}
+
+impl ResidentFullLayer {
+    pub fn from_weights(
+        device: &Device,
+        weights: &LmWeights,
+        cfg: &LmTextConfig,
+        physical: usize,
+    ) -> MR<Self> {
+        let p = LmWeights::layer_prefix(physical);
+        let up = |name: &str, rows: usize, cols: usize| -> MR<Array> {
+            let data = weights.f32_tensor(name)?;
+            if data.len() != rows * cols {
+                return Err(format!("{name}: {} elements, expected {rows}x{cols}", data.len()));
+            }
+            err(Array::from_f32(device, rows, cols, &data))
+        };
+        let up_folded = |name: &str, cols: usize| -> MR<Array> {
+            let data: Vec<f32> = weights
+                .f32_tensor(name)?
+                .iter()
+                .map(|w| 1.0 + w)
+                .collect();
+            err(Array::from_f32(device, 1, cols, &data))
+        };
+        let hidden = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        Ok(Self {
+            w_q: up(&format!("{p}self_attn.q_proj.weight"), cfg.num_attention_heads * cfg.head_dim * 2, hidden)?,
+            w_k: up(&format!("{p}self_attn.k_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
+            w_v: up(&format!("{p}self_attn.v_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
+            w_o: up(&format!("{p}self_attn.o_proj.weight"), hidden, cfg.num_attention_heads * cfg.head_dim)?,
+            q_norm: up_folded(&format!("{p}self_attn.q_norm.weight"), cfg.head_dim)?,
+            k_norm: up_folded(&format!("{p}self_attn.k_norm.weight"), cfg.head_dim)?,
+            in_ln: up_folded(&format!("{p}input_layernorm.weight"), hidden)?,
+            post_ln: up_folded(&format!("{p}post_attention_layernorm.weight"), hidden)?,
+            w_gate: up(&format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
+            w_up: up(&format!("{p}mlp.up_proj.weight"), inter, hidden)?,
+            w_down: up(&format!("{p}mlp.down_proj.weight"), hidden, inter)?,
+            heads: cfg.num_attention_heads,
+            kv_heads: cfg.num_key_value_heads,
+            dim: cfg.head_dim,
+        })
+    }
+
+    pub fn forward(
+        &self,
+        device: &Device,
+        x: &Array,
+        st: &mut ResidentKv,
+        position: usize,
+    ) -> MR<(Array, Array)> {
+        let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
+        let q_raw = err(normed.linear(&self.w_q))?;
+        let k_raw = err(normed.linear(&self.w_k))?;
+        let v_raw = err(normed.linear(&self.w_v))?;
+        let (q_split, gate) = err(q_raw.deinterleave_qg(self.heads, self.dim))?;
+        // Per-head q/k RMSNorm (rows = heads after reshape), then RoPE
+        // on the [1, heads*dim] layout.
+        let rot_dim = self.dim / 4;
+        let angles: Vec<f32> = (0..rot_dim / 2)
+            .map(|i| {
+                let freq = 1e7f32.powf(-2.0 * i as f32 / rot_dim as f32);
+                position as f32 * freq
+            })
+            .collect();
+        let angles_t = err(Array::from_f32(device, 1, rot_dim / 2, &angles))?;
+        let q_reshaped = err(q_split.reshape(self.heads, self.dim))?;
+        let q_normed = err(q_reshaped.norm(&self.q_norm, 1e-6, false))?;
+        let q_flat = err(q_normed.reshape(1, self.heads * self.dim))?;
+        let q = err(q_flat.rope(self.heads, &angles_t))?;
+        let k_reshaped = err(k_raw.reshape(self.kv_heads, self.dim))?;
+        let k_normed = err(k_reshaped.norm(&self.k_norm, 1e-6, false))?;
+        let k_flat = err(k_normed.reshape(1, self.kv_heads * self.dim))?;
+        let k_new = err(k_flat.rope(self.kv_heads, &angles_t))?;
+        st.k = Some(match &st.k {
+            Some(old) => err(Array::concat(&[old.clone(), k_new], false))?,
+            None => k_new,
+        });
+        st.v = Some(match &st.v {
+            Some(old) => err(Array::concat(&[old.clone(), v_raw], false))?,
+            None => v_raw,
+        });
+        let k_all = st.k.as_ref().unwrap();
+        let v_all = st.v.as_ref().unwrap();
+        let attn = err(q.attention(k_all, v_all, self.heads, self.kv_heads, false))?;
+        let gated = err(attn.mul(&err(gate.sigmoid())?))?;
+        let attn_out = err(gated.linear(&self.w_o))?;
+        let stream = err(x.add(&attn_out))?;
+        let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
+        let gate_mlp = err(y.linear(&self.w_gate))?;
+        let up = err(y.linear(&self.w_up))?;
+        let both = err(Array::concat(&[gate_mlp, up], true))?;
+        let act = err(both.swiglu())?;
+        let mlp_out = err(act.linear(&self.w_down))?;
+        let out = err(stream.add(&mlp_out))?;
+        Ok((attn_out, out))
+    }
+}
+
+/// Whole looped LM on Metal. Physical layer weights reside on the
+/// device once; states are per logical visit. The loop boundary
+/// (write/inject) runs on CPU host vectors with a sync per visit —
+/// correct but not the final performance shape.
+pub struct LmMetal {
+    pub device: Device,
+    cfg: LmTextConfig,
+    layout: Vec<usize>,
+    linear_layers: std::collections::HashMap<usize, ResidentLinearLayer>,
+    full_layers: std::collections::HashMap<usize, ResidentFullLayer>,
+    linear_states: std::collections::HashMap<usize, ResidentLinearState>,
+    kv_states: std::collections::HashMap<usize, ResidentKv>,
+    weights: LmWeights,
+    final_norm: Array,
+    pub capture_layers: bool,
+    pub layer_outputs: Vec<Vec<f32>>,
+}
+
+impl LmMetal {
+    pub fn open(
+        device: Device,
+        weights_path: &std::path::Path,
+        cfg: LmTextConfig,
+        loop_cfg: &crate::config::LoopConfig,
+        depth: usize,
+    ) -> MR<Self> {
+        use crate::lm::{canonical_first, logical_layout};
+        let weights = LmWeights::open(weights_path)?;
+        let layout = logical_layout(loop_cfg, depth);
+        let _ = canonical_first(&layout, cfg.num_layers);
+        let mut linear_layers = std::collections::HashMap::new();
+        let mut full_layers = std::collections::HashMap::new();
+        for physical in 0..cfg.num_layers {
+            if cfg.layer_types[physical] == "linear_attention" {
+                linear_layers.insert(
+                    physical,
+                    ResidentLinearLayer::from_weights(&device, &weights, &cfg, physical)?,
+                );
+            } else {
+                full_layers.insert(
+                    physical,
+                    ResidentFullLayer::from_weights(&device, &weights, &cfg, physical)?,
+                );
+            }
+        }
+        let final_data: Vec<f32> = weights
+            .f32_tensor(LmWeights::FINAL_NORM)?
+            .iter()
+            .map(|w| 1.0 + w)
+            .collect();
+        let final_norm = err(Array::from_f32(&device, 1, cfg.hidden_size, &final_data))?;
+        Ok(Self {
+            device,
+            cfg,
+            layout,
+            linear_layers,
+            full_layers,
+            linear_states: std::collections::HashMap::new(),
+            kv_states: std::collections::HashMap::new(),
+            weights,
+            final_norm,
+            capture_layers: false,
+            layer_outputs: Vec::new(),
+        })
+    }
+
+    pub fn forward_hidden(
+        &mut self,
+        position: usize,
+        token: u64,
+        boundary: &mut crate::lm::LoopBoundary,
+        table: &crate::lm::InitialStateTable,
+    ) -> MR<Vec<f32>> {
+        let hidden = self.cfg.hidden_size;
+        let embed = self
+            .weights
+            .embed_row(token, hidden)
+            .map_err(|e| e.to_string())?;
+        let mut stream = err(Array::from_f32(&self.device, 1, hidden, &embed))?;
+        self.layer_outputs.clear();
+        if self.capture_layers {
+            self.layer_outputs.push(embed);
+        }
+        let layout = self.layout.clone();
+        for (logical_index, &physical) in layout.iter().enumerate() {
+            if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
+                let visit = (logical_index - 8) / 8;
+                let host = err(stream.to_f32())?;
+                let injected = if visit == 0 {
+                    let initial = table.row(position);
+                    boundary.first_visit(&host, &initial)
+                } else {
+                    boundary
+                        .later_visit(&host)
+                        .ok_or("loop boundary: later visit without first visit")?
+                };
+                stream = err(Array::from_f32(&self.device, 1, hidden, &injected))?;
+            }
+            let out = if self.cfg.layer_types[physical] == "linear_attention" {
+                let layer = self.linear_layers.get(&physical).unwrap();
+                let d = &self.cfg;
+                let st = self.linear_states.entry(logical_index).or_insert_with(|| {
+                    ResidentLinearState::zero(
+                        &self.device,
+                        d.linear_num_value_heads,
+                        d.linear_key_head_dim,
+                        d.linear_value_head_dim,
+                        d.linear_num_key_heads * d.linear_key_head_dim * 3,
+                    )
+                    .expect("state alloc")
+                });
+                layer.forward(&stream, st)?.1
+            } else {
+                let layer = self.full_layers.get(&physical).unwrap();
+                let st = self.kv_states.entry(logical_index).or_default();
+                layer.forward(&self.device, &stream, st, position)?.1
+            };
+            stream = out;
+            if self.capture_layers {
+                self.layer_outputs.push(err(stream.to_f32())?);
+            }
+        }
+        boundary.reset_token();
+        let normed = err(stream.norm(&self.final_norm, 1e-6, false))?;
+        err(normed.to_f32())
+    }
+}
