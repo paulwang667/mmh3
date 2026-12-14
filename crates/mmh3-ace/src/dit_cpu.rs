@@ -407,7 +407,7 @@ pub fn encode_text(
     Ok(seq)
 }
 
-fn timestep_embedding(t: f32, dim: usize) -> Vec<f32> {
+pub(crate) fn timestep_embedding(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let mut out = Vec::with_capacity(dim);
     let freqs: Vec<f32> = (0..half)
