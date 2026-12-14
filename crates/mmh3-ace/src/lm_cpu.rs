@@ -5,7 +5,9 @@
 //! (see `ace-music/P1_LOOP_SPEC.md`).
 
 use crate::config::{LmTextConfig, LoopConfig};
-use crate::cpu_ops::{apply_rope_partial, matvec, rms_norm, sigmoid, silu, softmax_in_place};
+use crate::cpu_ops::{
+    apply_rope_partial, matvec, rms_norm, rms_norm_direct, sigmoid, silu, softmax_in_place,
+};
 use crate::lm::{
     canonical_first, logical_layout, InjectionWeights, InitialStateTable, LoopBoundary,
 };
@@ -18,10 +20,8 @@ const EPS: f32 = 1e-6;
 fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
-    } else if x < -20.0 {
-        0.0
     } else {
-        (1.0 + (-x).exp()).ln()
+        (1.0 + x.exp()).ln()
     }
 }
 
@@ -74,6 +74,14 @@ pub struct LmCpu {
     caches: HashMap<usize, LayerCache>,
     tap_layers: Vec<usize>,
     pub last_taps: Vec<Vec<f32>>,
+    /// Stream output after every logical layer of the last forward
+    /// (golden-comparison diagnostics).
+    pub layer_outputs: Vec<Vec<f32>>,
+    /// Intermediate stages of the first physical linear layer
+    /// ([normed input, mixed, gated, attn_out, mlp_out]) for bisecting
+    /// divergences; filled once.
+    pub debug_stages: Vec<Vec<f32>>,
+    debug_done: bool,
 }
 
 impl LmCpu {
@@ -92,6 +100,9 @@ impl LmCpu {
             caches: HashMap::new(),
             tap_layers: Vec::new(),
             last_taps: Vec::new(),
+            layer_outputs: Vec::new(),
+            debug_stages: Vec::new(),
+            debug_done: false,
         })
     }
 
@@ -130,7 +141,7 @@ impl LmCpu {
     }
 
     fn linear_layer(
-        &self,
+        &mut self,
         physical: usize,
         input: &[f32],
         state: &mut LinearAttnState,
@@ -220,9 +231,10 @@ impl LmCpu {
                 }
                 o[i] = acc;
             }
-            let normed = rms_norm(&o, &norm_w, EPS);
+            // Qwen3_5RMSNormGated: direct weight (no +1), SiLU gate.
+            let normed = rms_norm_direct(&o, &norm_w, EPS);
             for i in 0..vd {
-                gated[head * vd + i] = normed[i] * sigmoid(z[head * vd + i]);
+                gated[head * vd + i] = normed[i] * silu(z[head * vd + i]);
             }
         }
         let _ = hidden;
@@ -230,6 +242,16 @@ impl LmCpu {
         let attn_out = matvec(&out_w, &gated);
         let mut stream = input.to_vec();
         self.finish_block(physical, &mut stream, &attn_out)?;
+        if physical == 0 && !self.debug_done {
+            let mlp_out: Vec<f32> = stream
+                .iter()
+                .zip(input)
+                .zip(&attn_out)
+                .map(|((s, i), a)| s - i - a)
+                .collect();
+            self.debug_stages = vec![x, mixed, gated, attn_out, mlp_out];
+            self.debug_done = true;
+        }
         Ok(stream)
     }
 
@@ -356,6 +378,8 @@ impl LmCpu {
         let core = 8usize;
         let mut stream = self.weights.embed_row(token, self.cfg.hidden_size)?;
         self.last_taps.clear();
+        self.layer_outputs.clear();
+        self.layer_outputs.push(stream.clone());
         for (logical_index, &physical) in layout.iter().enumerate() {
             if physical == prelude && logical_index >= prelude && (logical_index - prelude) % core == 0 {
                 let visit = (logical_index - prelude) / core;
@@ -370,6 +394,7 @@ impl LmCpu {
             }
             let _ = firsts;
             stream = self.layer_step(logical_index, physical, &stream, position)?;
+            self.layer_outputs.push(stream.clone());
             if self.tap_layers.contains(&logical_index) {
                 self.last_taps.push(stream.clone());
             }

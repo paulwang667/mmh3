@@ -49,6 +49,10 @@ fn injection_scale_and_decay_at_zero() {
     let w = InjectionWeights::new(vec![1.0, 0.0, 0.0, 1.0], &[0.0, 0.0], &[0.0, 0.0]).unwrap();
     assert!((w.scale[0] - std::f32::consts::LN_2).abs() < 1e-6);
     assert!((w.decay[0] - 0.5).abs() < 1e-6);
+    // Sign regression: softplus(-0.4043) = ln(1+e^-0.4043) = 0.5113 (not 0.9156).
+    let w2 = InjectionWeights::new(vec![1.0], &[-0.4043], &[0.0]).unwrap();
+    assert!((w2.scale[0] - 0.5113).abs() < 1e-4, "scale={}", w2.scale[0]);
+    assert!((w2.decay[0] - (-0.5113f32).exp()).abs() < 1e-4);
 }
 
 #[test]

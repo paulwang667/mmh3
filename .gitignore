@@ -12,3 +12,8 @@ __pycache__/
 /ace-music/models/
 /ace-music/songs/
 /ace-music/.hf-cache/
+/ace-music/.pylibs/
+/ace-music/.venv/
+/ace-music/.pip-cache/
+/ace-music/ref-official/
+/ace-music/*.bin

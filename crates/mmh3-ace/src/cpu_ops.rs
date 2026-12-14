@@ -1,7 +1,26 @@
 //! Scalar CPU reference ops (correctness first; GPU kernels come later).
 
-/// RMSNorm over the last dimension, output scaled by `weight`.
+/// RMSNorm over the last dimension. HF Qwen3.5 checkpoints store the
+/// *offset* form: the effective gain is `1 + weight` (verified against
+/// the official runtime: max error 2.4e-7 on layer 0). Callers pass
+/// raw stored weights.
 pub fn rms_norm(input: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let n = input.len();
+    debug_assert_eq!(n, weight.len());
+    let mean_sq = input.iter().map(|v| v * v).sum::<f32>() / n as f32;
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    input
+        .iter()
+        .zip(weight)
+        .map(|(x, w)| x * inv * (1.0 + w))
+        .collect()
+}
+
+/// RMSNorm with the weight used directly (no +1 offset). This is the
+/// `Qwen3_5RMSNormGated` convention for the linear-attention output
+/// norm — distinct from `rms_norm` above (verified: silu gate + direct
+/// weight matches the official runtime exactly).
+pub fn rms_norm_direct(input: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     let n = input.len();
     debug_assert_eq!(n, weight.len());
     let mean_sq = input.iter().map(|v| v * v).sum::<f32>() / n as f32;

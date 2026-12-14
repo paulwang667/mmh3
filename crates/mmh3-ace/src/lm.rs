@@ -49,12 +49,11 @@ pub struct InjectionWeights {
 }
 
 fn softplus(x: f32) -> f32 {
+    // ln(1+e^x); linear above the threshold, saturates to 0 below.
     if x > 20.0 {
         x
-    } else if x < -20.0 {
-        0.0
     } else {
-        (1.0 + (-x).exp()).ln()
+        (1.0 + x.exp()).ln()
     }
 }
 
@@ -201,6 +200,9 @@ pub struct LoopBoundary {
     pub weights: InjectionWeights,
     pub ortho_eps: Option<f64>,
     write: Option<Vec<f32>>,
+    /// Diagnostics from the most recent first visit.
+    pub last_write: Option<Vec<f32>>,
+    pub last_core_input: Option<Vec<f32>>,
 }
 
 impl LoopBoundary {
@@ -209,6 +211,8 @@ impl LoopBoundary {
             weights,
             ortho_eps,
             write: None,
+            last_write: None,
+            last_core_input: None,
         }
     }
 
@@ -226,6 +230,8 @@ impl LoopBoundary {
             &write,
             self.ortho_eps.map(|e| e as f32),
         );
+        self.last_write = Some(write.clone());
+        self.last_core_input = Some(input.clone());
         self.write = Some(write);
         input
     }
