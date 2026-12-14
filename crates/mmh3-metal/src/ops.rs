@@ -465,6 +465,37 @@ impl Array {
         self.packed_product(Packing::Rotate, weight, outputs, precision, finish)
     }
 
+    /// ConvRot INT8 linear for external callers: `weight` holds the
+    /// checkpoint's rotated INT8 bytes `[outputs][cols]`, `scales` the
+    /// per-output FP32 scales (`[1, outputs]`), `bias` an optional
+    /// `[1, outputs]` bias applied in the epilogue. Activations are
+    /// Hadamard-rotated (256 groups) and dynamically quantized as they
+    /// are packed; `precision` must not be `Fp32`.
+    pub fn linear_convrot(
+        &self,
+        weight: &Buffer,
+        scales: &Self,
+        bias: Option<&Self>,
+        outputs: usize,
+        precision: LinearPrecision,
+    ) -> Result<Self> {
+        if precision == LinearPrecision::Fp32 {
+            return Err(Error::new("linear_convrot needs Int8 or Fp16 precision".into()));
+        }
+        self.rotate_linear_int8(
+            weight,
+            outputs,
+            precision,
+            Finish {
+                scales: Some(scales),
+                bias,
+                addend: None,
+                lora: None,
+                swiglu: false,
+            },
+        )
+    }
+
     /// `rotate_linear_int8` of SwiGLU of these rows, an MLP's gate and up halves side by side.
     /// SwiGLU happens as the rows are packed, so the gated rows are never written out.
     pub(crate) fn swiglu_rotate_linear_int8(

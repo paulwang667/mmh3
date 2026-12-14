@@ -243,7 +243,10 @@ fn main() {
     );
 
     let latent: Vec<f32> = {
-        let dit_path = root.join("dit/weights.safetensors");
+        let dit_path = {
+            let int8 = root.join("dit/weights_int8.safetensors");
+            if int8.is_file() { int8 } else { root.join("dit/weights.safetensors") }
+        };
         let dit = DitMetal::open(device.clone(), &dit_path, dit_cfg.clone()).unwrap();
         let prompt_h = dit.encode_text(0, &prompt_ids_d).unwrap();
         let lyric_h = dit.encode_text(1, &lyric_ids_d).unwrap();

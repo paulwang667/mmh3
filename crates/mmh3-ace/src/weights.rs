@@ -26,6 +26,24 @@ impl WeightFile {
         self.file.get(name).map(|t| t.shape.clone())
     }
 
+    pub fn is_i8(&self, name: &str) -> bool {
+        self.file
+            .get(name)
+            .is_some_and(|t| matches!(t.dtype, DType::I8))
+    }
+
+    /// Raw bytes of an I8 tensor (row-major).
+    pub fn i8_bytes(&self, name: &str) -> Result<Vec<u8>, String> {
+        let tensor = self
+            .file
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        if tensor.dtype != DType::I8 {
+            return Err(format!("tensor {name}: expected I8, got {}", tensor.dtype));
+        }
+        Ok(self.file.data(tensor).to_vec())
+    }
+
     pub fn f32_tensor(&self, name: &str) -> Result<Vec<f32>, String> {
         let tensor = self
             .file

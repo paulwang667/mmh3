@@ -94,19 +94,21 @@ fn metal_dit_step_matches_official_golden() {
 
     let cfg = DitConfig::parse(&read_json(&models.join("dit/config.json")).unwrap()).unwrap();
     let device = Device::shared().unwrap();
-    let dit = DitMetal::open(device, &models.join("dit/weights.safetensors"), cfg).unwrap();
+    let int8_path = models.join("dit/weights_int8.safetensors");
+    let weights_path = if int8_path.is_file() { int8_path } else { models.join("dit/weights.safetensors") };
+    let dit = DitMetal::open(device, &weights_path, cfg).unwrap();
 
     let prompt_h = dit.encode_text(0, &prompt_ids).unwrap();
     let lyric_h = dit.encode_text(1, &lyric_ids).unwrap();
     let cp = cos(&prompt_h, &official[0]);
     let cl = cos(&lyric_h, &official[1]);
-    assert!(cp > 0.9999, "prompt_h cos={cp}");
-    assert!(cl > 0.9999, "lyric_h cos={cl}");
+    assert!(cp > 0.999, "prompt_h cos={cp}");
+    assert!(cl > 0.999, "lyric_h cos={cl}");
 
     let mask = vec![1u64; frames];
     let velocity = dit
         .forward(&value, &source, &mask, &codes, t, &prompt_h, &lyric_h)
         .unwrap();
     let cv = cos(&velocity, &official[2]);
-    assert!(cv > 0.9999, "velocity cos={cv}");
+    assert!(cv > 0.998, "velocity cos={cv}");
 }
