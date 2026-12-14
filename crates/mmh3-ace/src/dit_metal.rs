@@ -52,6 +52,12 @@ fn up(w: &WeightFile, device: &Device, name: &str, rows: usize, cols: usize) -> 
     err(Array::from_f32(device, rows, cols, &data))
 }
 
+fn up_vec(w: &WeightFile, device: &Device, name: &str) -> MR<Array> {
+    let data = w.f32_tensor(name)?;
+    let n = data.len();
+    err(Array::from_f32(device, 1, n, &data))
+}
+
 fn up_folded(w: &WeightFile, device: &Device, name: &str, cols: usize) -> MR<Array> {
     let data: Vec<f32> = w.f32_tensor(name)?.iter().map(|v| 1.0 + v).collect();
     err(Array::from_f32(device, 1, cols, &data))
@@ -191,27 +197,30 @@ impl ResidentTower {
         let w_a = layer.w_a.as_ref().unwrap();
         let w_b = layer.w_b.as_ref().unwrap();
         let w_out = layer.w_out.as_ref().unwrap();
+        // Batched projections for the whole sequence; only the
+        // recurrent conv/delta steps run per position.
+        let qkv_all = err(normed.linear(w_qkv))?;
+        let z_all = err(normed.linear(w_z))?;
+        let a_all = err(normed.linear(w_a))?;
+        let b_all = err(normed.linear(w_b))?;
         for pos in order {
-            let x = err(normed.slice(pos, 1, 0, d.hidden))?;
-            let qkv = err(x.linear(w_qkv))?;
-            let z = err(x.linear(w_z))?;
-            let a = err(x.linear(w_a))?;
-            let b = err(x.linear(w_b))?;
+            let qkv = err(qkv_all.slice(pos, 1, 0, channels))?;
             let mixed = err(qkv.conv1d_step(&conv_state, layer.conv_w.as_ref().unwrap()))?;
             q_out[pos] = Some(err(mixed.slice(0, 1, 0, d.key_heads * d.key_dim))?);
             let (q, k, v) = err(mixed.expand_qkv(d.key_heads, d.value_heads, d.key_dim, d.value_dim))?;
+            let a = err(a_all.slice(pos, 1, 0, d.value_heads))?;
+            let b = err(b_all.slice(pos, 1, 0, d.value_heads))?;
             let a_dt = err(a.add(layer.dt_bias.as_ref().unwrap()))?;
             let sp = err(a_dt.softplus())?;
             let g = err(sp.mul(layer.neg_exp_a.as_ref().unwrap()))?;
             let beta = err(b.sigmoid())?;
             let o = err(state.delta_step(&q, &k, &v, &g, &beta, d.value_heads, d.key_dim, d.value_dim))?;
             let normed_o = err(o.norm(layer.norm_w.as_ref().unwrap(), 1e-6, false))?;
+            let z = err(z_all.slice(pos, 1, 0, d.value_heads * d.value_dim))?;
             let z_reshaped = err(z.reshape(d.value_heads, d.value_dim))?;
             let silu_z = err(z_reshaped.unary(1, 1.0))?;
             let gated = err(normed_o.mul(&silu_z))?;
-            let gated_flat = err(gated.reshape(1, d.value_heads * d.value_dim))?;
-            let y = err(gated_flat.linear(w_out))?;
-            out_rows[pos] = Some(y);
+            out_rows[pos] = Some(err(gated.reshape(1, d.value_heads * d.value_dim))?);
         }
         for slot in out_rows {
             rows.push(slot.unwrap());
@@ -219,11 +228,12 @@ impl ResidentTower {
         for slot in q_out {
             q_rows.push(slot.unwrap());
         }
-        let mixed_all = if len == 1 {
+        let gated_all = if len == 1 {
             rows.into_iter().next().unwrap()
         } else {
             err(Array::concat(&rows, false))?
         };
+        let mixed_all = err(gated_all.linear(w_out))?;
         let q_all = if len == 1 {
             q_rows.into_iter().next().unwrap()
         } else {
@@ -315,6 +325,30 @@ impl ResidentTower {
     }
 }
 
+/// Conditioning weights uploaded once at open (previously re-decoded
+/// from BF16 and re-uploaded on every AB3 forward).
+struct CondWeights {
+    target_w: Array,
+    target_b: Array,
+    src_w: Array,
+    src_b: Array,
+    proj_in_w: Array,
+    proj_in_b: Array,
+    music_embed: Array,
+    music_proj_w: Array,
+    mask_table: Vec<f32>,
+    time_table: Vec<f32>,
+    prompt_w: Array,
+    prompt_b: Array,
+    lyric_w: Array,
+    lyric_b: Array,
+    vocal: Array,
+    proj_out_t: Array,
+    proj_out_b: Array,
+    flow_w: Array,
+    flow_b: Array,
+}
+
 pub struct DitMetal {
     device: Device,
     cfg: DitConfig,
@@ -322,6 +356,7 @@ pub struct DitMetal {
     prompt_tower: ResidentTower,
     lyric_tower: ResidentTower,
     tower: ResidentTower,
+    cond: CondWeights,
 }
 
 impl DitMetal {
@@ -361,6 +396,42 @@ impl DitMetal {
             TowerDims::tower(&cfg),
             "model.final_norm.weight",
         )?;
+        let hidden = cfg.tower_hidden_size;
+        let upc = |name: &str, rows: usize, cols: usize| -> MR<Array> {
+            up(&w, &device, name, rows, cols)
+        };
+        // proj_out depatch weight: stored [in][out], upload transposed.
+        let pw = w.f32_tensor("model.proj_out.weight")?;
+        let mut pw_t = vec![0.0f32; pw.len()];
+        for i in 0..hidden {
+            for o in 0..hidden {
+                pw_t[o * hidden + i] = pw[i * hidden + o];
+            }
+        }
+        let cond = CondWeights {
+            target_w: upc("model.target_proj.weight", hidden, 128)?,
+            target_b: up_vec(&w, &device, "model.target_proj.bias")?,
+            src_w: upc("model.src_proj.weight", hidden, 128)?,
+            src_b: up_vec(&w, &device, "model.src_proj.bias")?,
+            proj_in_w: upc("model.proj_in.weight", hidden, 4 * hidden)?,
+            proj_in_b: up_vec(&w, &device, "model.proj_in.bias")?,
+            music_embed: upc("model.embeddings.ace_music_token_embed.weight", 32768, 512)?,
+            music_proj_w: upc("model.embeddings.ace_music_token_proj.weight", hidden, 512)?,
+            mask_table: w.f32_tensor("model.embeddings.mask_embed.weight")?,
+            time_table: w.f32_tensor("model.embeddings.time_embed.weight")?,
+            prompt_w: upc("model.prompt_proj.weight", hidden, cfg.text_hidden_size)?,
+            prompt_b: up_vec(&w, &device, "model.prompt_proj.bias")?,
+            lyric_w: upc("model.lyric_proj.weight", hidden, cfg.text_hidden_size)?,
+            lyric_b: up_vec(&w, &device, "model.lyric_proj.bias")?,
+            vocal: {
+                let v = w.f32_tensor("model.vocal_ref_encoder.null_token")?;
+                err(Array::from_f32(&device, 1, hidden, &v[..hidden]))?
+            },
+            proj_out_t: err(Array::from_f32(&device, hidden, hidden, &pw_t))?,
+            proj_out_b: up_vec(&w, &device, "model.proj_out.bias")?,
+            flow_w: upc("model.flow_head.weight", 128, hidden)?,
+            flow_b: up_vec(&w, &device, "model.flow_head.bias")?,
+        };
         Ok(Self {
             device,
             cfg,
@@ -368,6 +439,7 @@ impl DitMetal {
             prompt_tower,
             lyric_tower,
             tower,
+            cond,
         })
     }
 
@@ -393,30 +465,9 @@ impl DitMetal {
         err(out.to_f32())
     }
 
-    fn linear_host(
-        &self,
-        name_prefix: &str,
-        rows: &[f32],
-        in_dim: usize,
-        out_dim: usize,
-    ) -> MR<Array> {
-        let weight = self.w.f32_tensor(&format!("{name_prefix}.weight"))?;
-        let weight_t = err(Array::from_f32(&self.device, out_dim, in_dim, &weight))?;
-        let bias = if self.w.has(&format!("{name_prefix}.bias")) {
-            Some(self.w.f32_tensor(&format!("{name_prefix}.bias"))?)
-        } else {
-            None
-        };
-        let n = rows.len() / in_dim;
-        let x = err(Array::from_f32(&self.device, n, in_dim, rows))?;
-        let y = err(x.linear(&weight_t))?;
-        match bias {
-            Some(b) => {
-                let bt = err(Array::from_f32(&self.device, 1, out_dim, &b))?;
-                err(y.add(&bt))
-            }
-            None => Ok(y),
-        }
+    fn lin(x: &Array, w: &Array, b: &Array) -> MR<Array> {
+        let y = err(x.linear(w))?;
+        err(y.add(b))
     }
 
     pub fn forward(
@@ -430,61 +481,47 @@ impl DitMetal {
         lyric: &[f32],
     ) -> MR<Vec<f32>> {
         let w = &self.w;
+        let cond = &self.cond;
         let hidden = self.cfg.tower_hidden_size;
         let frames = music_codes.len();
         let prompt_len = prompt.len() / self.cfg.text_hidden_size;
         let lyric_len = lyric.len() / self.cfg.text_hidden_size;
 
-        let target_emb = self.linear_host("model.target_proj", value, 128, hidden)?;
-        let src_emb = self.linear_host("model.src_proj", source, 128, hidden)?;
-        let mask_table = w.f32_tensor("model.embeddings.mask_embed.weight")?;
-        let time_table = w.f32_tensor("model.embeddings.time_embed.weight")?;
-        let time_rows = time_table.len() / hidden;
-        let mut audio4_host = vec![0.0f32; frames * 4 * hidden];
-        let trows = err(target_emb.to_f32())?;
-        let srows = err(src_emb.to_f32())?;
+        let value_t = err(Array::from_f32(&self.device, frames, 128, value))?;
+        let target_emb = Self::lin(&value_t, &cond.target_w, &cond.target_b)?;
+        let source_t = err(Array::from_f32(&self.device, frames, 128, source))?;
+        let src_emb = Self::lin(&source_t, &cond.src_w, &cond.src_b)?;
+
+        let time_rows = cond.time_table.len() / hidden;
+        let mut mask_host = vec![0.0f32; frames * hidden];
+        let mut time_host = vec![0.0f32; frames * hidden];
         for i in 0..frames {
-            let base = i * 4 * hidden;
-            audio4_host[base..base + hidden].copy_from_slice(&trows[i * hidden..(i + 1) * hidden]);
-            audio4_host[base + hidden..base + 2 * hidden]
-                .copy_from_slice(&srows[i * hidden..(i + 1) * hidden]);
             let m = chunk_mask[i] as usize;
-            audio4_host[base + 2 * hidden..base + 3 * hidden]
-                .copy_from_slice(&mask_table[m * hidden..(m + 1) * hidden]);
+            mask_host[i * hidden..(i + 1) * hidden]
+                .copy_from_slice(&cond.mask_table[m * hidden..(m + 1) * hidden]);
             let tidx = if i % 5 == 0 {
                 ((i / 5 + 1).min(time_rows - 1)) * hidden
             } else {
                 0
             };
-            audio4_host[base + 3 * hidden..base + 4 * hidden]
-                .copy_from_slice(&time_table[tidx..tidx + hidden]);
+            time_host[i * hidden..(i + 1) * hidden]
+                .copy_from_slice(&cond.time_table[tidx..tidx + hidden]);
         }
-        let audio4 = err(Array::from_f32(&self.device, frames, 4 * hidden, &audio4_host))?;
-        let proj_in_w = w.f32_tensor("model.proj_in.weight")?;
-        let proj_in_t = err(Array::from_f32(&self.device, hidden, 4 * hidden, &proj_in_w))?;
-        let proj_in_b = w.f32_tensor("model.proj_in.bias")?;
-        let proj_in_bt = err(Array::from_f32(&self.device, 1, hidden, &proj_in_b))?;
-        let mut audio_h = err(audio4.linear(&proj_in_t))?;
-        audio_h = err(audio_h.add(&proj_in_bt))?;
+        let mask_t = err(Array::from_f32(&self.device, frames, hidden, &mask_host))?;
+        let time_emb_t = err(Array::from_f32(&self.device, frames, hidden, &time_host))?;
+        let audio4 = err(Array::concat(&[target_emb, src_emb, mask_t, time_emb_t], true))?;
+        let mut audio_h = Self::lin(&audio4, &cond.proj_in_w, &cond.proj_in_b)?;
 
-        // Music token embedding + projection, added to audio rows.
-        let music_embed = w.f32_tensor("model.embeddings.ace_music_token_embed.weight")?;
-        let music_width = music_embed.len() / 32768;
-        let mut music_host = Vec::with_capacity(frames * music_width);
-        for &code in music_codes {
-            let c = code as usize;
-            music_host.extend_from_slice(&music_embed[c * music_width..(c + 1) * music_width]);
-        }
-        let music_t = err(Array::from_f32(&self.device, frames, music_width, &music_host))?;
-        let music_proj_w = w.f32_tensor("model.embeddings.ace_music_token_proj.weight")?;
-        let music_proj_t = err(Array::from_f32(&self.device, hidden, music_width, &music_proj_w))?;
-        let music_h = err(music_t.linear(&music_proj_t))?;
+        // Music token embedding (GPU gather) + projection.
+        let code_idx: Vec<u32> = music_codes.iter().map(|&c| c as u32).collect();
+        let music_t = err(cond.music_embed.gather_rows(&code_idx))?;
+        let music_h = err(music_t.linear(&cond.music_proj_w))?;
         audio_h = err(audio_h.add(&music_h))?;
 
-        let prompt_h = self.linear_host("model.prompt_proj", prompt, self.cfg.text_hidden_size, hidden)?;
-        let lyric_h = self.linear_host("model.lyric_proj", lyric, self.cfg.text_hidden_size, hidden)?;
-        let vocal = w.f32_tensor("model.vocal_ref_encoder.null_token")?;
-        let vocal_t = err(Array::from_f32(&self.device, 1, hidden, &vocal[..hidden]))?;
+        let prompt_t = err(Array::from_f32(&self.device, prompt_len, self.cfg.text_hidden_size, prompt))?;
+        let prompt_h = Self::lin(&prompt_t, &cond.prompt_w, &cond.prompt_b)?;
+        let lyric_t = err(Array::from_f32(&self.device, lyric_len, self.cfg.text_hidden_size, lyric))?;
+        let lyric_h = Self::lin(&lyric_t, &cond.lyric_w, &cond.lyric_b)?;
         // t_embed on host (tiny).
         let t_freq = timestep_embedding(time, 256);
         let t0 = matvec(&w.f32_tensor("model.t_embed.mlp.0.weight")?, &t_freq);
@@ -503,7 +540,7 @@ impl DitMetal {
 
         let audio_start = prompt_len + lyric_len + 2;
         let packed = err(Array::concat(
-            &[prompt_h, lyric_h, vocal_t, time_t, audio_h],
+            &[prompt_h, lyric_h, cond.vocal.clone(), time_t, audio_h],
             false,
         ))?;
         let total = audio_start + frames;
@@ -511,40 +548,8 @@ impl DitMetal {
             .tower
             .forward(&self.device, &packed, total, true, Some(audio_start))?;
         let audio_rows = err(out.slice(audio_start, frames, 0, hidden))?;
-
-        // Depatch: F.linear(x, proj_out.weight[:,:,0].T) — upload transposed.
-        let pw = w.f32_tensor("model.proj_out.weight")?; // [in][out] flattened
-        let mut pw_t = vec![0.0f32; pw.len()];
-        for i in 0..hidden {
-            for o in 0..hidden {
-                pw_t[o * hidden + i] = pw[i * hidden + o];
-            }
-        }
-        let pw_t_arr = err(Array::from_f32(&self.device, hidden, hidden, &pw_t))?;
-        let depatch0 = err(audio_rows.linear(&pw_t_arr))?;
-        let pb = w.f32_tensor("model.proj_out.bias")?;
-        let pb_t = err(Array::from_f32(&self.device, 1, hidden, &pb))?;
-        let depatch = err(depatch0.add(&pb_t))?;
-        let flow = self.linear_host_on_array("model.flow_head", &depatch, hidden)?;
+        let depatch = Self::lin(&audio_rows, &cond.proj_out_t, &cond.proj_out_b)?;
+        let flow = Self::lin(&depatch, &cond.flow_w, &cond.flow_b)?;
         err(flow.to_f32())
-    }
-
-    fn linear_host_on_array(
-        &self,
-        name_prefix: &str,
-        x: &Array,
-        in_dim: usize,
-    ) -> MR<Array> {
-        let weight = self.w.f32_tensor(&format!("{name_prefix}.weight"))?;
-        let out_dim = weight.len() / in_dim;
-        let wt = err(Array::from_f32(&self.device, out_dim, in_dim, &weight))?;
-        let y = err(x.linear(&wt))?;
-        if self.w.has(&format!("{name_prefix}.bias")) {
-            let b = self.w.f32_tensor(&format!("{name_prefix}.bias"))?;
-            let bt = err(Array::from_f32(&self.device, 1, out_dim, &b))?;
-            err(y.add(&bt))
-        } else {
-            Ok(y)
-        }
     }
 }

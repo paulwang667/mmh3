@@ -128,6 +128,7 @@ fn main() {
     eprintln!("prompt tokens: {}", prompt_ids.len());
 
     let device = Device::shared().unwrap();
+    let lm_t = std::time::Instant::now();
     // --- LM stage (resident, then dropped) ---
     let codes: Vec<u64> = {
         let mut lm = LmMetal::open(
@@ -214,6 +215,8 @@ fn main() {
         // lm dropped here: device buffers released before DiT upload.
     };
 
+    eprintln!("LM stage: {:.1}s", lm_t.elapsed().as_secs_f32());
+    let dit_t = std::time::Instant::now();
     // --- DiT stage (Metal) ---
     let dit_cfg = DitConfig::parse(&read_json(&root.join("dit/config.json")).unwrap()).unwrap();
     let dit_tok = load_hf_tokenizer(&root.join("dit/tokenizer/tokenizer.json")).unwrap();
@@ -271,6 +274,8 @@ fn main() {
         latent
     };
 
+    eprintln!("DiT stage: {:.1}s", dit_t.elapsed().as_secs_f32());
+    let dec_t = std::time::Instant::now();
     // --- Decode stage (Metal spec decoder; DiT already dropped) ---
     let dec_cfg =
         DecoderConfig::parse(&read_json(&root.join("decoder/config.json")).unwrap()).unwrap();
@@ -289,6 +294,7 @@ fn main() {
         wav.len() / 2,
         wav.iter().fold(0.0f32, |m, v| m.max(v.abs()))
     );
+    eprintln!("Decode stage: {:.1}s", dec_t.elapsed().as_secs_f32());
     write_wav_pcm16(&out_path, &wav, 48000, 2);
     eprintln!("wrote {out_path}");
 }
