@@ -7,3 +7,8 @@ __pycache__/
 /out*.mp4
 /out*.png
 /prompt-*.txt
+
+# ACE Music engine workspace (weights/output/cache stay local on external disk)
+/ace-music/models/
+/ace-music/songs/
+/ace-music/.hf-cache/
