@@ -2225,3 +2225,115 @@ kernel void sigmoid_dot_scale(device const float *a [[buffer(0)]],
         yr[j] = br[j] * scale;
     }
 }
+
+// ---- ACE spectral decoder kernels (FP32, channel-plane layout) ----
+// Activations are [C][H][W] flattened; weights use the ACE bundle
+// layout [out][kh][kw][in]. p[0] is always the element count.
+
+kernel void spec_conv2d(device const float *x, device const float *w, device const float *bias,
+                        device float *y, constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint cin = p[1], H = p[2], W = p[3], cout = p[4], Hout = p[5], Wout = p[6];
+    const uint kh = p[7], kw = p[8];
+    const int ph = (int)p[9], pw = (int)p[10];
+    const uint o = i / (Hout * Wout);
+    const uint rem = i % (Hout * Wout);
+    const uint oy = rem / Wout, ox = rem % Wout;
+    float acc = bias[o];
+    for (uint dy = 0; dy < kh; dy++) {
+        const int iy = (int)oy + (int)dy - ph;
+        if (iy < 0 || iy >= (int)H)
+            continue;
+        for (uint dx = 0; dx < kw; dx++) {
+            const int ix = (int)ox + (int)dx - pw;
+            if (ix < 0 || ix >= (int)W)
+                continue;
+            const uint wbase = ((o * kh + dy) * kw + dx) * cin;
+            const uint xbase = (uint)iy * W + (uint)ix;
+            for (uint ic = 0; ic < cin; ic++) {
+                acc += w[wbase + ic] * x[ic * H * W + xbase];
+            }
+        }
+    }
+    y[i] = acc;
+}
+
+// Gather-form transposed conv: each output element reverse-maps to
+// the contributing input taps (deterministic, no atomics).
+kernel void spec_conv_transpose2d(device const float *x, device const float *w, device const float *bias,
+                                  device float *y, constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint cin = p[1], H = p[2], W = p[3], cout = p[4], Hout = p[5], Wout = p[6];
+    const uint kh = p[7], kw = p[8];
+    const int sh = (int)p[11], sw = (int)p[12];
+    const int ph = (int)p[9], pw = (int)p[10];
+    const uint o = i / (Hout * Wout);
+    const uint rem = i % (Hout * Wout);
+    const uint oy = rem / Wout, ox = rem % Wout;
+    float acc = bias[o];
+    for (uint dy = 0; dy < kh; dy++) {
+        const int numy = (int)oy + ph - (int)dy;
+        if (numy < 0 || numy % sh != 0)
+            continue;
+        const uint iy = (uint)(numy / sh);
+        if (iy >= H)
+            continue;
+        for (uint dx = 0; dx < kw; dx++) {
+            const int numx = (int)ox + pw - (int)dx;
+            if (numx < 0 || numx % sw != 0)
+                continue;
+            const uint ix = (uint)(numx / sw);
+            if (ix >= W)
+                continue;
+            const uint wbase = ((o * kh + dy) * kw + dx) * cin;
+            const uint xbase = iy * W + ix;
+            for (uint ic = 0; ic < cin; ic++) {
+                acc += w[wbase + ic] * x[ic * H * W + xbase];
+            }
+        }
+    }
+    y[i] = acc;
+}
+
+// SnakeBeta elementwise: y = v + sin^2(alpha*v) * inv_beta.
+// axis 0: parameter index = i % cols (per frequency bin);
+// axis 1: parameter index = i / cols (per channel).
+kernel void spec_snake_beta(device const float *x, device const float *alpha,
+                            device const float *inv_beta, device float *y,
+                            constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint cols = p[2];
+    const uint idx = p[3] == 0 ? (i % cols) : (i / cols);
+    const float v = x[i];
+    const float s = sin(alpha[idx] * v);
+    y[i] = v + s * s * inv_beta[idx];
+}
+
+// Nearest-neighbour upsample by integer factors (sy, sx).
+kernel void spec_upsample_nearest(device const float *x, device float *y,
+                                  constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint H = p[2], W = p[3], sy = p[4], sx = p[5], Wout = p[7];
+    const uint Hout = p[6];
+    const uint o = i / (Hout * Wout);
+    const uint rem = i % (Hout * Wout);
+    const uint iy = (rem / Wout) / sy;
+    const uint ix = (rem % Wout) / sx;
+    y[i] = x[o * H * W + iy * W + ix];
+}
+
+// Bottleneck split: in [8*c8][T] -> out [c8][T][8] (freq last).
+kernel void spec_split_freq(device const float *x, device float *y,
+                            constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint T = p[2];
+    const uint f = i % 8;
+    const uint t = (i / 8) % T;
+    const uint c = i / (8 * T);
+    y[i] = x[(c * 8 + f) * T + t];
+}

@@ -864,6 +864,161 @@ impl Array {
         Ok(out)
     }
 
+    /// Conv2d over a channel-plane activation `self` `[cin*h, w]`
+    /// (flat [C][H][W]), weight `[cout][kh][kw][cin]` flattened to
+    /// `[cout, kh*kw*cin]`, bias `[cout]`. Zero padding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        cin: usize,
+        h: usize,
+        w: usize,
+        cout: usize,
+        kh: usize,
+        kw: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Result<Self> {
+        if self.rows != cin * h
+            || self.cols != w
+            || weight.len() != cout * kh * kw * cin
+            || bias.len() != cout
+            || kh > h + 2 * pad_h
+            || kw > w + 2 * pad_w
+        {
+            return Err(Error::new("conv2d shape mismatch".into()));
+        }
+        let out_h = h + 2 * pad_h + 1 - kh;
+        let out_w = w + 2 * pad_w + 1 - kw;
+        let out = Self::empty(self.device(), cout * out_h, out_w)?;
+        self.device().run(
+            "spec_conv2d",
+            &[&self.buffer, &weight.buffer, &bias.buffer, &out.buffer],
+            &[
+                out.len() as u32, cin as u32, h as u32, w as u32, cout as u32,
+                out_h as u32, out_w as u32, kh as u32, kw as u32, pad_h as u32, pad_w as u32,
+            ],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Transposed Conv2d (gather form) over a channel-plane activation
+    /// `[cin*h, w]`; weight `[cout][kh][kw][cin]` flattened. Output
+    /// size `(h-1)*sh + kh - 2*pad_h` by `(w-1)*sw + kw - 2*pad_w`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose2d(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        cin: usize,
+        h: usize,
+        w: usize,
+        cout: usize,
+        kh: usize,
+        kw: usize,
+        stride_h: usize,
+        stride_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Result<Self> {
+        if self.rows != cin * h
+            || self.cols != w
+            || weight.len() != cout * kh * kw * cin
+            || bias.len() != cout
+            || h == 0
+            || w == 0
+        {
+            return Err(Error::new("conv_transpose2d shape mismatch".into()));
+        }
+        let out_h = (h - 1) * stride_h + kh;
+        let out_w = (w - 1) * stride_w + kw;
+        if out_h <= 2 * pad_h || out_w <= 2 * pad_w {
+            return Err(Error::new("conv_transpose2d output size".into()));
+        }
+        let out_h = out_h - 2 * pad_h;
+        let out_w = out_w - 2 * pad_w;
+        let out = Self::empty(self.device(), cout * out_h, out_w)?;
+        self.device().run(
+            "spec_conv_transpose2d",
+            &[&self.buffer, &weight.buffer, &bias.buffer, &out.buffer],
+            &[
+                out.len() as u32, cin as u32, h as u32, w as u32, cout as u32,
+                out_h as u32, out_w as u32, kh as u32, kw as u32, pad_h as u32, pad_w as u32,
+                stride_h as u32, stride_w as u32,
+            ],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// SnakeBeta `v + sin^2(alpha*v) * inv_beta`, elementwise.
+    /// `axis == 0`: parameters indexed by column (per frequency bin);
+    /// `axis == 1`: by row (per channel). Parameters are used as
+    /// stored (already folded; no exp applied).
+    pub fn snake_beta(&self, alpha: &Self, inv_beta: &Self, axis: u32) -> Result<Self> {
+        let want = match axis {
+            0 => self.cols,
+            1 => self.rows,
+            _ => return Err(Error::new("snake_beta axis must be 0 or 1".into())),
+        };
+        if alpha.len() != want || inv_beta.len() != want {
+            return Err(Error::new("snake_beta parameter shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), self.rows, self.cols)?;
+        self.device().run(
+            "spec_snake_beta",
+            &[&self.buffer, &alpha.buffer, &inv_beta.buffer, &out.buffer],
+            &[self.len() as u32, self.rows as u32, self.cols as u32, axis],
+            self.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Nearest-neighbour upsample of a channel-plane activation
+    /// `[cin*h, w]` by integer factors.
+    pub fn upsample_nearest(&self, cin: usize, h: usize, w: usize, sy: usize, sx: usize) -> Result<Self> {
+        if self.rows != cin * h || self.cols != w {
+            return Err(Error::new("upsample_nearest shape mismatch".into()));
+        }
+        let out_h = h * sy;
+        let out_w = w * sx;
+        let out = Self::empty(self.device(), cin * out_h, out_w)?;
+        self.device().run(
+            "spec_upsample_nearest",
+            &[&self.buffer, &out.buffer],
+            &[
+                out.len() as u32, cin as u32, h as u32, w as u32,
+                sy as u32, sx as u32, out_h as u32, out_w as u32,
+            ],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Bottleneck split `[8*c8, t]` -> `[c8*t, 8]`:
+    /// `out[c][t][f] = in[c*8 + f][t]`.
+    pub fn split_freq(&self, c8: usize, t: usize) -> Result<Self> {
+        if self.rows != 8 * c8 || self.cols != t {
+            return Err(Error::new("split_freq shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), c8 * t, 8)?;
+        self.device().run(
+            "spec_split_freq",
+            &[&self.buffer, &out.buffer],
+            &[out.len() as u32, c8 as u32, t as u32],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
     /// Expand post-conv `[q | k | v]` (single token row) to per-value-head
     /// q/k/v with head repeat + l2norm (q pre-scaled by 1/sqrt(head_k)).
     /// Returns `(q, k, v)` shaped `[value_heads, head_k]`, `[value_heads,

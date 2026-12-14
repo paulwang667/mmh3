@@ -481,8 +481,8 @@ impl SpecDecoder {
         let frames = latent.len() / 128;
         let (left, right) = self.network(latent)?;
         let original = frames * self.samples_per_latent;
-        let lw = istft_channel(&left, original);
-        let rw = istft_channel(&right, original);
+        let lw = istft_channel_flat(&left.data, left.h, left.wdt, original);
+        let rw = istft_channel_flat(&right.data, right.h, right.wdt, original);
         let mut out = Vec::with_capacity(original * 2);
         for i in 0..original {
             out.push(lw[i]);
@@ -572,12 +572,16 @@ fn fft4096(input: &[(f64, f64)], inverse: bool) -> Vec<(f64, f64)> {
     a
 }
 
-/// One ear spectrum [2][time][freq=2048] (real, imag) -> samples.
-fn istft_channel(spec: &Tensor3, original_length: usize) -> Vec<f32> {
+/// One ear spectrum [2][time][freq=2048] (real plane, then imag
+/// plane, flattened) -> samples. Shared by the CPU and Metal decoders.
+pub(crate) fn istft_channel_flat(
+    data: &[f32],
+    frames: usize,
+    bins: usize,
+    original_length: usize,
+) -> Vec<f32> {
     let n_fft = 4096usize;
     let hop = 480usize;
-    let frames = spec.h; // time frames
-    let bins = spec.wdt; // 2048 (Nyquist appended as zero below)
     let window: Vec<f64> = (0..n_fft)
         .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / n_fft as f64).cos())
         .collect();
@@ -588,8 +592,8 @@ fn istft_channel(spec: &Tensor3, original_length: usize) -> Vec<f32> {
         let mut spectrum = vec![(0.0f64, 0.0f64); n_fft];
         for f in 0..bins {
             spectrum[f] = (
-                spec.data[spec.idx(0, t, f)] as f64,
-                spec.data[spec.idx(1, t, f)] as f64,
+                data[t * bins + f] as f64,
+                data[frames * bins + t * bins + f] as f64,
             );
         }
         for f in 1..n_fft / 2 {
