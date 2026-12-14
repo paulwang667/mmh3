@@ -6,5 +6,8 @@
 //! `ace-music/IMPLEMENTATION_PLAN.md`.
 
 pub mod config;
+pub mod cpu_ops;
 pub mod lm;
+pub mod lm_cpu;
+pub mod lm_weights;
 pub mod probe;
