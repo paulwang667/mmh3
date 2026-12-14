@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod cpu_ops;
+pub mod decoder_cpu;
 pub mod dit_cpu;
 pub mod generate;
 pub mod lm;
