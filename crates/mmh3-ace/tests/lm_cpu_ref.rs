@@ -14,7 +14,8 @@ fn lm_path() -> PathBuf {
 #[test]
 fn rms_norm_scales_to_unit_rms_before_weight() {
     let x = vec![1.0, 2.0, 3.0, 4.0];
-    let w = vec![1.0; 4];
+    // Stored offset-form weights: 0 -> effective gain 1 (identity RMSNorm).
+    let w = vec![0.0; 4];
     let y = rms_norm(&x, &w, 1e-6);
     let mean_sq = y.iter().map(|v| v * v).sum::<f32>() / 4.0;
     assert!((mean_sq - 1.0).abs() < 1e-5);
