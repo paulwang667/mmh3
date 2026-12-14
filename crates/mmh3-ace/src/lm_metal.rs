@@ -228,13 +228,6 @@ impl ResidentFullLayer {
         physical: usize,
     ) -> MR<Self> {
         let p = LmWeights::layer_prefix(physical);
-        let up = |name: &str, rows: usize, cols: usize| -> MR<Array> {
-            let data = weights.f32_tensor(name)?;
-            if data.len() != rows * cols {
-                return Err(format!("{name}: {} elements, expected {rows}x{cols}", data.len()));
-            }
-            err(Array::from_f32(device, rows, cols, &data))
-        };
         let up_folded = |name: &str, cols: usize| -> MR<Array> {
             let data: Vec<f32> = weights
                 .f32_tensor(name)?
