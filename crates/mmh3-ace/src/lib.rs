@@ -1,0 +1,9 @@
+//! ACE Music v1 Flash inference on the mmh3 base (Metal backend, no MLX).
+//!
+//! P0 scope: configuration mirroring the ACE weight package and safetensors
+//! header probing through `mmh3_core`'s mmap loader. Model forward passes
+//! (looped LM, DiT, ISTFT decoder) land in later phases; see
+//! `ace-music/IMPLEMENTATION_PLAN.md`.
+
+pub mod config;
+pub mod probe;

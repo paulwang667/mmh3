@@ -538,6 +538,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmh3-ace"
+version = "0.1.0"
+dependencies = [
+ "mmh3-core",
+]
+
+[[package]]
 name = "mmh3-core"
 version = "0.1.0"
 
