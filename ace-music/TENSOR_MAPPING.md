@@ -10,7 +10,9 @@
 - 线性层：linear_conv_kernel_dim=4，num_key/value_heads=16，key/value head_dim=128，mamba_ssm_dtype=float32（门控线性注意力状态为 FP32）。
 - 全注意力：8 heads / 2 KV heads，head_dim=256，partial_rotary_factor=0.25，rope_theta=1e7，attn_output_gate=true。
 - **音乐 token**：BPE 词表 248044（max id 248043）；added tokens 共 32801 个，id 248044..280844；其中 `<|0|>`..`<|32767|>` 占 **248077..280844**（32768 个），与 drafter 的 mask_token_id=248077 一致。
-- `model.safetensors` ⏳ 下载中（xet 签名过期后改经典 HTTP 续传）；到齐后补：语言层键名（linear/full 两类参数）、embedding 行数核对是否为 280845、是否含 vision tower 权重（config 有 vision_config，音乐用途预计未用）。
+- `model.safetensors`：**320 张量、BF16、约 1.948B 参数**，全部以 `model.language_model.` 为前缀；**无 vision tower 权重**（config 含 vision_config 但权重已裁剪，纯文本路径确认）。`embed_tokens` [280845,2048]（tie）。
+- 线性层键（每层 14 张量）：`input_layernorm`、`post_attention_layernorm`、mlp×3（gate/up [6144,2048]、down [2048,6144]）、`linear_attn.{A_log[16], dt_bias[16], in_proj_a[16,2048], in_proj_b[16,2048], in_proj_qkv[6144,2048], in_proj_z[2048,2048], conv1d[6144,1,4], norm[128], out_proj[2048,2048]}` ——即标准 GatedDeltaNet 分解（16 heads × head_dim 128，qkv 合并投影，z 为门控值投影，depthwise conv k=4）。与 mmh3-moe 的 GatedDeltaNet 实现同族，P1 可直接适配。
+- 全注意力层（每层 11 张量）：`self_attn.{q_proj[4096,2048], k_proj[512,2048], v_proj[512,2048], o_proj[2048,2048], q_norm[256], k_norm[256]}` + mlp×3 + 双 norm。注 q_proj 输出 4096=2×(8 heads×256)：含 attn_output_gate 的门分支，与官方 Qwen3.5 gated attention 一致，拆分约定需在 P1 核对。
 
 ### Loop 权重 `lm/loop/`
 
@@ -18,12 +20,16 @@
 - `weights.safetensors`（BF16，3 张量）：`projection.weight` [2048,2048]、`dt_bias` [2048]、`log_a` [2048]。
 - 待确认：orthoinj 的精确数学（正交注入形式）——P1 需对照官方实现/looped 论文逐式复刻，并以同种子 logits 对拍。
 
-## 2. DiT `dit/` ⏳ 权重下载中
+## 2. DiT `dit/` ✅ 已探查
 
-- `config.json`：patch_size=1；tower hidden 2048、24 层、intermediate 6144、8 heads/2 KV、head_dim 256、线性注意力同 LM 参数（16×128、conv 4）——即与 LM 同构的 hybrid tower。
-- text_tower：独立 Qwen3.5 文本塔，hidden 1024、vocab 248320、24 层 hybrid（自带 layer_types）。
-- sampler：num_steps=**50**、cfg_scale=1.0、guidance_mode=`apg`（momentum -0.75、eta 0、norm_threshold 2.5）、shift=1.0、cfg_interval 全程。
-- 待权重头确认：tower 是否内嵌 text_tower 权重、条件注入接口（时间步/文本 token 如何进入 tower）、gated delta 层键名。
+- `weights.safetensors`：**1003 张量、BF16、约 2.937B 参数**。config 同前：patch_size=1；sampler num_steps=**50**、cfg_scale=1.0、guidance=`apg`（momentum -0.75、eta 0、norm_threshold 2.5）、shift=1.0。
+- 组成（张量数为前缀计数）：
+  - `model.transformer` 336：主 tower，24 层 hidden 2048 hybrid（linear/full 键名与 LM 同构：`linear_attn.*` / `self_attn.*`，含 q_proj [4096,2048] 门控双倍）。
+  - `prompt_encoder.transformer` 318 + `lyrics_encoder.transformer` 318：两个独立文本塔，各 24 层 hidden 1024、intermediate 3584（18×14 线性层 + 6×11 全注意力层 = 318 ✓ 与 LM 同构）；各自 `embed_tokens` [248320,1024] + `norm`。
+  - `model.embeddings` 4：`mask_embed` [2,2048]、`ace_music_token_proj` **[2048,512]**（512 维音乐 token 嵌入→tower hidden）、`time_embed` [4096,2048]（时间步嵌入表）。
+  - 投影头各 2（weight+bias）：`proj_in`、`proj_out`、`prompt_proj`、`lyric_proj`、`src_proj`、`target_proj`；`flow_head` 2；`final_norm`；`model.t_embed` 4。
+  - CFG 相关：`prompt_null_emb`、`lyrics_null_emb` 各 1（空提示嵌入）；`silence_latents` 1；`vocal_ref_encoder` 1（翻唱参考声线通道，P3 后评估）。
+- 接口要点（P2）：文本走双编码器（prompt/lyrics 分离），音乐 token 经 512→2048 投影注入，timestep 经 time_embed + t_embed MLP；src/target 双投影为 flow matching 条件结构。
 
 ## 3. 音频解码器 `decoder/` ✅ 已探查
 

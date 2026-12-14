@@ -98,4 +98,39 @@ fn probes_completed_weight_files() {
         let fc = tensors.iter().find(|t| t.name == "fc.weight").unwrap();
         assert_eq!(fc.shape, vec![2048, 10240]);
     }
+
+    let lm_weights = root.join("lm/model.safetensors");
+    if present(&lm_weights) {
+        let tensors = probe::probe(&lm_weights).unwrap();
+        assert_eq!(tensors.len(), 320);
+        assert!(tensors.iter().all(|t| t.name.starts_with("model.language_model.")));
+        let embed = tensors
+            .iter()
+            .find(|t| t.name == "model.language_model.embed_tokens.weight")
+            .unwrap();
+        assert_eq!(embed.shape, vec![280845, 2048]);
+        let linear = tensors
+            .iter()
+            .find(|t| t.name == "model.language_model.layers.0.linear_attn.in_proj_qkv.weight")
+            .unwrap();
+        assert_eq!(linear.shape, vec![6144, 2048]);
+        let full_q = tensors
+            .iter()
+            .find(|t| t.name == "model.language_model.layers.3.self_attn.q_proj.weight")
+            .unwrap();
+        assert_eq!(full_q.shape, vec![4096, 2048]);
+    }
+
+    let dit_weights = root.join("dit/weights.safetensors");
+    if present(&dit_weights) {
+        let tensors = probe::probe(&dit_weights).unwrap();
+        assert_eq!(tensors.len(), 1003);
+        let music_proj = tensors
+            .iter()
+            .find(|t| t.name == "model.embeddings.ace_music_token_proj.weight")
+            .unwrap();
+        assert_eq!(music_proj.shape, vec![2048, 512]);
+        assert!(tensors.iter().any(|t| t.name == "prompt_null_emb"));
+        assert!(tensors.iter().any(|t| t.name == "silence_latents"));
+    }
 }
