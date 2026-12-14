@@ -7,8 +7,10 @@
 
 pub mod config;
 pub mod cpu_ops;
+pub mod dit_cpu;
 pub mod generate;
 pub mod lm;
 pub mod lm_cpu;
 pub mod lm_weights;
 pub mod probe;
+pub mod weights;
