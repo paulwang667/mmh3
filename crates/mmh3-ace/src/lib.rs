@@ -12,6 +12,7 @@ pub mod dit_cpu;
 pub mod generate;
 pub mod lm;
 pub mod lm_cpu;
+pub mod text;
 pub mod lm_weights;
 pub mod probe;
 pub mod weights;

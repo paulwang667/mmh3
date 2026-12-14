@@ -214,6 +214,9 @@ pub struct Generator {
     pub boundary: LoopBoundary,
     pub table: InitialStateTable,
     bounds: (u64, u64, u64, u64),
+    /// Next sequence position to forward (session-persistent across
+    /// stages: prefill of stage N+1 continues where stage N stopped).
+    pub position: usize,
 }
 
 impl Generator {
@@ -228,10 +231,12 @@ impl Generator {
             boundary,
             table,
             bounds: cfg.stage_bounds(),
+            position: 0,
         }
     }
 
-    /// Prefills `prompt`, then generates up to `max_new` tokens in
+    /// Prefills `prompt` (continuation tokens at the session's
+    /// current position), then generates up to `max_new` tokens in
     /// `stage`. `history` seeds the penalty window (stage tokens
     /// generated in an earlier session segment); returns the new
     /// tokens (stop token included when hit).
@@ -247,13 +252,14 @@ impl Generator {
         seed: u64,
     ) -> Result<Vec<u64>, String> {
         let mut rng = Rng::new(seed);
-        let mut position = 0usize;
+        let mut position = self.position;
         let mut hidden = None;
         for &token in prompt {
             hidden = Some(self.model.forward_hidden(position, token, &mut self.boundary, &self.table)?);
             position += 1;
         }
-        let mut hidden = hidden.ok_or("empty prompt")?;
+        let mut hidden = hidden.ok_or("empty prompt at fresh session")?;
+        self.position = position;
         let mut generated: Vec<u64> = Vec::new();
         let mut penalty_history: Vec<u64> = history.to_vec();
         for _ in 0..max_new {
@@ -270,6 +276,7 @@ impl Generator {
             }
             hidden = self.model.forward_hidden(position, token, &mut self.boundary, &self.table)?;
             position += 1;
+            self.position = position;
         }
         Ok(generated)
     }
