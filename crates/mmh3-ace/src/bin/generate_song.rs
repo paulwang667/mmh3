@@ -1,0 +1,233 @@
+//! Formal song generation: staged LM (sampling defaults, natural
+//! stops) -> windowed DiT rendering -> Metal spectral decode ->
+//! 48 kHz stereo WAV. The rendered latent is checkpointed next to
+//! the output (`<out>.latent.bin`) and can be re-decoded alone with
+//! `--latent-in`.
+//!
+//! Usage: generate_song --models-root ace-music/models --out song.wav
+//!   --caption "..." --lyrics "..." [--duration 30] [--no-abc]
+//!   [--bpm 120] [--keyscale "C major"] [--timesignature "4/4"]
+//!   [--seed 42] [--nfe 16] [--latent-in file] [--latent-out file]
+
+use mmh3_ace::config::{read_json, DecoderConfig, DitConfig, LmTextConfig, LoopConfig};
+use mmh3_ace::decoder_metal::SpecDecoderMetal;
+use mmh3_ace::dit_metal::DitMetal;
+use mmh3_ace::engine::{generate_tokens, render_windows, SongOptions};
+use mmh3_ace::lm_metal::LmMetal;
+use mmh3_ace::text::{format_condition_texts, load_hf_tokenizer};
+use mmh3_ace::weights::WeightFile;
+use mmh3_metal::Device;
+use std::io::Write;
+use std::path::PathBuf;
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn write_wav_pcm16(path: &str, interleaved: &[f32], sample_rate: u32, channels: u16) {
+    let mut out = Vec::new();
+    let data_len = (interleaved.len() * 2) as u32;
+    let byte_rate = sample_rate * channels as u32 * 2;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for v in interleaved {
+        let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut f = std::fs::File::create(path).unwrap();
+    f.write_all(&out).unwrap();
+}
+
+fn write_f32_bin(path: &str, data: &[f32]) {
+    let mut out = Vec::with_capacity(data.len() * 4);
+    for v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+fn read_f32_bin(path: &str) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap();
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
+    const KNOWN: [&str; 12] = [
+        "en", "zh", "yue", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar",
+    ];
+    if let Some(l) = planned {
+        let l = l.trim().to_lowercase();
+        if KNOWN.contains(&l.as_str()) {
+            return l;
+        }
+    }
+    if lyrics.chars().any(|c| c.is_alphabetic()) {
+        "en".to_owned()
+    } else {
+        "zxx".to_owned()
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let root = PathBuf::from(
+        arg_value(&args, "--models-root").unwrap_or_else(|| "ace-music/models".to_owned()),
+    );
+    let out_path =
+        arg_value(&args, "--out").unwrap_or_else(|| "ace-music/songs/song.wav".to_owned());
+    let opts = SongOptions {
+        caption: arg_value(&args, "--caption").unwrap_or_else(|| "test caption solo piano".to_owned()),
+        lyrics: arg_value(&args, "--lyrics").unwrap_or_else(|| "la la la".to_owned()),
+        duration: arg_value(&args, "--duration").and_then(|v| v.parse().ok()),
+        abc: !args.iter().any(|a| a == "--no-abc"),
+        seed: arg_value(&args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(42),
+        bpm: arg_value(&args, "--bpm"),
+        keyscale: arg_value(&args, "--keyscale"),
+        timesignature: arg_value(&args, "--timesignature"),
+    };
+    let nfe: usize = arg_value(&args, "--nfe").and_then(|v| v.parse().ok()).unwrap_or(16);
+    let latent_in = arg_value(&args, "--latent-in");
+    let latent_out =
+        arg_value(&args, "--latent-out").unwrap_or_else(|| format!("{out_path}.latent.bin"));
+    let device = Device::shared().unwrap();
+
+    let latent: Vec<f32> = if let Some(path) = &latent_in {
+        let latent = read_f32_bin(path);
+        eprintln!("loaded latent {} frames from {path}", latent.len() / 128);
+        latent
+    } else {
+        let lm_cfg =
+            LmTextConfig::parse(&read_json(&root.join("lm/config.json")).unwrap()).unwrap();
+        let loop_cfg =
+            LoopConfig::parse(&read_json(&root.join("lm/loop/config.json")).unwrap()).unwrap();
+        let lm_tok = load_hf_tokenizer(&root.join("lm/tokenizer.json")).unwrap();
+
+        // --- LM stages ---
+        let lm_t = std::time::Instant::now();
+        let tokens = {
+            let mut lm = LmMetal::open(
+                device.clone(),
+                &root.join("lm/model.safetensors"),
+                lm_cfg.clone(),
+                &loop_cfg,
+                loop_cfg.depth,
+            )
+            .unwrap();
+            let bounds = lm_cfg.music_token_range();
+            generate_tokens(&mut lm, &lm_tok, bounds, &opts).unwrap()
+            // lm dropped before DiT upload.
+        };
+        eprintln!(
+            "LM done in {:.1}s: {} music codes; condition duration={}s bpm={:?} key={:?} ts={:?} lang={:?}",
+            lm_t.elapsed().as_secs_f32(),
+            tokens.codes.len(),
+            tokens.condition.duration_seconds,
+            tokens.condition.bpm,
+            tokens.condition.keyscale,
+            tokens.condition.timesignature,
+            tokens.condition.language
+        );
+        eprintln!("plan:\n{}", tokens.plan);
+        if let Some(abc) = &tokens.abc {
+            eprintln!("abc chars: {}", abc.chars().count());
+        }
+
+        // --- DiT conditions + windowed render ---
+        let dit_t = std::time::Instant::now();
+        let dit_cfg = DitConfig::parse(&read_json(&root.join("dit/config.json")).unwrap()).unwrap();
+        let dit_tok = load_hf_tokenizer(&root.join("dit/tokenizer/tokenizer.json")).unwrap();
+        let c = &tokens.condition;
+        let language = dit_language(&c.language, &c.lyrics);
+        let (prompt_text, lyric_text) = format_condition_texts(
+            &c.caption,
+            &c.lyrics,
+            c.bpm.as_deref(),
+            c.timesignature.as_deref(),
+            c.keyscale.as_deref(),
+            c.duration_seconds,
+            &language,
+        );
+        let mut prompt_ids: Vec<u64> =
+            dit_tok.encode(&prompt_text).iter().map(|&i| i as u64).collect();
+        prompt_ids.truncate(512);
+        let mut lyric_ids: Vec<u64> =
+            dit_tok.encode(&lyric_text).iter().map(|&i| i as u64).collect();
+        lyric_ids.truncate(2048);
+        eprintln!(
+            "dit tokens: prompt={} lyric={} lang={language}",
+            prompt_ids.len(),
+            lyric_ids.len()
+        );
+
+        let latent = {
+            let int8 = root.join("dit/weights_int8.safetensors");
+            let dit_path = if int8.is_file() {
+                int8
+            } else {
+                root.join("dit/weights.safetensors")
+            };
+            let dit = DitMetal::open(device.clone(), &dit_path, dit_cfg.clone()).unwrap();
+            let prompt_h = dit.encode_text(0, &prompt_ids).unwrap();
+            let lyric_h = dit.encode_text(1, &lyric_ids).unwrap();
+            let dw = WeightFile::open(&dit_path).unwrap();
+            let silence = dw.f32_tensor("silence_latents").unwrap();
+            render_windows(
+                &dit,
+                &tokens.codes,
+                &silence,
+                &prompt_h,
+                &lyric_h,
+                opts.seed,
+                nfe,
+                dit_cfg.sampler.shift as f32,
+            )
+            .unwrap()
+        };
+        eprintln!(
+            "DiT done in {:.1}s: {} latent frames",
+            dit_t.elapsed().as_secs_f32(),
+            latent.len() / 128
+        );
+        write_f32_bin(&latent_out, &latent);
+        eprintln!("wrote latent checkpoint {latent_out}");
+        latent
+    };
+
+    // --- Decode ---
+    let dec_t = std::time::Instant::now();
+    let dec_cfg =
+        DecoderConfig::parse(&read_json(&root.join("decoder/config.json")).unwrap()).unwrap();
+    let decoder = SpecDecoderMetal::open(
+        device.clone(),
+        &root.join("decoder/weights.safetensors"),
+        dec_cfg.width,
+        dec_cfg.chunk_frames,
+        dec_cfg.chunk_overlap,
+        dec_cfg.samples_per_latent,
+    )
+    .unwrap();
+    let wav = decoder.decode(&latent).unwrap();
+    eprintln!(
+        "Decode done in {:.1}s: {} samples ({:.2}s) peak={:.4}",
+        dec_t.elapsed().as_secs_f32(),
+        wav.len() / 2,
+        wav.len() as f32 / 2.0 / 48000.0,
+        wav.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    );
+    write_wav_pcm16(&out_path, &wav, 48000, 2);
+    eprintln!("wrote {out_path}");
+}

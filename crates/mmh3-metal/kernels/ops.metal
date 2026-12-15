@@ -2374,3 +2374,33 @@ kernel void spec_loop_inject(device const float *state, device const float *deca
         out[i] = state[i] * decay[i] - coeff * write[i] + write[i];
     }
 }
+
+// im2col for spec_conv2d: fills cols[pixel, (dy*kw+dx)*cin + ic] with
+// the zero-padded input patch. One thread per output pixel.
+// p = [pixels_in_chunk, cin, H, W, Hout, Wout, kh, kw, pad_h, pad_w, row0]
+kernel void spec_columns2d(device const float *x, device float *cols,
+                           constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint cin = p[1], H = p[2], W = p[3], Wout = p[5], kh = p[6], kw = p[7];
+    const int ph = (int)p[8], pw = (int)p[9];
+    const uint pix = p[10] + i;
+    const uint oy = pix / Wout, ox = pix % Wout;
+    device float *dst = cols + (uint)i * kh * kw * cin;
+    for (uint dy = 0; dy < kh; dy++) {
+        const int iy = (int)oy + (int)dy - ph;
+        for (uint dx = 0; dx < kw; dx++) {
+            const int ix = (int)ox + (int)dx - pw;
+            const uint base = (dy * kw + dx) * cin;
+            if (iy < 0 || iy >= (int)H || ix < 0 || ix >= (int)W) {
+                for (uint ic = 0; ic < cin; ic++)
+                    dst[base + ic] = 0.0f;
+            } else {
+                const uint xbase = (uint)iy * W + (uint)ix;
+                for (uint ic = 0; ic < cin; ic++) {
+                    dst[base + ic] = x[ic * H * W + xbase];
+                }
+            }
+        }
+    }
+}

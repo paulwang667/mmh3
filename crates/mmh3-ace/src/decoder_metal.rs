@@ -185,7 +185,7 @@ impl SpecDecoderMetal {
             shortcut = err(shortcut.upsample_nearest(cout, h, freq, stride.0, stride.1))?;
         }
         let a = err(x.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
-        let y = err(a.conv2d(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
+        let y = err(a.conv2d_im2col(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
         let y2 = err(y.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
         let kt = (2 * stride.0).max(3);
         let kf = (2 * stride.1).max(3);
@@ -227,7 +227,7 @@ impl SpecDecoderMetal {
             h *= st.0;
             freq *= st.1;
         }
-        err(cur.conv2d(&self.out_w, &self.out_b, c0, h, freq, 2, 7, 7, 3, 3))
+        err(cur.conv2d_im2col(&self.out_w, &self.out_b, c0, h, freq, 2, 7, 7, 3, 3))
     }
 
     fn network(&self, latent: &[f32]) -> MR<(Vec<f32>, Vec<f32>, usize)> {

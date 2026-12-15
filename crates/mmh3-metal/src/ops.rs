@@ -937,6 +937,69 @@ impl Array {
         Ok(out)
     }
 
+    /// Conv2d via im2col + MPS linear (same layouts as [`Self::conv2d`]):
+    /// the column matrix is built in 64 MiB row slices, multiplied by
+    /// the `[cout, kh*kw*cin]` weight, biased, and transposed back to
+    /// channel-plane layout. Faster than the gather kernel when
+    /// `kh*kw` and the channel count are both large.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_im2col(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        cin: usize,
+        h: usize,
+        w: usize,
+        cout: usize,
+        kh: usize,
+        kw: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Result<Self> {
+        if self.rows != cin * h
+            || self.cols != w
+            || weight.len() != cout * kh * kw * cin
+            || bias.len() != cout
+            || kh > h + 2 * pad_h
+            || kw > w + 2 * pad_w
+        {
+            return Err(Error::new("conv2d_im2col shape mismatch".into()));
+        }
+        let out_h = h + 2 * pad_h + 1 - kh;
+        let out_w = w + 2 * pad_w + 1 - kw;
+        let pixels = out_h * out_w;
+        let tapcin = kh * kw * cin;
+        let slice_pixels = ((64 * 1024 * 1024 / 4) / tapcin.max(1)).max(1).min(pixels);
+        let mut parts: Vec<Self> = Vec::new();
+        let mut row0 = 0usize;
+        while row0 < pixels {
+            let n = slice_pixels.min(pixels - row0);
+            let cols = Self::empty(self.device(), n, tapcin)?;
+            self.device().run(
+                "spec_columns2d",
+                &[&self.buffer, &cols.buffer],
+                &[
+                    n as u32, cin as u32, h as u32, w as u32,
+                    out_h as u32, out_w as u32, kh as u32, kw as u32,
+                    pad_h as u32, pad_w as u32, row0 as u32,
+                ],
+                n,
+                false,
+            )?;
+            let y = cols.linear(weight)?;
+            let y = y.add(bias)?;
+            parts.push(y);
+            row0 += n;
+        }
+        let both = if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            Self::concat(&parts, false)?
+        };
+        let t = both.transpose()?;
+        t.reshape(cout * out_h, out_w)
+    }
+
     /// Transposed Conv2d (gather form) over a channel-plane activation
     /// `[cin*h, w]`; weight `[cout][kh][kw][cin]` flattened. Output
     /// size `(h-1)*sh + kh - 2*pad_h` by `(w-1)*sw + kw - 2*pad_w`.
