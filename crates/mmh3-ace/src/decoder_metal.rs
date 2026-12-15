@@ -57,7 +57,26 @@ fn load_block(
         inv_beta: up_vec(w, device, &format!("{prefix}act.inverse_beta"))?,
         conv1_w: up(w, device, &format!("{prefix}conv1.weight"), cout, 9 * cin)?,
         conv1_b: up_vec(w, device, &format!("{prefix}conv1.bias"))?,
-        trans_w: up(w, device, &format!("{prefix}transposed_conv.weight"), cout, kt * kf * cout)?,
+        trans_w: {
+            // Flip kernel taps so the transposed conv runs as a
+            // regular conv on the zero-upsampled input (im2col path).
+            let raw = w.f32_tensor(&format!("{prefix}transposed_conv.weight"))?;
+            if raw.len() != cout * kt * kf * cout {
+                return Err(format!("{prefix}transposed_conv.weight: bad size"));
+            }
+            let mut flipped = vec![0.0f32; raw.len()];
+            for o in 0..cout {
+                for dy in 0..kt {
+                    for dx in 0..kf {
+                        for ic in 0..cout {
+                            flipped[((o * kt + (kt - 1 - dy)) * kf + (kf - 1 - dx)) * cout + ic] =
+                                raw[((o * kt + dy) * kf + dx) * cout + ic];
+                        }
+                    }
+                }
+            }
+            err(Array::from_f32(device, cout, kt * kf * cout, &flipped))?
+        },
         trans_b: up_vec(w, device, &format!("{prefix}transposed_conv.bias"))?,
         proj_w: if has_proj {
             Some(up(w, device, &format!("{prefix}projection.weight"), cout, cin)?)
@@ -191,7 +210,7 @@ impl SpecDecoderMetal {
         let kf = (2 * stride.1).max(3);
         let pt = (kt - stride.0) / 2;
         let pf = (kf - stride.1) / 2;
-        let out = err(y2.conv_transpose2d(
+        let out = err(y2.conv_transpose2d_im2col(
             &bw.trans_w,
             &bw.trans_b,
             cout,

@@ -1096,6 +1096,69 @@ impl Array {
         Ok(out)
     }
 
+    /// Zero-insert upsample of a channel-plane activation
+    /// `[cin*h, w]` by integer factors (zeros between source samples).
+    pub fn upsample_zeros(&self, cin: usize, h: usize, w: usize, sy: usize, sx: usize) -> Result<Self> {
+        if self.rows != cin * h || self.cols != w {
+            return Err(Error::new("upsample_zeros shape mismatch".into()));
+        }
+        let out_h = (h - 1) * sy + 1;
+        let out_w = (w - 1) * sx + 1;
+        let out = Self::empty(self.device(), cin * out_h, out_w)?;
+        self.device().run(
+            "spec_upsample_zeros",
+            &[&self.buffer, &out.buffer],
+            &[
+                out.len() as u32, cin as u32, h as u32, w as u32,
+                sy as u32, sx as u32, out_h as u32, out_w as u32,
+            ],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Transposed Conv2d as a regular conv on the zero-upsampled
+    /// input: `weight` is the caller-flipped kernel
+    /// `[cout][kh-1-dy][kw-1-dx][cin]` (layout `[cout, kh*kw*cin]`).
+    /// Output size `(h-1)*sh + kh - 2*pad_h` by `(w-1)*sw + kw - 2*pad_w`,
+    /// matching [`Self::conv_transpose2d`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose2d_im2col(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        cin: usize,
+        h: usize,
+        w: usize,
+        cout: usize,
+        kh: usize,
+        kw: usize,
+        stride_h: usize,
+        stride_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Result<Self> {
+        if h == 0 || w == 0 || kh <= pad_h || kw <= pad_w {
+            return Err(Error::new("conv_transpose2d_im2col geometry".into()));
+        }
+        let up = self.upsample_zeros(cin, h, w, stride_h, stride_w)?;
+        let h_up = (h - 1) * stride_h + 1;
+        let w_up = (w - 1) * stride_w + 1;
+        up.conv2d_im2col(
+            weight,
+            bias,
+            cin,
+            h_up,
+            w_up,
+            cout,
+            kh,
+            kw,
+            kh - 1 - pad_h,
+            kw - 1 - pad_w,
+        )
+    }
+
     /// Bottleneck split `[8*c8, t]` -> `[c8*t, 8]`:
     /// `out[c][t][f] = in[c*8 + f][t]`.
     pub fn split_freq(&self, c8: usize, t: usize) -> Result<Self> {

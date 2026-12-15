@@ -2404,3 +2404,22 @@ kernel void spec_columns2d(device const float *x, device float *cols,
         }
     }
 }
+
+// Zero-insert upsample by integer factors (for transposed conv as
+// regular conv on a dilated grid): y[o][oy][ox] = x[o][oy/sy][ox/sx]
+// when both coordinates are on the stride lattice, else 0.
+kernel void spec_upsample_zeros(device const float *x, device float *y,
+                                constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[0])
+        return;
+    const uint H = p[2], W = p[3], sy = p[4], sx = p[5], Wout = p[7];
+    const uint Hout = p[6];
+    const uint o = i / (Hout * Wout);
+    const uint rem = i % (Hout * Wout);
+    const uint oy = rem / Wout, ox = rem % Wout;
+    float v = 0.0f;
+    if (oy % sy == 0 && ox % sx == 0) {
+        v = x[o * H * W + (oy / sy) * W + (ox / sx)];
+    }
+    y[i] = v;
+}
