@@ -325,6 +325,12 @@ pub struct LmMetal {
     kv_states: std::collections::HashMap<usize, ResidentKv>,
     weights: LmWeights,
     final_norm: Array,
+    inj_proj: Array,
+    inj_scale: Array,
+    inj_decay: Array,
+    inj_eps: f32,
+    inj_ortho: bool,
+    inj_write: Option<Array>,
     embed_gpu: std::cell::OnceCell<LinAlg>,
     pub capture_layers: bool,
     pub layer_outputs: Vec<Vec<f32>>,
@@ -363,6 +369,17 @@ impl LmMetal {
             .map(|w| 1.0 + w)
             .collect();
         let final_norm = err(Array::from_f32(&device, 1, cfg.hidden_size, &final_data))?;
+        // GPU loop boundary: projection/scale/decay resident; the
+        // per-token `write` stays on device between core visits.
+        let loop_weights_path = weights_path
+            .parent()
+            .map(|d| d.join("loop/weights.safetensors"))
+            .ok_or("lm weights path has no parent")?;
+        let inj = crate::lm::InjectionWeights::load(&loop_weights_path)?;
+        let inj_proj = err(Array::from_f32(&device, cfg.hidden_size, cfg.hidden_size, &inj.projection))?;
+        let inj_scale = err(Array::from_f32(&device, 1, cfg.hidden_size, &inj.scale))?;
+        let inj_decay = err(Array::from_f32(&device, 1, cfg.hidden_size, &inj.decay))?;
+        let (inj_eps, inj_ortho) = (loop_cfg.ortho_eps as f32, true);
         Ok(Self {
             device,
             cfg,
@@ -373,6 +390,12 @@ impl LmMetal {
             kv_states: std::collections::HashMap::new(),
             weights,
             final_norm,
+            inj_proj,
+            inj_scale,
+            inj_decay,
+            inj_eps,
+            inj_ortho,
+            inj_write: None,
             embed_gpu: std::cell::OnceCell::new(),
             capture_layers: false,
             layer_outputs: Vec::new(),
@@ -383,7 +406,6 @@ impl LmMetal {
         &mut self,
         position: usize,
         token: u64,
-        boundary: &mut crate::lm::LoopBoundary,
         table: &crate::lm::InitialStateTable,
     ) -> MR<Vec<f32>> {
         let hidden = self.cfg.hidden_size;
@@ -400,16 +422,20 @@ impl LmMetal {
         for (logical_index, &physical) in layout.iter().enumerate() {
             if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
                 let visit = (logical_index - 8) / 8;
-                let host = err(stream.to_f32())?;
-                let injected = if visit == 0 {
-                    let initial = table.row(position);
-                    boundary.first_visit(&host, &initial)
+                if visit == 0 {
+                    let w = err(stream.linear(&self.inj_proj))?;
+                    let w = err(w.mul(&self.inj_scale))?;
+                    self.inj_write = Some(w);
+                    let initial = err(Array::from_f32(&self.device, 1, hidden, &table.row(position)))?;
+                    let write = self.inj_write.as_ref().unwrap();
+                    stream = err(initial.loop_inject(&self.inj_decay, write, self.inj_eps, self.inj_ortho))?;
                 } else {
-                    boundary
-                        .later_visit(&host)
-                        .ok_or("loop boundary: later visit without first visit")?
-                };
-                stream = err(Array::from_f32(&self.device, 1, hidden, &injected))?;
+                    let write = self
+                        .inj_write
+                        .as_ref()
+                        .ok_or("loop boundary: later visit without first visit")?;
+                    stream = err(stream.loop_inject(&self.inj_decay, write, self.inj_eps, self.inj_ortho))?;
+                }
             }
             let out = if self.cfg.layer_types[physical] == "linear_attention" {
                 let layer = self.linear_layers.get(&physical).unwrap();
@@ -435,7 +461,6 @@ impl LmMetal {
                 self.layer_outputs.push(err(stream.to_f32())?);
             }
         }
-        boundary.reset_token();
         let normed = err(stream.norm(&self.final_norm, 1e-6, false))?;
         err(normed.to_f32())
     }

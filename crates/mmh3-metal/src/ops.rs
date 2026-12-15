@@ -1050,6 +1050,25 @@ impl Array {
         Ok(out)
     }
 
+    /// ACE loop injection over a single row: `self` is the state
+    /// `[1, width]`, `decay`/`write` are `[1, width]`; returns
+    /// `state*decay - coeff*write + write` with
+    /// `coeff = (retained·write)/(write·write+eps)` when `ortho`.
+    pub fn loop_inject(&self, decay: &Self, write: &Self, eps: f32, ortho: bool) -> Result<Self> {
+        if self.rows != 1 || decay.len() != self.cols || write.len() != self.cols {
+            return Err(Error::new("loop_inject shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), 1, self.cols)?;
+        self.device().run(
+            "spec_loop_inject",
+            &[&self.buffer, &decay.buffer, &write.buffer, &out.buffer],
+            &[self.cols as u32, eps.to_bits(), ortho as u32],
+            1,
+            true,
+        )?;
+        Ok(out)
+    }
+
     /// Expand post-conv `[q | k | v]` (single token row) to per-value-head
     /// q/k/v with head repeat + l2norm (q pre-scaled by 1/sqrt(head_k)).
     /// Returns `(q, k, v)` shaped `[value_heads, head_k]`, `[value_heads,

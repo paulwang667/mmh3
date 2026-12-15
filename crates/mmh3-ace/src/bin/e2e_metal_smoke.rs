@@ -8,7 +8,7 @@ use mmh3_ace::decoder_metal::SpecDecoderMetal;
 use mmh3_ace::dit_cpu::{flow_sample, seeded_noise};
 use mmh3_ace::dit_metal::DitMetal;
 use mmh3_ace::generate::{pick, pick_greedy, Rng, Sampling, STOP_IDS, THINK_END_ID, THINK_START_ID};
-use mmh3_ace::lm::{InjectionWeights, InitialStateTable, LoopBoundary, Stage};
+use mmh3_ace::lm::{InitialStateTable, Stage};
 use mmh3_ace::lm_metal::LmMetal;
 use mmh3_ace::text::{build_chat_prompt, format_condition_texts, load_hf_tokenizer};
 use mmh3_ace::weights::WeightFile;
@@ -47,7 +47,6 @@ fn write_wav_pcm16(path: &str, interleaved: &[f32], sample_rate: u32, channels: 
 
 struct MetalSession<'a> {
     lm: &'a mut LmMetal,
-    boundary: &'a mut LoopBoundary,
     table: &'a InitialStateTable,
     bounds: (u64, u64, u64, u64),
     position: usize,
@@ -69,7 +68,7 @@ impl<'a> MetalSession<'a> {
         for &tok in prompt_new {
             hidden = Some(
                 self.lm
-                    .forward_hidden(self.position, tok, self.boundary, self.table)
+                    .forward_hidden(self.position, tok, self.table)
                     .unwrap(),
             );
             self.position += 1;
@@ -92,7 +91,7 @@ impl<'a> MetalSession<'a> {
             }
             hidden = self
                 .lm
-                .forward_hidden(self.position, token, self.boundary, self.table)
+                .forward_hidden(self.position, token, self.table)
                 .unwrap();
             self.position += 1;
         }
@@ -139,13 +138,9 @@ fn main() {
             loop_cfg.depth,
         )
         .unwrap();
-        let inj =
-            InjectionWeights::load(&root.join("lm/loop/weights.safetensors")).unwrap();
-        let mut boundary = LoopBoundary::new(inj, Some(loop_cfg.ortho_eps));
         let table = InitialStateTable::new(2048, 24576, 42);
         let mut session = MetalSession {
             lm: &mut lm,
-            boundary: &mut boundary,
             table: &table,
             bounds: lm_cfg.stage_bounds(),
             position: 0,

@@ -98,9 +98,8 @@ fn metal_full_stack_matches_cpu_golden() {
     // Metal.
     let device = Device::shared().unwrap();
     let mut metal = LmMetal::open(device, &lm_path, cfg.clone(), &loop_cfg, loop_cfg.depth).unwrap();
-    let mut metal_boundary = LoopBoundary::new(inj, Some(loop_cfg.ortho_eps));
     for (pos, &tok) in tokens.iter().enumerate() {
-        let h = metal.forward_hidden(pos, tok, &mut metal_boundary, &table).unwrap();
+        let h = metal.forward_hidden(pos, tok, &table).unwrap();
         let c = cos(&h, &cpu_hiddens[pos]);
         // Q8_0 resident weights: 32-layer RTN error floor measured at
         // cos~=0.9993 (FP32 path holds >0.9999 per single-layer test).

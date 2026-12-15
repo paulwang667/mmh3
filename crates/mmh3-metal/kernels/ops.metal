@@ -2337,3 +2337,40 @@ kernel void spec_split_freq(device const float *x, device float *y,
     const uint c = i / (8 * T);
     y[i] = x[(c * 8 + f) * T + t];
 }
+
+// ACE loop injection: retained = state*decay; coeff = (retained.write)
+// / (write.write + eps) when ortho; out = retained - coeff*write + write.
+// One threadgroup over a single [width] row. p = [width, eps_bits, use_ortho].
+kernel void spec_loop_inject(device const float *state, device const float *decay,
+                             device const float *write, device float *out,
+                             constant uint *p, uint tid [[thread_index_in_threadgroup]]) {
+    const uint width = p[0];
+    const float eps = as_type<float>(p[1]);
+    threadgroup float partial_num[256];
+    threadgroup float partial_den[256];
+    threadgroup float coeff;
+    float num = 0.0f;
+    float den = 0.0f;
+    for (uint i = tid; i < width; i += 256) {
+        const float r = state[i] * decay[i];
+        num += r * write[i];
+        den += write[i] * write[i];
+    }
+    partial_num[tid] = num;
+    partial_den[tid] = den;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            partial_num[tid] += partial_num[tid + stride];
+            partial_den[tid] += partial_den[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        coeff = p[2] != 0 ? partial_num[0] / (partial_den[0] + eps) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < width; i += 256) {
+        out[i] = state[i] * decay[i] - coeff * write[i] + write[i];
+    }
+}
