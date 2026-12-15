@@ -16,6 +16,12 @@ fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
     r.map_err(|e| e.to_string())
 }
 
+// NOTE: 3x3 convs stay on the gather kernel. The im2col+GEMM path is
+// bit-exact in isolation, but its different summation order is
+// amplified by the Snake nonlinearities into percent-level waveform
+// divergence at full chunk sizes (measured vs the CPU reference);
+// the gather kernel's sequential accumulation matches it closely.
+
 struct BlockWeights {
     alpha: Array,
     inv_beta: Array,
@@ -176,7 +182,7 @@ impl SpecDecoderMetal {
     /// (viewed as [C][T][1]).
     fn conv1x1(&self, x: &Array, cin: usize, t: usize, cout: usize, wgt: &Array, bias: &Array) -> MR<Array> {
         let plane = err(x.reshape(cin * t, 1))?;
-        let y = err(plane.conv2d(wgt, bias, cin, t, 1, cout, 1, 1, 0, 0))?;
+        let y = err(plane.conv2d_im2col(wgt, bias, cin, t, 1, cout, 1, 1, 0, 0))?;
         err(y.reshape(cout, t))
     }
 
@@ -192,7 +198,7 @@ impl SpecDecoderMetal {
     ) -> MR<Array> {
         // Shortcut: 1x1 projection (when present) + nearest upsample.
         let mut shortcut = match (&bw.proj_w, &bw.proj_b) {
-            (Some(pw), Some(pb)) => err(x.conv2d(pw, pb, cin, h, freq, cout, 1, 1, 0, 0))?,
+            (Some(pw), Some(pb)) => err(x.conv2d_im2col(pw, pb, cin, h, freq, cout, 1, 1, 0, 0))?,
             _ => {
                 if cin != cout || stride != (1, 1) {
                     return Err("decoder_block missing projection weight".into());
@@ -204,7 +210,7 @@ impl SpecDecoderMetal {
             shortcut = err(shortcut.upsample_nearest(cout, h, freq, stride.0, stride.1))?;
         }
         let a = err(x.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
-        let y = err(a.conv2d_im2col(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
+        let y = err(a.conv2d(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
         let y2 = err(y.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
         let kt = (2 * stride.0).max(3);
         let kf = (2 * stride.1).max(3);
