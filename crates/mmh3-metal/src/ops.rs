@@ -988,6 +988,14 @@ impl Array {
             )?;
             let y = cols.linear(weight)?;
             let y = y.add(bias)?;
+            // Synchronize per slice: at large sizes, dropping `cols`
+            // here let its buffer be recycled for a later slice while
+            // this slice's queued work was still reading it, yielding
+            // nondeterministic corruption (observed vs the CPU
+            // reference at 128-frame decoder chunks; a per-slice sync
+            // removes it). Until the runtime recycle path is fixed,
+            // keep the drain.
+            let _ = self.device().synchronize();
             parts.push(y);
             row0 += n;
         }

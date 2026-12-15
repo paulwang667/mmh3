@@ -16,11 +16,10 @@ fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
     r.map_err(|e| e.to_string())
 }
 
-// NOTE: 3x3 convs stay on the gather kernel. The im2col+GEMM path is
-// bit-exact in isolation, but its different summation order is
-// amplified by the Snake nonlinearities into percent-level waveform
-// divergence at full chunk sizes (measured vs the CPU reference);
-// the gather kernel's sequential accumulation matches it closely.
+// NOTE: 3x3 convs use the im2col path (MPS GEMM), whose summation
+// order differs from the CPU reference; the per-slice sync in
+// conv2d_im2col keeps it deterministic and matching (cos vs CPU
+// reference > 0.99999 at 128-frame chunks).
 
 struct BlockWeights {
     alpha: Array,
@@ -210,7 +209,7 @@ impl SpecDecoderMetal {
             shortcut = err(shortcut.upsample_nearest(cout, h, freq, stride.0, stride.1))?;
         }
         let a = err(x.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
-        let y = err(a.conv2d(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
+        let y = err(a.conv2d_im2col(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
         let y2 = err(y.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
         let kt = (2 * stride.0).max(3);
         let kf = (2 * stride.1).max(3);
