@@ -98,6 +98,8 @@ fn main() {
         bpm: arg_value(&args, "--bpm"),
         keyscale: arg_value(&args, "--keyscale"),
         timesignature: arg_value(&args, "--timesignature"),
+        greedy: args.iter().any(|a| a == "--greedy"),
+        dspark: args.iter().any(|a| a == "--dspark"),
     };
     let nfe: usize = arg_value(&args, "--nfe").and_then(|v| v.parse().ok()).unwrap_or(16);
     let latent_in = arg_value(&args, "--latent-in");
@@ -128,7 +130,21 @@ fn main() {
             )
             .unwrap();
             let bounds = lm_cfg.music_token_range();
-            generate_tokens(&mut lm, &lm_tok, bounds, &opts).unwrap()
+            let mut drafter = if opts.dspark {
+                Some(
+                    mmh3_ace::drafter_metal::DrafterMetal::open(
+                        device.clone(),
+                        &root.join("drafter/model.safetensors"),
+                        &root.join("lm/model.safetensors"),
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            let tokens = generate_tokens(&mut lm, drafter.as_mut(), &lm_tok, bounds, &opts).unwrap();
+            eprintln!("music codes: {:?}", tokens.codes);
+            tokens
             // lm dropped before DiT upload.
         };
         eprintln!(

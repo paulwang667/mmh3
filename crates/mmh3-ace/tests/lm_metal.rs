@@ -74,6 +74,55 @@ fn metal_linear_layer_matches_cpu_golden() {
     }
 }
 
+fn maxdiff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+#[test]
+fn block_forward_matches_sequential_and_rollback() {
+    let root = models_dir();
+    let lm_path = root.join("lm/model.safetensors");
+    if !lm_path.is_file() {
+        return;
+    }
+    let cfg = LmTextConfig::parse(&read_json(&root.join("lm/config.json")).unwrap()).unwrap();
+    let loop_cfg = LoopConfig::parse(&read_json(&root.join("lm/loop/config.json")).unwrap()).unwrap();
+    let device = Device::shared().unwrap();
+    let tokens = [248044u64, 100, 200, 300];
+
+    // Sequential (Q8_0 single-token path).
+    let mut seq = LmMetal::open(device.clone(), &lm_path, cfg.clone(), &loop_cfg, loop_cfg.depth).unwrap();
+    seq.capture_layers = true;
+    let mut seq_hiddens = Vec::new();
+    let mut seq_taps: Vec<Vec<f32>> = Vec::new();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        seq_hiddens.push(seq.forward_hidden(pos, tok).unwrap());
+        for &tap in &[1usize, 6, 23, 26, 29] {
+            seq_taps.push(seq.layer_outputs[tap + 1].clone());
+        }
+    }
+    drop(seq);
+
+    // Block (FP32 batched path).
+    let mut blk = LmMetal::open(device.clone(), &lm_path, cfg.clone(), &loop_cfg, loop_cfg.depth).unwrap();
+    let (hiddens, taps) = blk.forward_block(0, &tokens, &[1, 6, 23, 26, 29]).unwrap();
+    for (i, (a, b)) in hiddens.iter().zip(&seq_hiddens).enumerate() {
+        let c = cos(a, b);
+        // FP32 block path vs Q8_0 sequential path: quantization drift
+        // accumulates over tokens (measured cos~=0.9989 at pos 3).
+        assert!(c > 0.998, "pos {i} block hidden cos={c}");
+    }
+    // Rollback: snapshot, run block, restore, run again -> identical.
+    let snap = blk.snapshot().unwrap();
+    let (h2, _) = blk.forward_block(4, &[400, 500], &[]).unwrap();
+    blk.restore(snap);
+    let (h3, _) = blk.forward_block(4, &[400, 500], &[]).unwrap();
+    for (a, b) in h2.iter().zip(&h3) {
+        assert_eq!(maxdiff(a, b), 0.0, "rollback not bitwise");
+    }
+    let _ = seq_taps;
+}
+
 #[test]
 fn metal_full_stack_matches_cpu_golden() {
     let root = models_dir();
@@ -99,7 +148,7 @@ fn metal_full_stack_matches_cpu_golden() {
     let device = Device::shared().unwrap();
     let mut metal = LmMetal::open(device, &lm_path, cfg.clone(), &loop_cfg, loop_cfg.depth).unwrap();
     for (pos, &tok) in tokens.iter().enumerate() {
-        let h = metal.forward_hidden(pos, tok, &table).unwrap();
+        let h = metal.forward_hidden(pos, tok).unwrap();
         let c = cos(&h, &cpu_hiddens[pos]);
         // Q8_0 resident weights: 32-layer RTN error floor measured at
         // cos~=0.9993 (FP32 path holds >0.9999 per single-layer test).

@@ -86,7 +86,7 @@ impl Rng {
     }
 }
 
-fn apply_mask(logits: &mut [f32], stage: Stage, bounds: (u64, u64, u64, u64), stops: &[u64]) {
+pub(crate) fn apply_mask(logits: &mut [f32], stage: Stage, bounds: (u64, u64, u64, u64), stops: &[u64]) {
     let (first, last, text_limit, _) = bounds;
     for (id, logit) in logits.iter_mut().enumerate() {
         let allowed = stage_allows(stage, id as u64, first, last, text_limit)
@@ -280,4 +280,9 @@ impl Generator {
         }
         Ok(generated)
     }
+}
+
+/// Public mask helper for bins/tests (stops always allowed).
+pub fn apply_mask_pub(logits: &mut [f32], stage: crate::lm::Stage, bounds: (u64, u64, u64, u64)) {
+    apply_mask(logits, stage, bounds, &STOP_IDS)
 }

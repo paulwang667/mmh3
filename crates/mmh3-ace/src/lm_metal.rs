@@ -12,6 +12,8 @@
 
 use crate::config::LmTextConfig;
 use crate::lm_weights::LmWeights;
+use crate::generate::{pick, Rng, Sampling, STOP_IDS};
+use crate::lm::Stage;
 use crate::quant::encode_q8_0;
 use mmh3_metal::ops::Array;
 use mmh3_metal::Buffer;
@@ -28,6 +30,11 @@ fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
 pub enum LinAlg {
     F32(Array),
     Q8 { buf: Buffer, rows: usize, cols: usize },
+}
+
+/// Public linear dispatch for sibling Metal modules (drafter head).
+pub fn lin_pub(x: &Array, w: &LinAlg) -> MR<Array> {
+    lin(x, w)
 }
 
 fn lin(x: &Array, w: &LinAlg) -> MR<Array> {
@@ -331,7 +338,9 @@ pub struct LmMetal {
     inj_eps: f32,
     inj_ortho: bool,
     inj_write: Option<Array>,
+    table: crate::lm::InitialStateTable,
     embed_gpu: std::cell::OnceCell<LinAlg>,
+    block_cache: std::cell::OnceCell<std::collections::HashMap<usize, FpBlockLayer>>,
     pub capture_layers: bool,
     pub layer_outputs: Vec<Vec<f32>>,
 }
@@ -380,6 +389,7 @@ impl LmMetal {
         let inj_scale = err(Array::from_f32(&device, 1, cfg.hidden_size, &inj.scale))?;
         let inj_decay = err(Array::from_f32(&device, 1, cfg.hidden_size, &inj.decay))?;
         let (inj_eps, inj_ortho) = (loop_cfg.ortho_eps as f32, true);
+        let table_hidden = cfg.hidden_size;
         Ok(Self {
             device,
             cfg,
@@ -396,18 +406,22 @@ impl LmMetal {
             inj_eps,
             inj_ortho,
             inj_write: None,
+            table: crate::lm::InitialStateTable::new(table_hidden, 24576, 42),
             embed_gpu: std::cell::OnceCell::new(),
+            block_cache: std::cell::OnceCell::new(),
             capture_layers: false,
             layer_outputs: Vec::new(),
         })
     }
 
-    pub fn forward_hidden(
-        &mut self,
-        position: usize,
-        token: u64,
-        table: &crate::lm::InitialStateTable,
-    ) -> MR<Vec<f32>> {
+    pub fn reset(&mut self) {
+        self.linear_states.clear();
+        self.kv_states.clear();
+        self.inj_write = None;
+        self.layer_outputs.clear();
+    }
+
+    pub fn forward_hidden(&mut self, position: usize, token: u64) -> MR<Vec<f32>> {
         let hidden = self.cfg.hidden_size;
         let embed = self
             .weights
@@ -426,7 +440,7 @@ impl LmMetal {
                     let w = err(stream.linear(&self.inj_proj))?;
                     let w = err(w.mul(&self.inj_scale))?;
                     self.inj_write = Some(w);
-                    let initial = err(Array::from_f32(&self.device, 1, hidden, &table.row(position)))?;
+                    let initial = err(Array::from_f32(&self.device, 1, hidden, &self.table.row(position)))?;
                     let write = self.inj_write.as_ref().unwrap();
                     stream = err(initial.loop_inject(&self.inj_decay, write, self.inj_eps, self.inj_ortho))?;
                 } else {
@@ -465,6 +479,29 @@ impl LmMetal {
         err(normed.to_f32())
     }
 
+    /// The shared (lazily uploaded, Q8_0) embedding table as a linear
+    /// weight, for the DSpark drafter's LM head (identical table).
+    pub fn embed_lin(&self) -> &LinAlg {
+        let vocab = self
+            .weights
+            .shape("model.language_model.embed_tokens.weight")
+            .and_then(|s| s.first().copied())
+            .unwrap_or(280845);
+        self.embed_gpu.get_or_init(|| {
+            let data = self
+                .weights
+                .f32_tensor("model.language_model.embed_tokens.weight")
+                .expect("embed tensor");
+            let bytes = encode_q8_0(&data, vocab, self.cfg.hidden_size);
+            let buf = self.device.buffer_from_bytes(&bytes).expect("embed upload");
+            LinAlg::Q8 {
+                buf,
+                rows: vocab,
+                cols: self.cfg.hidden_size,
+            }
+        })
+    }
+
     /// Tied-embedding logits for a final hidden state (embed table
     /// uploaded once, lazily).
     pub fn logits(&self, hidden: &[f32]) -> MR<Vec<f32>> {
@@ -489,4 +526,399 @@ impl LmMetal {
         let y = lin(&x, embed)?;
         err(y.to_f32())
     }
+
+    /// One official-style stage: fresh session state, prefill
+    /// `prefix_ids`, then sample up to `cap` tokens with the stage
+    /// defaults. Stops on EOS/im_end or when the decoded text contains
+    /// `marker`. Returns (generated ids including a stop token when
+    /// hit, decoded generated text).
+    pub fn generate_stage(
+        &mut self,
+        prefix_ids: &[u64],
+        cap: usize,
+        stage: Stage,
+        seed: u64,
+        tok: &mmh3_core::tokenizer::Tokenizer,
+        marker: Option<&str>,
+        greedy: bool,
+    ) -> MR<(Vec<u64>, String)> {
+        self.reset();
+        let bounds = self.cfg.stage_bounds();
+        let sampling = if greedy { Sampling::greedy() } else { Sampling::defaults(stage) };
+        let mut rng = Rng::new(seed);
+        let mut position = 0usize;
+        let mut hidden = None;
+        for &t in prefix_ids {
+            hidden = Some(self.forward_hidden(position, t)?);
+            position += 1;
+        }
+        let mut hidden = hidden.ok_or("generate_stage: empty prefix")?;
+        let mut ids: Vec<u64> = Vec::new();
+        let mut text = String::new();
+        while ids.len() < cap {
+            let logits = self.logits(&hidden)?;
+            let token = pick(&logits, stage, bounds, &STOP_IDS, &ids, &sampling, &mut rng);
+            ids.push(token);
+            if STOP_IDS.contains(&token) {
+                break;
+            }
+            if let Some(m) = marker {
+                text.push_str(&tok.decode(&[token as u32]));
+                if text.contains(m) {
+                    break;
+                }
+            }
+            if ids.len() >= cap {
+                break;
+            }
+            hidden = self.forward_hidden(position, token)?;
+            position += 1;
+        }
+        if marker.is_some() {
+            // text already accumulated token-by-token above.
+        } else {
+            text = tok.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<u32>>());
+        }
+        Ok((ids, text))
+    }
+    fn block_layer(&self, physical: usize) -> MR<FpBlockLayer> {
+        let cache = self.block_cache.get_or_init(|| {
+            let mut map = std::collections::HashMap::new();
+            for p in 0..self.cfg.num_layers {
+                if self.cfg.layer_types[p] == "linear_attention" {
+                    let r = self.linear_layers.get(&p).expect("linear layer");
+                    let upf = |name: &str, rows: usize, cols: usize| -> MR<Array> {
+                        let data = self.weights.f32_tensor(name)?;
+                        err(Array::from_f32(&self.device, rows, cols, &data))
+                    };
+                    let lp = LmWeights::layer_prefix(p);
+                    let d = &self.cfg;
+                    map.insert(
+                        p,
+                        FpBlockLayer::Lin {
+                            w_qkv: upf(&format!("{lp}linear_attn.in_proj_qkv.weight"), 3 * d.linear_num_value_heads * d.linear_value_head_dim, d.hidden_size).expect("fp32 qkv"),
+                            w_z: upf(&format!("{lp}linear_attn.in_proj_z.weight"), d.linear_num_value_heads * d.linear_value_head_dim, d.hidden_size).expect("fp32 z"),
+                            w_out: upf(&format!("{lp}linear_attn.out_proj.weight"), d.hidden_size, d.linear_num_value_heads * d.linear_value_head_dim).expect("fp32 out"),
+                            w_gate: upf(&format!("{lp}mlp.gate_proj.weight"), d.intermediate_size, d.hidden_size).expect("fp32 gate"),
+                            w_up: upf(&format!("{lp}mlp.up_proj.weight"), d.intermediate_size, d.hidden_size).expect("fp32 up"),
+                            w_down: upf(&format!("{lp}mlp.down_proj.weight"), d.hidden_size, d.intermediate_size).expect("fp32 down"),
+                            in_ln: r.in_ln.clone(),
+                            post_ln: r.post_ln.clone(),
+                            conv_w: r.conv_w.clone(),
+                            dt_bias: r.dt_bias.clone(),
+                            neg_exp_a: r.neg_exp_a.clone(),
+                            norm_w: r.norm_w.clone(),
+                            w_a: r.w_a.clone(),
+                            w_b: r.w_b.clone(),
+                        },
+                    );
+                } else {
+                    let r = self.full_layers.get(&p).expect("full layer");
+                    let upf = |name: &str, rows: usize, cols: usize| -> MR<Array> {
+                        let data = self.weights.f32_tensor(name)?;
+                        err(Array::from_f32(&self.device, rows, cols, &data))
+                    };
+                    let lp = LmWeights::layer_prefix(p);
+                    let d = &self.cfg;
+                    map.insert(
+                        p,
+                        FpBlockLayer::Full {
+                            w_q: upf(&format!("{lp}self_attn.q_proj.weight"), d.num_attention_heads * d.head_dim * 2, d.hidden_size).expect("fp32 q"),
+                            w_k: upf(&format!("{lp}self_attn.k_proj.weight"), d.num_key_value_heads * d.head_dim, d.hidden_size).expect("fp32 k"),
+                            w_v: upf(&format!("{lp}self_attn.v_proj.weight"), d.num_key_value_heads * d.head_dim, d.hidden_size).expect("fp32 v"),
+                            w_o: upf(&format!("{lp}self_attn.o_proj.weight"), d.hidden_size, d.num_attention_heads * d.head_dim).expect("fp32 o"),
+                            w_gate: upf(&format!("{lp}mlp.gate_proj.weight"), d.intermediate_size, d.hidden_size).expect("fp32 gate"),
+                            w_up: upf(&format!("{lp}mlp.up_proj.weight"), d.intermediate_size, d.hidden_size).expect("fp32 up"),
+                            w_down: upf(&format!("{lp}mlp.down_proj.weight"), d.hidden_size, d.intermediate_size).expect("fp32 down"),
+                            in_ln: r.in_ln.clone(),
+                            post_ln: r.post_ln.clone(),
+                            q_norm: r.q_norm.clone(),
+                            k_norm: r.k_norm.clone(),
+                        },
+                    );
+                }
+            }
+            map
+        });
+        cache.get(&physical).cloned().ok_or_else(|| "block layer missing".into())
+    }
+
+    /// Deep snapshot of all mutable state (for speculative rollback).
+    pub fn snapshot(&self) -> MR<BlockSnapshot> {
+        let mut linear = std::collections::HashMap::new();
+        for (k, st) in &self.linear_states {
+            let s_shape = st.s.shape();
+            let s_copy = err(Array::from_f32(&self.device, s_shape[0], s_shape[1], &err(st.s.to_f32())?))?;
+            let c_shape = st.conv.shape();
+            let c_copy = err(Array::from_f32(&self.device, c_shape[0], c_shape[1], &err(st.conv.to_f32())?))?;
+            linear.insert(*k, (s_copy, c_copy));
+        }
+        let mut kv = std::collections::HashMap::new();
+        for (k, st) in &self.kv_states {
+            kv.insert(*k, (st.k.clone(), st.v.clone()));
+        }
+        Ok(BlockSnapshot {
+            linear,
+            kv,
+            inj_write: self.inj_write.clone(),
+        })
+    }
+
+    pub fn restore(&mut self, snap: BlockSnapshot) {
+        self.linear_states = snap
+            .linear
+            .into_iter()
+            .map(|(k, (s, conv))| (k, ResidentLinearState { s, conv }))
+            .collect();
+        self.kv_states = snap
+            .kv
+            .into_iter()
+            .map(|(k, (karr, varr))| (k, ResidentKv { k: karr, v: varr }))
+            .collect();
+        self.inj_write = snap.inj_write;
+    }
+
+    /// Batched forward over `tokens` at consecutive positions
+    /// `start_pos..`. Returns (per-position final-normed hidden,
+    /// tap outputs per requested logical layer: taps[tap_idx][pos] ->
+    /// [hidden]). Leaves state after the last token, exactly as a
+    /// sequential loop of forward_hidden would (modulo FP32 vs Q8_0
+    /// projection paths).
+    pub fn forward_block(
+        &mut self,
+        start_pos: usize,
+        tokens: &[u64],
+        tap_logical: &[usize],
+    ) -> MR<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)> {
+        let hidden = self.cfg.hidden_size;
+        let k = tokens.len();
+        let mut host = Vec::with_capacity(k * hidden);
+        for &t in tokens {
+            host.extend(self.weights.embed_row(t, hidden).map_err(|e| e.to_string())?);
+        }
+        let mut stream = err(Array::from_f32(&self.device, k, hidden, &host))?;
+        let mut taps: Vec<Vec<Vec<f32>>> = tap_logical.iter().map(|_| Vec::with_capacity(k)).collect();
+        let mut block_write: Option<Array> = None;
+        let layout = self.layout.clone();
+        let cfg = self.cfg.clone();
+        for (logical_index, &physical) in layout.iter().enumerate() {
+            if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
+                let visit = (logical_index - 8) / 8;
+                if visit == 0 {
+                    let w = err(stream.linear(&self.inj_proj))?;
+                    let w = err(w.mul(&self.inj_scale))?;
+                    block_write = Some(w);
+                    let mut init_host = Vec::with_capacity(k * hidden);
+                    for i in 0..k {
+                        init_host.extend(self.table.row(start_pos + i));
+                    }
+                    let initial = err(Array::from_f32(&self.device, k, hidden, &init_host))?;
+                    stream = self.inject_rows(&initial, block_write.as_ref().unwrap())?;
+                } else {
+                    let write = block_write.as_ref().expect("block write");
+                    stream = self.inject_rows(&stream.clone(), write)?;
+                }
+            }
+            let layer = self.block_layer(physical)?;
+            stream = match &layer {
+                FpBlockLayer::Lin {
+                    w_qkv, w_z, w_out, w_gate, w_up, w_down, in_ln, post_ln,
+                    conv_w, dt_bias, neg_exp_a, norm_w, w_a, w_b,
+                } => {
+                    let normed = err(stream.norm(in_ln, 1e-6, false))?;
+                    let qkv_all = err(normed.linear(w_qkv))?;
+                    let z_all = err(normed.linear(w_z))?;
+                    let a_all = err(normed.linear(w_a))?;
+                    let b_all = err(normed.linear(w_b))?;
+                    let st = self.linear_states.entry(logical_index).or_insert_with(|| {
+                        ResidentLinearState::zero(
+                            &self.device,
+                            cfg.linear_num_value_heads,
+                            cfg.linear_key_head_dim,
+                            cfg.linear_value_head_dim,
+                            cfg.linear_num_key_heads * cfg.linear_key_head_dim * 3,
+                        )
+                        .expect("state alloc")
+                    });
+                    let channels = cfg.linear_num_key_heads * cfg.linear_key_head_dim * 3;
+                    let mut gated_rows: Vec<Array> = Vec::with_capacity(k);
+                    for i in 0..k {
+                        let qkv = err(qkv_all.slice(i, 1, 0, channels))?;
+                        let mixed = err(qkv.conv1d_step(&st.conv, conv_w))?;
+                        let (q, kk, v) = err(mixed.expand_qkv(
+                            cfg.linear_num_key_heads,
+                            cfg.linear_num_value_heads,
+                            cfg.linear_key_head_dim,
+                            cfg.linear_value_head_dim,
+                        ))?;
+                        let a = err(a_all.slice(i, 1, 0, cfg.linear_num_value_heads))?;
+                        let b = err(b_all.slice(i, 1, 0, cfg.linear_num_value_heads))?;
+                        let a_dt = err(a.add(dt_bias))?;
+                        let sp = err(a_dt.softplus())?;
+                        let g = err(sp.mul(neg_exp_a))?;
+                        let beta = err(b.sigmoid())?;
+                        let o = err(st.s.delta_step(
+                            &q, &kk, &v, &g, &beta,
+                            cfg.linear_num_value_heads,
+                            cfg.linear_key_head_dim,
+                            cfg.linear_value_head_dim,
+                        ))?;
+                        let proj = err(o.norm(norm_w, 1e-6, false))?;
+                        let z = err(z_all.slice(i, 1, 0, cfg.linear_num_value_heads * cfg.linear_value_head_dim))?;
+                        let zr = err(z.reshape(cfg.linear_num_value_heads, cfg.linear_value_head_dim))?;
+                        let silu_z = err(zr.unary(1, 1.0))?;
+                        let gated = err(proj.mul(&silu_z))?;
+                        gated_rows.push(err(gated.reshape(1, cfg.linear_num_value_heads * cfg.linear_value_head_dim))?);
+                    }
+                    let gated_all = if k == 1 {
+                        gated_rows.into_iter().next().unwrap()
+                    } else {
+                        err(Array::concat(&gated_rows, false))?
+                    };
+                    let attn_out = err(gated_all.linear(w_out))?;
+                    let stream2 = err(stream.add(&attn_out))?;
+                    let y = err(stream2.norm(post_ln, 1e-6, false))?;
+                    let gate = err(y.linear(w_gate))?;
+                    let up = err(y.linear(w_up))?;
+                    let both = err(Array::concat(&[gate, up], true))?;
+                    let act = err(both.swiglu())?;
+                    let mlp_out = err(act.linear(w_down))?;
+                    err(stream2.add(&mlp_out))?
+                }
+                FpBlockLayer::Full {
+                    w_q, w_k, w_v, w_o, w_gate, w_up, w_down, in_ln, post_ln, q_norm, k_norm,
+                } => {
+                    let heads = cfg.num_attention_heads;
+                    let kv_heads = cfg.num_key_value_heads;
+                    let dim = cfg.head_dim;
+                    let normed = err(stream.norm(in_ln, 1e-6, false))?;
+                    let q_raw = err(normed.linear(w_q))?;
+                    let k_raw = err(normed.linear(w_k))?;
+                    let v_raw = err(normed.linear(w_v))?;
+                    let (q_split, gate) = err(q_raw.deinterleave_qg(heads, dim))?;
+                    let rot_dim = dim / 4;
+                    let mut angles = vec![0.0f32; k * (rot_dim / 2)];
+                    for i in 0..k {
+                        for j in 0..rot_dim / 2 {
+                            let freq = 1e7f32.powf(-2.0 * j as f32 / rot_dim as f32);
+                            angles[i * (rot_dim / 2) + j] = (start_pos + i) as f32 * freq;
+                        }
+                    }
+                    let angles_t = err(Array::from_f32(&self.device, k, rot_dim / 2, &angles))?;
+                    let q_reshaped = err(q_split.reshape(k * heads, dim))?;
+                    let q_normed = err(q_reshaped.norm(q_norm, 1e-6, false))?;
+                    let q_flat = err(q_normed.reshape(k, heads * dim))?;
+                    let q = err(q_flat.rope(heads, &angles_t))?;
+                    let k_reshaped = err(k_raw.reshape(k * kv_heads, dim))?;
+                    let k_normed = err(k_reshaped.norm(k_norm, 1e-6, false))?;
+                    let k_flat = err(k_normed.reshape(k, kv_heads * dim))?;
+                    let k_block = err(k_flat.rope(kv_heads, &angles_t))?;
+                    let st = self.kv_states.entry(logical_index).or_default();
+                    let base_len = st.k.as_ref().map(|a| a.shape()[0]).unwrap_or(0);
+                    st.k = Some(match &st.k {
+                        Some(old) => err(Array::concat(&[old.clone(), k_block], false))?,
+                        None => k_block,
+                    });
+                    st.v = Some(match &st.v {
+                        Some(old) => err(Array::concat(&[old.clone(), v_raw], false))?,
+                        None => v_raw,
+                    });
+                    let k_all = st.k.as_ref().unwrap().clone();
+                    let v_all = st.v.as_ref().unwrap().clone();
+                    let mut attn_rows: Vec<Array> = Vec::with_capacity(k);
+                    for i in 0..k {
+                        let qi = err(q.slice(i, 1, 0, heads * dim))?;
+                        let upto = base_len + i + 1;
+                        let kk = err(k_all.slice(0, upto, 0, kv_heads * dim))?;
+                        let vv = err(v_all.slice(0, upto, 0, kv_heads * dim))?;
+                        attn_rows.push(err(qi.attention(&kk, &vv, heads, kv_heads, false))?);
+                    }
+                    let attn_all = if k == 1 {
+                        attn_rows.into_iter().next().unwrap()
+                    } else {
+                        err(Array::concat(&attn_rows, false))?
+                    };
+                    let gated = err(attn_all.mul(&err(gate.sigmoid())?))?;
+                    let attn_out = err(gated.linear(w_o))?;
+                    let stream2 = err(stream.add(&attn_out))?;
+                    let y = err(stream2.norm(post_ln, 1e-6, false))?;
+                    let gate_mlp = err(y.linear(w_gate))?;
+                    let up = err(y.linear(w_up))?;
+                    let both = err(Array::concat(&[gate_mlp, up], true))?;
+                    let act = err(both.swiglu())?;
+                    let mlp_out = err(act.linear(w_down))?;
+                    err(stream2.add(&mlp_out))?
+                }
+            };
+            if let Some(tap_pos) = tap_logical.iter().position(|&t| t == logical_index) {
+                let rows = err(stream.to_f32())?;
+                for row in rows.chunks_exact(hidden) {
+                    taps[tap_pos].push(row.to_vec());
+                }
+            }
+        }
+        if let Some(w) = &block_write {
+            self.inj_write = Some(err(w.slice(k - 1, 1, 0, hidden))?);
+        }
+        let normed = err(stream.norm(&self.final_norm, 1e-6, false))?;
+        let flat = err(normed.to_f32())?;
+        let hiddens: Vec<Vec<f32>> = flat.chunks_exact(hidden).map(|r| r.to_vec()).collect();
+        Ok((hiddens, taps))
+    }
+
+    fn inject_rows(&self, state: &Array, write: &Array) -> MR<Array> {
+        let k = state.shape()[0];
+        let hidden = self.cfg.hidden_size;
+        let mut rows: Vec<Array> = Vec::with_capacity(k);
+        for i in 0..k {
+            let s = err(state.slice(i, 1, 0, hidden))?;
+            let w = err(write.slice(i, 1, 0, hidden))?;
+            rows.push(err(s.loop_inject(&self.inj_decay, &w, self.inj_eps, self.inj_ortho))?);
+        }
+        if k == 1 {
+            Ok(rows.into_iter().next().unwrap())
+        } else {
+            err(Array::concat(&rows, false))
+        }
+    }
+}
+
+
+#[derive(Clone)]
+enum FpBlockLayer {
+    Lin {
+        w_qkv: Array,
+        w_z: Array,
+        w_out: Array,
+        w_gate: Array,
+        w_up: Array,
+        w_down: Array,
+        in_ln: Array,
+        post_ln: Array,
+        conv_w: Array,
+        dt_bias: Array,
+        neg_exp_a: Array,
+        norm_w: Array,
+        w_a: Array,
+        w_b: Array,
+    },
+    Full {
+        w_q: Array,
+        w_k: Array,
+        w_v: Array,
+        w_o: Array,
+        w_gate: Array,
+        w_up: Array,
+        w_down: Array,
+        in_ln: Array,
+        post_ln: Array,
+        q_norm: Array,
+        k_norm: Array,
+    },
+}
+
+pub struct BlockSnapshot {
+    linear: std::collections::HashMap<usize, (Array, Array)>,
+    kv: std::collections::HashMap<usize, (Option<Array>, Option<Array>)>,
+    inj_write: Option<Array>,
 }

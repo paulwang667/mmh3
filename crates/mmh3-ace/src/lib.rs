@@ -8,12 +8,15 @@
 pub mod config;
 pub mod cpu_ops;
 pub mod decoder_cpu;
+pub mod engine;
 pub mod dit_cpu;
 pub mod generate;
 pub mod lm;
 pub mod lm_cpu;
 #[cfg(target_os = "macos")]
 pub mod decoder_metal;
+#[cfg(target_os = "macos")]
+pub mod drafter_metal;
 #[cfg(target_os = "macos")]
 pub mod dit_metal;
 #[cfg(target_os = "macos")]
