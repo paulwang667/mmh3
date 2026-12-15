@@ -123,14 +123,18 @@ pub fn prepare_user_prompt(caption: &str, lyrics: &str) -> String {
     format!("# Caption\n{caption}\n\n# Lyric\n{lyric_text}\n")
 }
 
-/// `build_chat_prompt` from the released contract.
-pub fn build_chat_prompt(caption: &str, lyrics: &str) -> String {
-    let user = prepare_user_prompt(caption, lyrics);
+/// Chat-template wrapping of an already-prepared user text.
+pub fn build_chat_prompt_user(user: &str) -> String {
     format!(
         "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
         SYSTEM_PROMPT.trim_end(),
         user
     )
+}
+
+/// `build_chat_prompt` from the released contract.
+pub fn build_chat_prompt(caption: &str, lyrics: &str) -> String {
+    build_chat_prompt_user(&prepare_user_prompt(caption, lyrics))
 }
 
 fn meta_text(value: Option<&str>) -> String {

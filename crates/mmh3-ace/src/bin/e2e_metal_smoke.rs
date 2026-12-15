@@ -68,7 +68,7 @@ impl<'a> MetalSession<'a> {
         for &tok in prompt_new {
             hidden = Some(
                 self.lm
-                    .forward_hidden(self.position, tok, self.table)
+                    .forward_hidden(self.position, tok)
                     .unwrap(),
             );
             self.position += 1;
@@ -91,7 +91,7 @@ impl<'a> MetalSession<'a> {
             }
             hidden = self
                 .lm
-                .forward_hidden(self.position, token, self.table)
+                .forward_hidden(self.position, token)
                 .unwrap();
             self.position += 1;
         }
