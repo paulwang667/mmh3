@@ -2773,3 +2773,4 @@ kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
     if (lane == 0)
         y[r] = total;
 }
+
