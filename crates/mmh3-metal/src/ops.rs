@@ -1225,6 +1225,50 @@ impl Array {
         )
     }
 
+    /// Fused whole-sequence GDN scan (DiT tower): one dispatch per
+    /// layer. `self` is qkv_all [len, channels]; a/b are [len, vh],
+    /// z is [len, vh*dv]. Returns (gated [len, vh*dv], post-conv q
+    /// [len, kh*dk]). Requires dk=dv=128.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_scan_fused(
+        &self,
+        a: &Self,
+        b: &Self,
+        z: &Self,
+        conv_w: &Self,
+        dt_bias: &Self,
+        neg_exp_a: &Self,
+        norm_w: &Self,
+        vh: usize,
+        dk: usize,
+        dv: usize,
+        kh: usize,
+        len: usize,
+        reverse: bool,
+    ) -> Result<(Self, Self)> {
+        let channels = self.cols;
+        if dk != 128 || dv != 128 || self.rows != len || channels != kh * dk * 3 {
+            return Err(Error::new("gdn_scan_fused shape mismatch".into()));
+        }
+        let gated = Self::empty(self.device(), len, vh * dv)?;
+        let q_out = Self::empty(self.device(), len, kh * dk)?;
+        self.device().run(
+            "spec_gdn_scan_fused",
+            &[
+                &self.buffer, &a.buffer, &b.buffer, &z.buffer,
+                &conv_w.buffer, &dt_bias.buffer, &neg_exp_a.buffer,
+                &norm_w.buffer, &gated.buffer, &q_out.buffer,
+            ],
+            &[
+                vh as u32, dk as u32, dv as u32, kh as u32,
+                channels as u32, len as u32, reverse as u32,
+            ],
+            vh,
+            true,
+        )?;
+        Ok((gated, q_out))
+    }
+
     /// Bottleneck split `[8*c8, t]` -> `[c8*t, 8]`:
     /// `out[c][t][f] = in[c*8 + f][t]`.
     pub fn split_freq(&self, c8: usize, t: usize) -> Result<Self> {

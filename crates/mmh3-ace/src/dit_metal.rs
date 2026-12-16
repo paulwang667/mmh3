@@ -222,65 +222,39 @@ impl ResidentTower {
     ) -> MR<(Array, Array)> {
         let d = &self.dims;
         let channels = d.key_heads * d.key_dim * 3;
-        let state = err(Array::zeros(device, 1, d.value_heads * d.key_dim * d.value_dim))?;
-        let conv_state = err(Array::zeros(device, channels, d.conv_kernel - 1))?;
-        let mut rows: Vec<Array> = Vec::with_capacity(len);
-        let mut q_rows: Vec<Array> = Vec::with_capacity(len);
-        let order: Vec<usize> = if reverse {
-            (0..len).rev().collect()
-        } else {
-            (0..len).collect()
-        };
-        // Outputs indexed by original position.
-        let mut out_rows: Vec<Option<Array>> = (0..len).map(|_| None).collect();
-        let mut q_out: Vec<Option<Array>> = (0..len).map(|_| None).collect();
+        let _ = channels;
         let w_qkv = layer.w_qkv.as_ref().unwrap();
         let w_z = layer.w_z.as_ref().unwrap();
         let w_a = layer.w_a.as_ref().unwrap();
         let w_b = layer.w_b.as_ref().unwrap();
         let w_out = layer.w_out.as_ref().unwrap();
-        // Batched projections for the whole sequence; only the
-        // recurrent conv/delta steps run per position.
+        // Batched projections, then one fused whole-sequence scan
+        // kernel (conv + L2norm + delta rule + gated norm in-kernel).
         let qkv_all = dit_lin(normed, w_qkv, None)?;
         let z_all = dit_lin(normed, w_z, None)?;
         let a_all = err(normed.linear(w_a))?;
         let b_all = err(normed.linear(w_b))?;
-        for pos in order {
-            let qkv = err(qkv_all.slice(pos, 1, 0, channels))?;
-            let mixed = err(qkv.conv1d_step(&conv_state, layer.conv_w.as_ref().unwrap()))?;
-            q_out[pos] = Some(err(mixed.slice(0, 1, 0, d.key_heads * d.key_dim))?);
-            let (q, k, v) = err(mixed.expand_qkv(d.key_heads, d.value_heads, d.key_dim, d.value_dim))?;
-            let a = err(a_all.slice(pos, 1, 0, d.value_heads))?;
-            let b = err(b_all.slice(pos, 1, 0, d.value_heads))?;
-            let a_dt = err(a.add(layer.dt_bias.as_ref().unwrap()))?;
-            let sp = err(a_dt.softplus())?;
-            let g = err(sp.mul(layer.neg_exp_a.as_ref().unwrap()))?;
-            let beta = err(b.sigmoid())?;
-            let o = err(state.delta_step(&q, &k, &v, &g, &beta, d.value_heads, d.key_dim, d.value_dim))?;
-            let normed_o = err(o.norm(layer.norm_w.as_ref().unwrap(), 1e-6, false))?;
-            let z = err(z_all.slice(pos, 1, 0, d.value_heads * d.value_dim))?;
-            let z_reshaped = err(z.reshape(d.value_heads, d.value_dim))?;
-            let silu_z = err(z_reshaped.unary(1, 1.0))?;
-            let gated = err(normed_o.mul(&silu_z))?;
-            out_rows[pos] = Some(err(gated.reshape(1, d.value_heads * d.value_dim))?);
+        let prof = std::env::var("ACE_DIT_PROFILE").is_ok();
+        let t_scan = std::time::Instant::now();
+        let (gated_all, q_all) = err(qkv_all.gdn_scan_fused(
+            &a_all,
+            &b_all,
+            &z_all,
+            layer.conv_w.as_ref().unwrap(),
+            layer.dt_bias.as_ref().unwrap(),
+            layer.neg_exp_a.as_ref().unwrap(),
+            layer.norm_w.as_ref().unwrap(),
+            d.value_heads,
+            d.key_dim,
+            d.value_dim,
+            d.key_heads,
+            len,
+            reverse,
+        ))?;
+        if prof {
+            eprintln!("[dit-profile] gdn fused scan ({len} rows): {:.3}s", t_scan.elapsed().as_secs_f32());
         }
-        for slot in out_rows {
-            rows.push(slot.unwrap());
-        }
-        for slot in q_out {
-            q_rows.push(slot.unwrap());
-        }
-        let gated_all = if len == 1 {
-            rows.into_iter().next().unwrap()
-        } else {
-            err(Array::concat(&rows, false))?
-        };
         let mixed_all = dit_lin(&gated_all, w_out, None)?;
-        let q_all = if len == 1 {
-            q_rows.into_iter().next().unwrap()
-        } else {
-            err(Array::concat(&q_rows, false))?
-        };
         Ok((mixed_all, q_all))
     }
 
