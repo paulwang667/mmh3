@@ -308,8 +308,30 @@ impl Array {
         Ok(out)
     }
 
-    /// Fused gate+up Q4_K projections with SwiGLU: `silu(self @ gate) * (self @ up)`
-    /// in one dispatch (both dots computed per output element).
+    /// SIMD-group cooperative variant of [`Self::linear_q8_0`];
+    /// 32 lanes share each output row. Requires cols%32==0 and
+    /// the same Q8_0 weight layout.
+    pub fn linear_q8_0_simd(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
+        if self.rows != 1 || self.cols != cols || cols % 32 != 0
+            || weights.0.bytes != rows * (cols / 32) * 34
+        {
+            return Err(Error::new("q8_0_matvec_simd shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), rows, 1)?;
+        self.device().run(
+            "q8_0_matvec_simd",
+            &[weights, &self.buffer, &out.buffer],
+            &[rows as u32, cols as u32],
+            rows,
+            true,
+        )?;
+        // Kernel writes y[r] flat; transpose to the [1,rows] layout
+        // expected by every caller of linear_q8_0.
+        out.transpose()
+    }
+
+    /// Fused gate+up Q4_K projections with SwiGLU:
+    /// `silu(self @ gate) * (self @ up)` in one dispatch.
     pub fn swiglu_q4k(&self, gate: &Buffer, up: &Buffer, rows: usize, cols: usize) -> Result<Self> {
         if self.rows != 1 || self.cols != cols {
             return Err(Error::new(

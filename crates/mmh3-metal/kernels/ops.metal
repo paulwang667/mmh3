@@ -2734,3 +2734,42 @@ kernel void spec_gdn_step_fused(device const float *qkv [[buffer(0)]],
         gated[h * dv + tid] = ov * scalars[0] * norm_w[tid] * silu_z;
     }
 }
+
+// SIMD-group cooperative Q8_0 matvec: 32 lanes split the 2048-wide
+// dot, then a tree sum. One SIMD group per output row; blocks are
+// distributed round-robin so all lanes finish together. Keeps the
+// CPU Q8_0 scale-per-block order within each lane's partial.
+kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
+                             device const float *x [[buffer(1)]],
+                             device float *y [[buffer(2)]],
+                             constant uint *p [[buffer(3)]],
+                             uint lane [[thread_index_in_threadgroup]],
+                             uint sg [[threadgroup_position_in_grid]]) {
+    const uint rows = p[0], cols = p[1];
+    const uint r = sg;
+    if (r >= rows)
+        return;
+    const uint blocks = cols / 32;
+    device const uchar *row = w + r * blocks * 34;
+    float partial = 0.0f;
+    for (uint b = lane; b < blocks; b += 32) {
+        device const uchar *blk = row + b * 34;
+        const float d = float(((device const half *)blk)[0]);
+        const uint base = b * 32;
+        device const uchar *v = blk + 2;
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        for (uint j = 0; j < 8; ++j) {
+            const uint at = j * 4;
+            p0 += float(q8_0_sbyte(v[at])) * x[base + at];
+            p1 += float(q8_0_sbyte(v[at + 1])) * x[base + at + 1];
+            p2 += float(q8_0_sbyte(v[at + 2])) * x[base + at + 2];
+            p3 += float(q8_0_sbyte(v[at + 3])) * x[base + at + 3];
+        }
+        partial += d * ((p0 + p1) + (p2 + p3));
+    }
+    // 32-lane SIMD reduction; lane argument is thread_index_in_threadgroup,
+    // which equals the lane id for a 32-wide SIMD group.
+    const float total = simd_sum(partial);
+    if (lane == 0)
+        y[r] = total;
+}

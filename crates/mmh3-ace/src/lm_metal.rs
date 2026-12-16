@@ -40,7 +40,7 @@ pub fn lin_pub(x: &Array, w: &LinAlg) -> MR<Array> {
 fn lin(x: &Array, w: &LinAlg) -> MR<Array> {
     match w {
         LinAlg::F32(a) => err(x.linear(a)),
-        LinAlg::Q8 { buf, rows, cols } => err(x.linear_q8_0(buf, *rows, *cols)),
+        LinAlg::Q8 { buf, rows, cols } => err(x.linear_q8_0_simd(buf, *rows, *cols)),
     }
 }
 
