@@ -546,11 +546,16 @@ impl LmMetal {
         let bounds = self.cfg.stage_bounds();
         let sampling = if greedy { Sampling::greedy() } else { Sampling::defaults(stage) };
         let mut rng = Rng::new(seed);
+        // Block prefill (FP32 batched path) in 256-token chunks: the
+        // sequential Q8_0 path spends most of long-prefix time in
+        // per-token dispatch latency. States/hidden carry over
+        // exactly; subsequent decode steps use the Q8_0 path.
         let mut position = 0usize;
         let mut hidden = None;
-        for &t in prefix_ids {
-            hidden = Some(self.forward_hidden(position, t)?);
-            position += 1;
+        for chunk in prefix_ids.chunks(256) {
+            let (hs, _) = self.forward_block(position, chunk, &[])?;
+            hidden = Some(hs.last().expect("chunk hidden").clone());
+            position += chunk.len();
         }
         let mut hidden = hidden.ok_or("generate_stage: empty prefix")?;
         let mut ids: Vec<u64> = Vec::new();

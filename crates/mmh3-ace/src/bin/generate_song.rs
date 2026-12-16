@@ -75,7 +75,12 @@ fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
             return l;
         }
     }
-    if lyrics.chars().any(|c| c.is_alphabetic()) {
+    if lyrics
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        "zh".to_owned()
+    } else if lyrics.chars().any(|c| c.is_alphabetic()) {
         "en".to_owned()
     } else {
         "zxx".to_owned()
@@ -91,7 +96,10 @@ fn main() {
         arg_value(&args, "--out").unwrap_or_else(|| "ace-music/songs/song.wav".to_owned());
     let opts = SongOptions {
         caption: arg_value(&args, "--caption").unwrap_or_else(|| "test caption solo piano".to_owned()),
-        lyrics: arg_value(&args, "--lyrics").unwrap_or_else(|| "la la la".to_owned()),
+        lyrics: match arg_value(&args, "--lyrics-file") {
+            Some(f) => std::fs::read_to_string(&f).unwrap_or_else(|_| "la la la".to_owned()),
+            None => arg_value(&args, "--lyrics").unwrap_or_else(|| "la la la".to_owned()),
+        },
         duration: arg_value(&args, "--duration").and_then(|v| v.parse().ok()),
         abc: !args.iter().any(|a| a == "--no-abc"),
         seed: arg_value(&args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(42),

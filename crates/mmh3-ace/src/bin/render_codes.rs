@@ -27,7 +27,10 @@ fn main() {
         .map(|s| s.parse::<u64>().unwrap())
         .collect();
     let caption = arg_value(&args, "--caption").unwrap_or_default();
-    let lyrics = arg_value(&args, "--lyrics").unwrap_or_default();
+    let lyrics = match arg_value(&args, "--lyrics-file") {
+        Some(f) => std::fs::read_to_string(&f).unwrap_or_default(),
+        None => arg_value(&args, "--lyrics").unwrap_or_default(),
+    };
     let duration: f64 = arg_value(&args, "--duration").and_then(|v| v.parse().ok()).unwrap_or(30.0);
     let seed: u64 = arg_value(&args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(42);
     let language = arg_value(&args, "--language").unwrap_or_else(|| "zxx".to_owned());
