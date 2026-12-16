@@ -971,6 +971,11 @@ impl Array {
         let tapcin = kh * kw * cin;
         let slice_pixels = ((64 * 1024 * 1024 / 4) / tapcin.max(1)).max(1).min(pixels);
         let mut parts: Vec<Self> = Vec::new();
+        let sync_point = if std::env::var("ACE_NO_SYNC_SLICE").is_ok() {
+            "none".to_owned()
+        } else {
+            "add".to_owned()
+        };
         let mut row0 = 0usize;
         while row0 < pixels {
             let n = slice_pixels.min(pixels - row0);
@@ -988,14 +993,18 @@ impl Array {
             )?;
             let y = cols.linear(weight)?;
             let y = y.add(bias)?;
-            // Synchronize per slice: at large sizes, dropping `cols`
-            // here let its buffer be recycled for a later slice while
-            // this slice's queued work was still reading it, yielding
-            // nondeterministic corruption (observed vs the CPU
-            // reference at 128-frame decoder chunks; a per-slice sync
-            // removes it). Until the runtime recycle path is fixed,
-            // keep the drain.
-            let _ = self.device().synchronize();
+            // Synchronize per slice: without it, large in-network
+            // im2col chains corrupt outputs (cos vs CPU reference
+            // drops to ~0.97 at 128-frame chunks; any per-slice
+            // drain point fixes it, stride>=4 does not). Root cause
+            // unidentified despite testing recycle-path variants
+            // (direct-reusable removal, drain-all flush, alloc-flush
+            // removal) and hold-cols buffering, none of which fixed
+            // it; isolated im2col calls are correct even unsynced.
+            // Keep the drain (measured cost is small vs MPS GEMM).
+            if sync_point == "add" {
+                let _ = self.device().synchronize();
+            }
             parts.push(y);
             row0 += n;
         }
