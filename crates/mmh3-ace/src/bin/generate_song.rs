@@ -224,6 +224,8 @@ fn main() {
         timesignature: arg_value(&args, "--timesignature"),
         greedy: args.iter().any(|a| a == "--greedy"),
         dspark: args.iter().any(|a| a == "--dspark"),
+        temp_override: arg_value(&args, "--temperature").and_then(|v| v.parse().ok()),
+        top_p_override: arg_value(&args, "--top-p").and_then(|v| v.parse().ok()),
     };
     let nfe: usize = arg_value(&args, "--nfe").and_then(|v| v.parse().ok()).unwrap_or(16);
     let latent_in = arg_value(&args, "--latent-in");

@@ -541,10 +541,20 @@ impl LmMetal {
         tok: &mmh3_core::tokenizer::Tokenizer,
         marker: Option<&str>,
         greedy: bool,
+        temp_override: Option<f64>,
+        top_p_override: Option<f64>,
     ) -> MR<(Vec<u64>, String)> {
         self.reset();
         let bounds = self.cfg.stage_bounds();
-        let sampling = if greedy { Sampling::greedy() } else { Sampling::defaults(stage) };
+        let mut sampling = if greedy { Sampling::greedy() } else { Sampling::defaults(stage) };
+        if !greedy {
+            if let Some(t) = temp_override {
+                sampling.temperature = t.clamp(0.05, 2.0);
+            }
+            if let Some(p) = top_p_override {
+                sampling.top_p = p.clamp(0.0, 1.0);
+            }
+        }
         let mut rng = Rng::new(seed);
         // Block prefill (FP32 batched path) in 256-token chunks: the
         // sequential Q8_0 path spends most of long-prefix time in

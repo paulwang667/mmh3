@@ -35,6 +35,8 @@ pub struct SongOptions {
     pub timesignature: Option<String>,
     pub greedy: bool,
     pub dspark: bool,
+    pub temp_override: Option<f64>,
+    pub top_p_override: Option<f64>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -310,7 +312,7 @@ pub fn generate_tokens(
             prefix_ids.extend(tok.encode(&seeded_text).iter().map(|&i| i as u64));
         }
         let plan_seed = seed + attempt * COT_RETRY_SEED_STRIDE;
-        let (_ids, text) = lm.generate_stage(&prefix_ids, 1024, Stage::Plan, plan_seed, tok, Some("</think>"), opts.greedy)?;
+        let (_ids, text) = lm.generate_stage(&prefix_ids, 1024, Stage::Plan, plan_seed, tok, Some("</think>"), opts.greedy, opts.temp_override, opts.top_p_override)?;
         let mut full_text = format!("{seeded_text}{text}");
         // Given-field forcing rounds.
         let mut outcome: Result<String, String> = Err("incomplete plan".into());
@@ -327,7 +329,7 @@ pub fn generate_tokens(
                 Some(cut) => {
                     let mut cont: Vec<u64> = tok.encode(&chat).iter().map(|&i| i as u64).collect();
                     cont.extend(tok.encode(&cut).iter().map(|&i| i as u64));
-                    let (_i2, text2) = lm.generate_stage(&cont, 1024, Stage::Plan, plan_seed, tok, Some("</think>"), opts.greedy)?;
+                    let (_i2, text2) = lm.generate_stage(&cont, 1024, Stage::Plan, plan_seed, tok, Some("</think>"), opts.greedy, opts.temp_override, opts.top_p_override)?;
                     full_text = format!("{cut}{text2}");
                 }
             }
@@ -380,7 +382,7 @@ pub fn generate_tokens(
     let music_prefix_text = if opts.abc {
         let prefix = format!("{chat}{plan}\n<abc>\n");
         let prefix_ids: Vec<u64> = tok.encode(&prefix).iter().map(|&i| i as u64).collect();
-        let (_ids, text) = lm.generate_stage(&prefix_ids, 8192, Stage::Abc, seed, tok, Some("</abc>"), opts.greedy)?;
+        let (_ids, text) = lm.generate_stage(&prefix_ids, 8192, Stage::Abc, seed, tok, Some("</abc>"), opts.greedy, opts.temp_override, opts.top_p_override)?;
         let truncated = match text.find("</abc>") {
             Some(pos) => text[..pos + "</abc>".len()].to_owned(),
             None => text.clone(),
@@ -409,11 +411,17 @@ pub fn generate_tokens(
     let (ids, _text) = if opts.dspark {
         match drafter.as_deref_mut() {
             Some(d) => {
-                let sampling = if opts.greedy {
+                let mut sampling = if opts.greedy {
                     crate::generate::Sampling::greedy()
                 } else {
                     crate::generate::Sampling::defaults(Stage::Music)
                 };
+                if let Some(t) = opts.temp_override {
+                    sampling.temperature = t.clamp(0.05, 2.0);
+                }
+                if let Some(p) = opts.top_p_override {
+                    sampling.top_p = p.clamp(0.0, 1.0);
+                }
                 let (ids, stats) = generate_music_speculative(
                     lm,
                     d,
@@ -437,10 +445,10 @@ pub fn generate_tokens(
                 );
                 (ids, String::new())
             }
-            None => lm.generate_stage(&prefix_ids, music_limit, Stage::Music, seed + 1, tok, None, opts.greedy)?,
+            None => lm.generate_stage(&prefix_ids, music_limit, Stage::Music, seed + 1, tok, None, opts.greedy, opts.temp_override, opts.top_p_override)?,
         }
     } else {
-        lm.generate_stage(&prefix_ids, music_limit, Stage::Music, seed + 1, tok, None, opts.greedy)?
+        lm.generate_stage(&prefix_ids, music_limit, Stage::Music, seed + 1, tok, None, opts.greedy, opts.temp_override, opts.top_p_override)?
     };
     let (first, last) = bounds;
     let codes: Vec<u64> = ids
