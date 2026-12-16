@@ -1008,6 +1008,55 @@ impl Array {
         t.reshape(cout * out_h, out_w)
     }
 
+    /// Tiled direct Conv2d (same layouts as [`Self::conv2d`]): 16x16
+    /// output tiles x 8 output channels per threadgroup, input tiles
+    /// staged in threadgroup memory. No im2col materialization and
+    /// no per-slice host synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_tiled(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        cin: usize,
+        h: usize,
+        w: usize,
+        cout: usize,
+        kh: usize,
+        kw: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Result<Self> {
+        if self.rows != cin * h
+            || self.cols != w
+            || weight.len() != cout * kh * kw * cin
+            || bias.len() != cout
+            || kh > h + 2 * pad_h
+            || kw > w + 2 * pad_w
+            || kh > 7
+            || kw > 7
+        {
+            return Err(Error::new("conv2d_tiled shape mismatch".into()));
+        }
+        let out_h = h + 2 * pad_h + 1 - kh;
+        let out_w = w + 2 * pad_w + 1 - kw;
+        let pixels = out_h * out_w;
+        let out = Self::empty(self.device(), cout * out_h, out_w)?;
+        let ntb = out_h.div_ceil(16) * out_w.div_ceil(16);
+        let groups = ntb * cout.div_ceil(8);
+        self.device().run(
+            "spec_conv2d_tiled",
+            &[&self.buffer, &weight.buffer, &bias.buffer, &out.buffer],
+            &[
+                cout as u32, pixels as u32, cin as u32, h as u32, w as u32,
+                out_h as u32, out_w as u32, kh as u32, kw as u32,
+                pad_h as u32, pad_w as u32, ntb as u32,
+            ],
+            groups,
+            true,
+        )?;
+        Ok(out)
+    }
+
     /// Transposed Conv2d (gather form) over a channel-plane activation
     /// `[cin*h, w]`; weight `[cout][kh][kw][cin]` flattened. Output
     /// size `(h-1)*sh + kh - 2*pad_h` by `(w-1)*sw + kw - 2*pad_w`.

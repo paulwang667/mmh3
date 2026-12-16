@@ -2423,3 +2423,80 @@ kernel void spec_upsample_zeros(device const float *x, device float *y,
     }
     y[i] = v;
 }
+
+// Tiled direct Conv2d: one threadgroup computes a 16x16 output tile
+// for a block of 8 output channels. Input tiles are staged in
+// threadgroup memory per input-channel block of 16, so each input
+// element is read once per output-channel block instead of once per
+// (output channel, tap). No im2col materialization, no host sync.
+// p = [cout, pixels, cin, H, W, Hout, Wout, kh, kw, pad_h, pad_w, num_tile_blocks]
+kernel void spec_conv2d_tiled(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                              device const float *bias [[buffer(2)]], device float *y [[buffer(3)]],
+                              constant uint *p [[buffer(4)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint gid [[threadgroup_position_in_grid]]) {
+    const uint cout = p[0], pixels = p[1], cin = p[2], H = p[3], W = p[4];
+    const uint Hout = p[5], Wout = p[6], kh = p[7], kw = p[8];
+    const int ph = (int)p[9], pw = (int)p[10];
+    const uint ntb = p[11];
+    const uint tiles_x = (Wout + 15) / 16;
+    const uint pix_block = gid % ntb;
+    const uint oc_block = gid / ntb;
+    const uint tile_y = pix_block / tiles_x;
+    const uint tile_x = pix_block % tiles_x;
+    const uint ty = tid / 16, tx = tid % 16;
+    const uint oy = tile_y * 16 + ty;
+    const uint ox = tile_x * 16 + tx;
+    const bool valid = oy < Hout && ox < Wout;
+    const uint pix = oy * Wout + ox;
+    const uint tile_h = kh + 15;
+    const uint tile_w = kw + 15;
+    threadgroup float tile[8 * 22 * 22];
+    float acc[8];
+    const uint oc0 = oc_block * 8;
+    for (uint oc = 0; oc < 8; oc++)
+        acc[oc] = (oc0 + oc < cout) ? bias[oc0 + oc] : 0.0f;
+    const uint tapcin = kh * kw * cin;
+    const int oy0 = (int)(tile_y * 16) - ph;
+    const int ox0 = (int)(tile_x * 16) - pw;
+    for (uint ic0 = 0; ic0 < cin; ic0 += 8) {
+        const uint icb = min(8u, cin - ic0);
+        const uint elems = icb * tile_h * tile_w;
+        for (uint e = tid; e < elems; e += 256) {
+            const uint ic = e / (tile_h * tile_w);
+            const uint rem = e % (tile_h * tile_w);
+            const int sy = oy0 + (int)(rem / tile_w);
+            const int sx = ox0 + (int)(rem % tile_w);
+            float v = 0.0f;
+            if (sy >= 0 && sy < (int)H && sx >= 0 && sx < (int)W) {
+                v = x[(ic0 + ic) * H * W + (uint)sy * W + (uint)sx];
+            }
+            tile[e] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid) {
+            for (uint dy = 0; dy < kh; dy++) {
+                for (uint dx = 0; dx < kw; dx++) {
+                    const uint tap = dy * kw + dx;
+                    for (uint ic = 0; ic < icb; ic++) {
+                        const float v = tile[(ic * tile_h + dy + ty) * tile_w + dx + tx];
+                        const uint wbase = tap * cin + ic0 + ic;
+                        for (uint oc = 0; oc < 8; oc++) {
+                            if (oc0 + oc < cout) {
+                                acc[oc] += w[(oc0 + oc) * tapcin + wbase] * v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (valid) {
+        for (uint oc = 0; oc < 8; oc++) {
+            if (oc0 + oc < cout) {
+                y[(oc0 + oc) * pixels + pix] = acc[oc];
+            }
+        }
+    }
+}

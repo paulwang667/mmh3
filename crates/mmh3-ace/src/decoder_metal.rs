@@ -244,14 +244,23 @@ impl SpecDecoderMetal {
         let mut cur = err(z.reshape(8 * c0 * t_latent, 8))?;
         let mut h = t_latent;
         let mut freq = 8usize;
-        for (bw, (im, om, st)) in self.stream.iter().zip(STREAM_SPECS.iter()) {
+        let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
+        for (si, (bw, (im, om, st))) in self.stream.iter().zip(STREAM_SPECS.iter()).enumerate() {
             let cin = im * c0;
             let cout = om * c0;
+            let t_stage = std::time::Instant::now();
             cur = self.decoder_block(bw, &cur, cin, h, freq, cout, *st)?;
+            if prof {
+                let _ = self.device.synchronize();
+                eprintln!(
+                    "[dec-profile] stage{si} cin={cin} h={h} f={freq} cout={cout}: {:.3}s",
+                    t_stage.elapsed().as_secs_f32()
+                );
+            }
             h *= st.0;
             freq *= st.1;
         }
-        err(cur.conv2d_im2col(&self.out_w, &self.out_b, c0, h, freq, 2, 7, 7, 3, 3))
+        err(cur.conv2d(&self.out_w, &self.out_b, c0, h, freq, 2, 7, 7, 3, 3))
     }
 
     fn network(&self, latent: &[f32]) -> MR<(Vec<f32>, Vec<f32>, usize)> {
@@ -270,13 +279,27 @@ impl SpecDecoderMetal {
         let z3 = err(z2.snake_beta(&self.bn_act2.0, &self.bn_act2.1, 1))?;
         let z4 = self.conv1x1(&z3, 64 * c0, frames, 64 * c0, &self.bn_conv2_w, &self.bn_conv2_b)?;
         let z5 = err(z4.add(&shortcut))?;
+        let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
+        let t_bn = std::time::Instant::now();
+        let _ = self.device.synchronize();
         let t3 = err(z5.split_freq(8 * c0, frames))?;
         let z = self.decoder_block(&self.pre_split, &t3, 8 * c0, frames, 8, 16 * c0, (1, 1))?;
         let half_rows = 8 * c0 * frames;
         let left = err(z.slice(0, half_rows, 0, 8))?;
         let right = err(z.slice(half_rows, half_rows, 0, 8))?;
+        if prof {
+            eprintln!("[dec-profile] bottleneck+pre_split: {:.2}s", t_bn.elapsed().as_secs_f32());
+        }
+        let t_br = std::time::Instant::now();
         let ls = err(self.branch(&left, frames)?.to_f32())?;
+        if prof {
+            eprintln!("[dec-profile] branch_left(+sync): {:.2}s", t_br.elapsed().as_secs_f32());
+        }
+        let t_br2 = std::time::Instant::now();
         let rs = err(self.branch(&right, frames)?.to_f32())?;
+        if prof {
+            eprintln!("[dec-profile] branch_right(+sync): {:.2}s", t_br2.elapsed().as_secs_f32());
+        }
         let t_out = ls.len() / (2 * 2048);
         Ok((ls, rs, t_out))
     }
