@@ -2623,3 +2623,114 @@ kernel void spec_gdn_scan_fused(device const float *qkv [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// Fused single-token GDN step for the looped Qwen3.5 LM. One
+// threadgroup per value head runs depthwise conv1d(SiLU) with a
+// persistent 3-tap state, q/k L2 norms, one delta-rule recurrence
+// step on an fp32 [dk][dv] state, and the RMSNorm-gated epilogue,
+// replacing ~10 separate dispatches per layer per token.
+// Buffers: qkv[channels], a[vh], b[vh], z[vh*dv], conv_w[channels,4],
+//          dt_bias[vh], neg_exp_a[vh], norm_w[dv], s[vh*dk*dv],
+//          conv[channels,3], gated[vh*dv], s_out, conv_out
+// p = [vh, dk, dv, kh, channels]
+kernel void spec_gdn_step_fused(device const float *qkv [[buffer(0)]],
+                                device const float *a_all [[buffer(1)]],
+                                device const float *b_all [[buffer(2)]],
+                                device const float *z_all [[buffer(3)]],
+                                device const float *conv_w [[buffer(4)]],
+                                device const float *dt_bias [[buffer(5)]],
+                                device const float *neg_exp_a [[buffer(6)]],
+                                device const float *norm_w [[buffer(7)]],
+                                device const float *s [[buffer(8)]],
+                                device const float *conv [[buffer(9)]],
+                                device float *gated [[buffer(10)]],
+                                device float *s_out [[buffer(11)]],
+                                device float *conv_out [[buffer(12)]],
+                                constant uint *p [[buffer(13)]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint h [[threadgroup_position_in_grid]]) {
+    const uint vh = p[0], dk = p[1], dv = p[2], kh = p[3], channels = p[4];
+    if (h >= vh)
+        return;
+    const uint kh_h = h % kh;
+    const uint k_half = dk / 2;
+    const uint vcol = tid % dv;
+    const uint koff = (tid >= dv) ? k_half : 0;
+    threadgroup float mixed[384];
+    threadgroup float qn[128];
+    threadgroup float kn[128];
+    threadgroup float part[256];
+    threadgroup float scalars[2];
+    // depthwise conv1d step, 384 channels per head
+    for (uint c = tid; c < 384; c += 256) {
+        const uint gc = (c < dk) ? (kh_h * dk + c)
+                      : (c < 2 * dk) ? (kh * dk + kh_h * dk + (c - dk))
+                                     : (2 * kh * dk + h * dv + (c - 2 * dk));
+        const float xv = qkv[gc];
+        const float s0 = conv[gc * 3], s1 = conv[gc * 3 + 1], s2 = conv[gc * 3 + 2];
+        const float acc = conv_w[gc * 4] * s0 + conv_w[gc * 4 + 1] * s1 +
+                          conv_w[gc * 4 + 2] * s2 + conv_w[gc * 4 + 3] * xv;
+        mixed[c] = acc / (1.0f + exp(-acc));
+        conv_out[gc * 3] = s1;
+        conv_out[gc * 3 + 1] = s2;
+        conv_out[gc * 3 + 2] = xv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float ssq = 0.0f, ssk = 0.0f;
+        for (uint j = 0; j < dk; j++) {
+            ssq += mixed[j] * mixed[j];
+            ssk += mixed[dk + j] * mixed[dk + j];
+        }
+        scalars[0] = rsqrt(ssq + 1e-6f) / sqrt(float(dk));
+        scalars[1] = rsqrt(ssk + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < dk) {
+        qn[tid] = mixed[tid] * scalars[0];
+        kn[tid] = mixed[dk + tid] * scalars[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // recurrence scalars
+    const float av = a_all[h] + dt_bias[h];
+    const float sp = av > 20.0f ? av : log(1.0f + exp(av));
+    const float decay = exp(sp * neg_exp_a[h]);
+    const float beta = 1.0f / (1.0f + exp(-b_all[h]));
+    float st[64];
+    for (uint j = 0; j < k_half; j++) {
+        st[j] = s[h * dk * dv + (koff + j) * dv + vcol] * decay;
+        s_out[h * dk * dv + (koff + j) * dv + vcol] = st[j];
+    }
+    float kvp = 0.0f;
+    for (uint j = 0; j < k_half; j++)
+        kvp += st[j] * kn[koff + j];
+    part[tid] = kvp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float kv = part[vcol] + part[vcol + dv];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float d = (mixed[2 * dk + vcol] - kv) * beta;
+    float outp = 0.0f;
+    for (uint j = 0; j < k_half; j++) {
+        st[j] += kn[koff + j] * d;
+        s_out[h * dk * dv + (koff + j) * dv + vcol] = st[j];
+        outp += st[j] * qn[koff + j];
+    }
+    part[tid] = outp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float ov = part[vcol] + part[vcol + dv];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    part[tid] = (tid < dv) ? ov * ov : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float ss = 0.0f;
+        for (uint j = 0; j < dv; j++)
+            ss += part[j];
+        scalars[0] = rsqrt(ss / float(dv) + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < dv) {
+        const float zv = z_all[h * dv + tid];
+        const float silu_z = zv / (1.0f + exp(-zv));
+        gated[h * dv + tid] = ov * scalars[0] * norm_w[tid] * silu_z;
+    }
+}

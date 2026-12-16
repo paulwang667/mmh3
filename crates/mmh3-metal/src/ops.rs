@@ -1225,6 +1225,51 @@ impl Array {
         )
     }
 
+    /// Fused single-token GDN step (looped LM). `self` is qkv
+    /// `[1, channels]`; `state.s` is `[1, vh*dk*dv]`, `state.conv`
+    /// is `[channels, 3]` (both updated in place via fresh output
+    /// buffers). Returns `gated` `[1, vh*dv]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_fused(
+        &self,
+        a: &Self,
+        b: &Self,
+        z: &Self,
+        conv_w: &Self,
+        dt_bias: &Self,
+        neg_exp_a: &Self,
+        norm_w: &Self,
+        s: &Self,
+        conv: &Self,
+        s_out: &Self,
+        conv_out: &Self,
+        vh: usize,
+        dk: usize,
+        dv: usize,
+        kh: usize,
+        channels: usize,
+    ) -> Result<Self> {
+        if dk != 128 || dv != 128 || self.len() != channels || s.len() != vh * dk * dv
+            || conv.len() != channels * 3 || a.len() != vh || b.len() != vh
+            || z.len() != vh * dv || conv_w.len() != channels * 4
+        {
+            return Err(Error::new("gdn_step_fused shape mismatch".into()));
+        }
+        let gated = Self::empty(self.device(), 1, vh * dv)?;
+        self.device().run(
+            "spec_gdn_step_fused",
+            &[
+                &self.buffer, &a.buffer, &b.buffer, &z.buffer,
+                &conv_w.buffer, &dt_bias.buffer, &neg_exp_a.buffer, &norm_w.buffer,
+                &s.buffer, &conv.buffer, &gated.buffer, &s_out.buffer, &conv_out.buffer,
+            ],
+            &[vh as u32, dk as u32, dv as u32, kh as u32, channels as u32],
+            vh,
+            true,
+        )?;
+        Ok(gated)
+    }
+
     /// Fused whole-sequence GDN scan (DiT tower): one dispatch per
     /// layer. `self` is qkv_all [len, channels]; a/b are [len, vh],
     /// z is [len, vh*dv]. Returns (gated [len, vh*dv], post-conv q

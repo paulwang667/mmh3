@@ -61,10 +61,13 @@ fn up_quant(
 }
 
 pub struct ResidentLinearState {
-    /// [1, value_heads*key_dim*value_dim], mutated in place by delta_step.
+    /// [1, value_heads*key_dim*value_dim], ping-pong buffers.
     pub s: Array,
-    /// [channels, kernel-1], mutated in place by conv1d_step.
+    pub s_alt: Array,
+    /// [channels, kernel-1], ping-pong buffers.
     pub conv: Array,
+    pub conv_alt: Array,
+    pub toggle: bool,
 }
 
 impl ResidentLinearState {
@@ -77,7 +80,10 @@ impl ResidentLinearState {
     ) -> MR<Self> {
         Ok(Self {
             s: err(Array::zeros(device, 1, value_heads * key_dim * value_dim))?,
+            s_alt: err(Array::zeros(device, 1, value_heads * key_dim * value_dim))?,
             conv: err(Array::zeros(device, channels, 3))?,
+            conv_alt: err(Array::zeros(device, channels, 3))?,
+            toggle: false,
         })
     }
 }
@@ -165,32 +171,37 @@ impl ResidentLinearLayer {
         let z = lin(&normed, &self.w_z)?;
         let a = err(normed.linear(&self.w_a))?;
         let b = err(normed.linear(&self.w_b))?;
-        let mixed = err(qkv.conv1d_step(&st.conv, &self.conv_w))?;
-        let (q, k, v) = err(mixed.expand_qkv(
-            self.value_heads,
+        // Fused single dispatch: conv1d+SiLU, q/k L2 norm, delta
+        // rule and RMSNorm-gated epilogue. Ping-pong state buffers.
+        let (s_in, s_out) = if st.toggle {
+            (&st.s_alt, &st.s)
+        } else {
+            (&st.s, &st.s_alt)
+        };
+        let (c_in, c_out) = if st.toggle {
+            (&st.conv_alt, &st.conv)
+        } else {
+            (&st.conv, &st.conv_alt)
+        };
+        let gated_flat = err(qkv.gdn_step_fused(
+            &a,
+            &b,
+            &z,
+            &self.conv_w,
+            &self.dt_bias,
+            &self.neg_exp_a,
+            &self.norm_w,
+            s_in,
+            c_in,
+            s_out,
+            c_out,
             self.value_heads,
             self.key_dim,
             self.value_dim,
-        ))?;
-        let a_dt = err(a.add(&self.dt_bias))?;
-        let sp = err(a_dt.softplus())?;
-        let g = err(sp.mul(&self.neg_exp_a))?;
-        let beta = err(b.sigmoid())?;
-        let o = err(st.s.delta_step(
-            &q,
-            &k,
-            &v,
-            &g,
-            &beta,
             self.value_heads,
-            self.key_dim,
-            self.value_dim,
+            qkv.len(),
         ))?;
-        let normed_o = err(o.norm(&self.norm_w, 1e-6, false))?;
-        let z_reshaped = err(z.reshape(self.value_heads, self.value_dim))?;
-        let silu_z = err(z_reshaped.unary(1, 1.0))?;
-        let gated = err(normed_o.mul(&silu_z))?;
-        let gated_flat = err(gated.reshape(1, self.value_heads * self.value_dim))?;
+        st.toggle = !st.toggle;
         let attn_out = lin(&gated_flat, &self.w_out)?;
         let stream = err(x.add(&attn_out))?;
         let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
@@ -666,7 +677,7 @@ impl LmMetal {
             let s_copy = err(Array::from_f32(&self.device, s_shape[0], s_shape[1], &err(st.s.to_f32())?))?;
             let c_shape = st.conv.shape();
             let c_copy = err(Array::from_f32(&self.device, c_shape[0], c_shape[1], &err(st.conv.to_f32())?))?;
-            linear.insert(*k, (s_copy, c_copy));
+            linear.insert(*k, (s_copy, c_copy, st.toggle));
         }
         let mut kv = std::collections::HashMap::new();
         for (k, st) in &self.kv_states {
@@ -683,7 +694,11 @@ impl LmMetal {
         self.linear_states = snap
             .linear
             .into_iter()
-            .map(|(k, (s, conv))| (k, ResidentLinearState { s, conv }))
+            .map(|(k, (s, conv, toggle))| {
+                let s_alt = Array::zeros(&self.device, s.shape()[0], s.shape()[1]).expect("state alloc");
+                let conv_alt = Array::zeros(&self.device, conv.shape()[0], conv.shape()[1]).expect("state alloc");
+                (k, ResidentLinearState { s, s_alt, conv, conv_alt, toggle })
+            })
             .collect();
         self.kv_states = snap
             .kv
@@ -933,7 +948,7 @@ enum FpBlockLayer {
 }
 
 pub struct BlockSnapshot {
-    linear: std::collections::HashMap<usize, (Array, Array)>,
+    linear: std::collections::HashMap<usize, (Array, Array, bool)>,
     kv: std::collections::HashMap<usize, (Option<Array>, Option<Array>)>,
     inj_write: Option<Array>,
 }
