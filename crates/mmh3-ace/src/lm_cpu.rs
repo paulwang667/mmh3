@@ -91,7 +91,19 @@ impl LmCpu {
         loop_cfg: &LoopConfig,
         depth: usize,
     ) -> Result<Self, String> {
-        let weights = LmWeights::open(lm_weights_path)?;
+        Self::open_with_prefix(lm_weights_path, cfg, loop_cfg, depth, "")
+    }
+
+    /// Like [`LmCpu::open`] but applies a tensor-name prefix, e.g.
+    /// `"thinker."` for the EdgeIn-Omni checkpoint.
+    pub fn open_with_prefix(
+        lm_weights_path: &Path,
+        cfg: LmTextConfig,
+        loop_cfg: &LoopConfig,
+        depth: usize,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let weights = LmWeights::open_with_prefix(lm_weights_path, prefix)?;
         let layout = logical_layout(loop_cfg, depth);
         Ok(Self {
             weights,

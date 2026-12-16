@@ -354,9 +354,74 @@ pub struct LmMetal {
     block_cache: std::cell::OnceCell<std::collections::HashMap<usize, FpBlockLayer>>,
     pub capture_layers: bool,
     pub layer_outputs: Vec<Vec<f32>>,
+    /// Plain (non-looped) stack: skip the ACE loop-injection boundary.
+    plain: bool,
 }
 
 impl LmMetal {
+    /// Open a plain Qwen3.5 stack (no looped visits, no injection), e.g.
+    /// the EdgeIn-Omni Thinker. `prefix` is a tensor-name prefix such as
+    /// `"thinker."`.
+    pub fn open_plain(
+        device: Device,
+        weights_path: &std::path::Path,
+        cfg: LmTextConfig,
+        prefix: &str,
+    ) -> MR<Self> {
+        let weights = LmWeights::open_with_prefix(weights_path, prefix)?;
+        let lm_cfg_hidden = cfg.hidden_size;
+        let lm_cfg_layers = cfg.num_layers;
+        let mut linear_layers = std::collections::HashMap::new();
+        let mut full_layers = std::collections::HashMap::new();
+        for physical in 0..cfg.num_layers {
+            if cfg.layer_types[physical] == "linear_attention" {
+                linear_layers.insert(
+                    physical,
+                    ResidentLinearLayer::from_weights(&device, &weights, &cfg, physical)?,
+                );
+            } else {
+                full_layers.insert(
+                    physical,
+                    ResidentFullLayer::from_weights(&device, &weights, &cfg, physical)?,
+                );
+            }
+        }
+        let final_data: Vec<f32> = weights
+            .f32_tensor(LmWeights::FINAL_NORM)?
+            .iter()
+            .map(|w| 1.0 + w)
+            .collect();
+        let final_norm = err(Array::from_f32(&device, 1, cfg.hidden_size, &final_data))?;
+        // Injection weights are unused in plain mode; small zero arrays keep
+        // the struct shape simple without loading loop/weights.safetensors.
+        let zero = err(Array::from_f32(&device, 1, 1, &[0.0]))?;
+        let zero_w = err(Array::from_f32(&device, 1, cfg.hidden_size, &vec![0.0; cfg.hidden_size]))?;
+        let zero_sq = err(Array::from_f32(&device, cfg.hidden_size, cfg.hidden_size, &vec![0.0; cfg.hidden_size * cfg.hidden_size]))?;
+        Ok(Self {
+            device,
+            cfg,
+            layout: (0..lm_cfg_layers).collect(),
+            linear_layers,
+            full_layers,
+            linear_states: std::collections::HashMap::new(),
+            kv_states: std::collections::HashMap::new(),
+            weights,
+            final_norm,
+            inj_proj: zero_sq,
+            inj_scale: zero_w.clone(),
+            inj_decay: zero_w,
+            inj_eps: 0.0,
+            inj_ortho: false,
+            inj_write: None,
+            table: crate::lm::InitialStateTable::new(lm_cfg_hidden, 1, 42),
+            embed_gpu: std::cell::OnceCell::new(),
+            block_cache: std::cell::OnceCell::new(),
+            capture_layers: false,
+            layer_outputs: Vec::new(),
+            plain: true,
+        })
+    }
+
     pub fn open(
         device: Device,
         weights_path: &std::path::Path,
@@ -422,6 +487,7 @@ impl LmMetal {
             block_cache: std::cell::OnceCell::new(),
             capture_layers: false,
             layer_outputs: Vec::new(),
+            plain: false,
         })
     }
 
@@ -445,7 +511,7 @@ impl LmMetal {
         }
         let layout = self.layout.clone();
         for (logical_index, &physical) in layout.iter().enumerate() {
-            if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
+            if !self.plain && physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
                 let visit = (logical_index - 8) / 8;
                 if visit == 0 {
                     let w = err(stream.linear(&self.inj_proj))?;
@@ -732,7 +798,7 @@ impl LmMetal {
         let layout = self.layout.clone();
         let cfg = self.cfg.clone();
         for (logical_index, &physical) in layout.iter().enumerate() {
-            if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
+            if !self.plain && physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
                 let visit = (logical_index - 8) / 8;
                 if visit == 0 {
                     let w = err(stream.linear(&self.inj_proj))?;

@@ -6,6 +6,7 @@
 //! `ace-music/IMPLEMENTATION_PLAN.md`.
 
 pub mod config;
+pub mod edgein;
 pub mod cpu_ops;
 pub mod decoder_cpu;
 pub mod engine;
