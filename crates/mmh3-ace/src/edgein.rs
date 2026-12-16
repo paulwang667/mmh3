@@ -132,15 +132,27 @@ impl EdgeInThinker {
             hidden = self.forward(token)?;
         }
         let mut out = Vec::new();
+        let mut forward_ns = 0u128;
+        let mut logits_ns = 0u128;
         for _ in 0..max_new {
+            let t = std::time::Instant::now();
             let logits = self.logits(&hidden)?;
+            logits_ns += t.elapsed().as_nanos();
             let token = argmax(&logits);
             out.push(token);
             if stops.contains(&token) {
                 break;
             }
+            let t = std::time::Instant::now();
             hidden = self.forward(token)?;
+            forward_ns += t.elapsed().as_nanos();
         }
+        eprintln!(
+            "timing: logits {:.1}s, forward {:.1}s ({} steps)",
+            logits_ns as f64 / 1e9,
+            forward_ns as f64 / 1e9,
+            out.len()
+        );
         Ok(out)
     }
 }

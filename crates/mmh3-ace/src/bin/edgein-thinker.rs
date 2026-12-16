@@ -26,10 +26,13 @@ fn main() {
     eprintln!("loading config/tokenizer ...");
     let cfg = load_text_config(&checkpoint.join("config.json")).expect("text config");
     let tokenizer = load_hf_tokenizer(&checkpoint.join("tokenizer.json")).expect("tokenizer");
-    let stops = stop_ids(
+    let mut stops = stop_ids(
         &checkpoint.join("config.json"),
         &checkpoint.join("generation_config.json"),
     );
+    if args.iter().any(|a| a == "--no-stop") {
+        stops.clear();
+    }
     eprintln!("config: {} layers, vocab {}, stops {:?}", cfg.num_layers, cfg.vocab_size, stops);
     eprintln!("loading Thinker weights ...");
     let start = Instant::now();
