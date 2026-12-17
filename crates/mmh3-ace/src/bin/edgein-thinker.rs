@@ -44,6 +44,11 @@ fn main() {
     let prompt_ids: Vec<u64> = tokenizer.encode(&text).into_iter().map(u64::from).collect();
     eprintln!("prompt {} chars -> {} tokens", text.len(), prompt_ids.len());
 
+    if args.iter().any(|a| a == "--prime") {
+        let t = Instant::now();
+        model.prime().expect("prime embed");
+        eprintln!("embed primed in {:.1}s", t.elapsed().as_secs_f64());
+    }
     let start = Instant::now();
     let out = model
         .generate_greedy(&prompt_ids, max_new, &stops)

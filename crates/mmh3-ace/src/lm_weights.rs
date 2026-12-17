@@ -33,6 +33,10 @@ impl LmWeights {
         self.file.tensors().len()
     }
 
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.file.get(&self.prefixed(name)).is_some()
     }

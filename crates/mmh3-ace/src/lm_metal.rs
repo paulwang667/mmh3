@@ -565,11 +565,7 @@ impl LmMetal {
             .and_then(|s| s.first().copied())
             .unwrap_or(280845);
         self.embed_gpu.get_or_init(|| {
-            let data = self
-                .weights
-                .f32_tensor("model.language_model.embed_tokens.weight")
-                .expect("embed tensor");
-            let bytes = encode_q8_0(&data, vocab, self.cfg.hidden_size);
+            let bytes = self.embedding_q8_0(vocab);
             let buf = self.device.buffer_from_bytes(&bytes).expect("embed upload");
             LinAlg::Q8 {
                 buf,
@@ -577,6 +573,49 @@ impl LmMetal {
                 cols: self.cfg.hidden_size,
             }
         })
+    }
+
+    /// Build (or load from a sidecar cache) the Q8_0 embedding bytes.
+    /// Quantizing a 248k x 2048 table takes several seconds on M1; caching
+    /// the bytes next to the checkpoint makes warm starts near-instant.
+    fn embedding_q8_0(&self, vocab: usize) -> Vec<u8> {
+        let hidden = self.cfg.hidden_size;
+        let expected_len = vocab * (hidden / 32) * 34;
+        let cache = self.weights.path().with_extension("embed-q8_0.bin");
+        if let Ok(meta) = std::fs::metadata(&cache) {
+            if let Ok(cached) = std::fs::read(&cache) {
+                let src_modified = std::fs::metadata(self.weights.path())
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
+                    .unwrap_or(0);
+                let cache_modified = meta
+                    .modified()
+                    .ok()
+                    .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
+                    .unwrap_or(0);
+                if cached.len() == expected_len && cache_modified >= src_modified {
+                    eprintln!("using cached Q8_0 embedding ({})", cache.display());
+                    return cached;
+                }
+            }
+        }
+        let data = self
+            .weights
+            .f32_tensor("model.language_model.embed_tokens.weight")
+            .expect("embed tensor");
+        let bytes = encode_q8_0(&data, vocab, hidden);
+        if let Err(e) = std::fs::write(&cache, &bytes) {
+            eprintln!("warning: could not cache Q8_0 embedding: {e}");
+        }
+        bytes
+    }
+
+    /// Pre-upload and quantize the tied embedding table. Call once before a
+    /// timed benchmark so the one-time cost is not attributed to a token.
+    pub fn prime_embed(&self) -> MR<()> {
+        let _ = self.embed_lin();
+        Ok(())
     }
 
     /// Tied-embedding logits for a final hidden state (embed table

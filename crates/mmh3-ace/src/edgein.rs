@@ -103,6 +103,12 @@ impl EdgeInThinker {
         self.position = 0;
     }
 
+    /// Pre-upload the Q8_0 embedding table so the first generated token is
+    /// not charged for the one-time ~540 MB quantization/upload.
+    pub fn prime(&mut self) -> Result<(), String> {
+        self.lm.prime_embed()
+    }
+
     /// Run one token through 24 layers and return final-normed hidden state.
     pub fn forward(&mut self, token: u64) -> Result<Vec<f32>, String> {
         let hidden = self.lm.forward_hidden(self.position, token)?;
@@ -134,11 +140,19 @@ impl EdgeInThinker {
         let mut out = Vec::new();
         let mut forward_ns = 0u128;
         let mut logits_ns = 0u128;
-        for _ in 0..max_new {
+        let mut argmax_ns = 0u128;
+        for step in 0..max_new {
             let t = std::time::Instant::now();
             let logits = self.logits(&hidden)?;
-            logits_ns += t.elapsed().as_nanos();
+            let lt = t.elapsed().as_nanos();
+            let t = std::time::Instant::now();
             let token = argmax(&logits);
+            argmax_ns += t.elapsed().as_nanos();
+            if step == 0 {
+                eprintln!("first logits (incl. upload): {:.2}s", lt as f64 / 1e9);
+            } else {
+                logits_ns += lt;
+            }
             out.push(token);
             if stops.contains(&token) {
                 break;
@@ -147,11 +161,16 @@ impl EdgeInThinker {
             hidden = self.forward(token)?;
             forward_ns += t.elapsed().as_nanos();
         }
+        let steady = out.len().saturating_sub(1).max(1);
         eprintln!(
-            "timing: logits {:.1}s, forward {:.1}s ({} steps)",
+            "timing (steady {} steps): logits {:.3}s ({:.0}ms/t), forward {:.3}s ({:.0}ms/t), argmax {:.3}s ({:.1}ms/t)",
+            steady,
             logits_ns as f64 / 1e9,
+            logits_ns as f64 / 1e9 / steady as f64 * 1e3,
             forward_ns as f64 / 1e9,
-            out.len()
+            forward_ns as f64 / 1e9 / steady as f64 * 1e3,
+            argmax_ns as f64 / 1e9,
+            argmax_ns as f64 / 1e9 / out.len() as f64 * 1e3,
         );
         Ok(out)
     }
