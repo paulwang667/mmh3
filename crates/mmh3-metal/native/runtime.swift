@@ -30,6 +30,14 @@ private final class Context {
     lazy var fragmentLayout = probeFragments()
     var pipelines: [String: MTLComputePipelineState] = [:]
     var pending: MTLCommandBuffer?
+    var reuseEncoder = false
+    var compute: MTLComputeCommandEncoder?
+
+    func endCompute() {
+        compute?.endEncoding()
+        compute = nil
+    }
+
     var operations = 0
     var allocatedSinceSync = 0
     var products: [String: MPSMatrixMultiplication] = [:]
@@ -141,6 +149,7 @@ private final class Context {
         }
 
         if let command = pending {
+            endCompute()
             pending = nil
             operations = 0
             allocatedSinceSync = 0
@@ -172,8 +181,10 @@ private final class Context {
 
     func encoded() throws {
         operations += 1
-        if operations >= 64 {
-            try flush(leaving: inFlightLimit)
+        // Short serial batches give listening and speech a chance to
+        // interleave before a token or a burst of convolutions completes.
+        if operations >= (reuseEncoder ? 24 : 64) {
+            try flush(leaving: reuseEncoder ? 1 : inFlightLimit)
         }
     }
 
@@ -406,6 +417,27 @@ func metalName(_ pointer: UnsafeMutableRawPointer) -> UnsafePointer<CChar> {
     UnsafePointer(context(pointer).name)
 }
 
+@_cdecl("mmh3_metal_reuse_encoder")
+func metalReuseEncoder(_ pointer: UnsafeMutableRawPointer) {
+    locked(pointer) { ctx in ctx.reuseEncoder = true }
+}
+
+@_cdecl("mmh3_metal_submit")
+func metalSubmit(_ pointer: UnsafeMutableRawPointer) -> Int32 {
+    autoreleasepool {
+        locked(pointer) { ctx in
+            do {
+                // Explicit boundaries pace the listener. Leave the newest
+                // batch running while the host encodes the next one.
+                try ctx.flush(leaving: 1)
+                return 0
+            } catch {
+                return fail(error)
+            }
+        }
+    }
+}
+
 @_cdecl("mmh3_metal_synchronize")
 func metalSynchronize(_ pointer: UnsafeMutableRawPointer) -> Int32 {
     autoreleasepool {
@@ -471,7 +503,16 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
             }
 
             let result: MTLBuffer
-            if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
+            // Serial dispatches can overwrite a dead temporary after its
+            // last GPU read, even before the batch completes. Host uploads
+            // still require a completed batch. Never borrow from another
+            // context or from an already submitted batch here.
+            if data == nil, ctx.reuseEncoder, ctx.compute != nil,
+               let index = ctx.retired.lastIndex(where: { $0.length == bytes }) {
+                result = ctx.retired.remove(at: index)
+                ctx.pooledBytes -= bytes
+                ctx.reuses += 1
+            } else if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
                 result = ctx.reusable.remove(at: index)
                 ctx.pooledBytes -= bytes
                 ctx.reuses += 1
@@ -499,8 +540,9 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
             ctx.allocatedSinceSync += bytes
             if let data {
                 result.contents().copyMemory(from: data, byteCount: bytes)
-                // A model's weights go back to the device with the model rather than into the pool.
-                result.label = weightsLabel
+                // Short voice inputs (angles, embeddings and feature
+                // vectors) recur each frame. Larger uploads bypass the pool.
+                result.label = ctx.reuseEncoder && bytes <= 32768 ? nil : weightsLabel
             } else {
                 result.label = nil
             }
@@ -621,7 +663,7 @@ func metalDispatch(
 
                 let command = try ctx.command()
                 guard groupSize <= pipeline.maxTotalThreadsPerThreadgroup,
-                      let encoder = command.makeComputeCommandEncoder()
+                      let encoder = ctx.compute ?? command.makeComputeCommandEncoder()
                 else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
@@ -640,7 +682,13 @@ func metalDispatch(
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
                 }
 
-                encoder.endEncoding()
+                // The default compute encoder is serial. Rebind every argument
+                // on each dispatch and close the pass before MPS or commit.
+                if ctx.reuseEncoder {
+                    ctx.compute = encoder
+                } else {
+                    encoder.endEncoding()
+                }
                 try ctx.encoded()
                 return 0
             } catch {
@@ -693,6 +741,7 @@ func metalMatmul(
                 }
 
                 let command = try ctx.command()
+                ctx.endCompute()
                 multiply.encode(
                     commandBuffer: command, leftMatrix: left, rightMatrix: right, resultMatrix: result
                 )

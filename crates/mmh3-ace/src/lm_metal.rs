@@ -14,10 +14,11 @@ use crate::config::LmTextConfig;
 use crate::lm_weights::LmWeights;
 use crate::generate::{pick, Rng, Sampling, STOP_IDS};
 use crate::lm::Stage;
-use crate::quant::encode_q8_0;
+use crate::quant::{Q8_0_BLOCK, Q8_0_BYTES, encode_q8_0};
 use mmh3_metal::ops::Array;
 use mmh3_metal::Buffer;
-use mmh3_metal::Device;
+use mmh3_metal::{Device, Region};
+use std::{collections::HashMap, sync::Arc};
 
 type MR<T> = Result<T, String>;
 
@@ -44,19 +45,40 @@ fn lin(x: &Array, w: &LinAlg) -> MR<Array> {
     }
 }
 
+// Scoped to one checkpoint load. Each queue owns its own Metal buffer
+// over the same immutable pages. No state or scratch buffers are shared.
+#[derive(Default)]
+struct SharedPrefix {
+    depth: usize,
+    pages: HashMap<String, Arc<Region>>,
+}
+
 fn up_quant(
+    shared: Option<&mut SharedPrefix>,
     weights: &LmWeights,
     device: &Device,
     name: &str,
     rows: usize,
     cols: usize,
 ) -> MR<LinAlg> {
+    if let Some(region) = shared.as_ref().and_then(|s| s.pages.get(name)) {
+        let buf = err(device.wrap(region, 0, rows * (cols / Q8_0_BLOCK) * Q8_0_BYTES))?;
+        return Ok(LinAlg::Q8 { buf, rows, cols });
+    }
     let data = weights.f32_tensor(name)?;
     if data.len() != rows * cols {
         return Err(format!("{name}: {} elements, expected {rows}x{cols}", data.len()));
     }
     let bytes = encode_q8_0(&data, rows, cols);
-    let buf = err(device.buffer_from_bytes(&bytes))?;
+    let buf = if let Some(prefix) = shared {
+        let mut region = err(Region::new(bytes.len()))?;
+        Region::bytes_mut(&mut region).unwrap()[..bytes.len()].copy_from_slice(&bytes);
+        let buf = err(device.wrap(&region, 0, bytes.len()))?;
+        prefix.pages.insert(name.to_owned(), region);
+        buf
+    } else {
+        err(device.buffer_from_bytes(&bytes))?
+    };
     Ok(LinAlg::Q8 { buf, rows, cols })
 }
 
@@ -115,6 +137,20 @@ impl ResidentLinearLayer {
         cfg: &LmTextConfig,
         physical: usize,
     ) -> MR<Self> {
+        Self::load(device, weights, cfg, physical, &mut SharedPrefix::default())
+    }
+
+    fn load(
+        device: &Device,
+        weights: &LmWeights,
+        cfg: &LmTextConfig,
+        physical: usize,
+        shared: &mut SharedPrefix,
+    ) -> MR<Self> {
+        let mut quant = |name: &str, rows, cols| {
+            let pages = (physical < shared.depth).then_some(&mut *shared);
+            up_quant(pages, weights, device, name, rows, cols)
+        };
         let p = LmWeights::layer_prefix(physical);
         let up = |name: &str, rows: usize, cols: usize| -> MR<Array> {
             let data = weights.f32_tensor(name)?;
@@ -139,11 +175,11 @@ impl ResidentLinearLayer {
         let a_log = weights.f32_tensor(&format!("{p}linear_attn.A_log"))?;
         let neg_exp_a: Vec<f32> = a_log.iter().map(|a| -a.exp()).collect();
         Ok(Self {
-            w_qkv: up_quant(weights, device, &format!("{p}linear_attn.in_proj_qkv.weight"), 3 * vh * vd, hidden)?,
-            w_z: up_quant(weights, device, &format!("{p}linear_attn.in_proj_z.weight"), vh * vd, hidden)?,
+            w_qkv: quant(&format!("{p}linear_attn.in_proj_qkv.weight"), 3 * vh * vd, hidden)?,
+            w_z: quant(&format!("{p}linear_attn.in_proj_z.weight"), vh * vd, hidden)?,
             w_a: up(&format!("{p}linear_attn.in_proj_a.weight"), vh, hidden)?,
             w_b: up(&format!("{p}linear_attn.in_proj_b.weight"), vh, hidden)?,
-            w_out: up_quant(weights, device, &format!("{p}linear_attn.out_proj.weight"), hidden, vh * vd)?,
+            w_out: quant(&format!("{p}linear_attn.out_proj.weight"), hidden, vh * vd)?,
             conv_w: up(
                 &format!("{p}linear_attn.conv1d.weight"),
                 3 * vh * vd,
@@ -154,9 +190,9 @@ impl ResidentLinearLayer {
             norm_w: up(&format!("{p}linear_attn.norm.weight"), 1, vd)?,
             in_ln: up_folded(&format!("{p}input_layernorm.weight"), hidden)?,
             post_ln: up_folded(&format!("{p}post_attention_layernorm.weight"), hidden)?,
-            w_gate: up_quant(weights, device, &format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
-            w_up: up_quant(weights, device, &format!("{p}mlp.up_proj.weight"), inter, hidden)?,
-            w_down: up_quant(weights, device, &format!("{p}mlp.down_proj.weight"), hidden, inter)?,
+            w_gate: quant(&format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
+            w_up: quant(&format!("{p}mlp.up_proj.weight"), inter, hidden)?,
+            w_down: quant(&format!("{p}mlp.down_proj.weight"), hidden, inter)?,
             value_heads: vh,
             key_dim: kd,
             value_dim: vd,
@@ -166,11 +202,21 @@ impl ResidentLinearLayer {
     /// Advance the [tokens, hidden] residual stream and recurrent state.
     /// Returns (attn_out, layer_out).
     pub fn forward(&self, x: &Array, st: &mut ResidentLinearState) -> MR<(Array, Array)> {
+        self.forward_rows(x, st, x.shape()[0])
+    }
+
+    // During prefix preparation the projections use a padded matrix, but
+    // the convolution and recurrent state must stop at the last real row.
+    fn forward_rows(
+        &self,
+        x: &Array,
+        st: &mut ResidentLinearState,
+        active: usize,
+    ) -> MR<(Array, Array)> {
         let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
         let qkv = lin(&normed, &self.w_qkv)?;
         let z = lin(&normed, &self.w_z)?;
-        let a = err(normed.linear(&self.w_a))?;
-        let b = err(normed.linear(&self.w_b))?;
+        let (a, b) = err(normed.gdn_gates(&self.w_a, &self.w_b))?;
         // Fused single dispatch: conv1d+SiLU, q/k L2 norm, delta
         // rule and RMSNorm-gated epilogue. Ping-pong state buffers.
         let (s_in, s_out) = if st.toggle {
@@ -182,6 +228,12 @@ impl ResidentLinearLayer {
             (&st.conv_alt, &st.conv)
         } else {
             (&st.conv, &st.conv_alt)
+        };
+        let (qkv, a, b, z) = if active == x.shape()[0] {
+            (qkv, a, b, z)
+        } else {
+            let trim = |v: Array| err(v.slice(0, active, 0, v.shape()[1]));
+            (trim(qkv)?, trim(a)?, trim(b)?, trim(z)?)
         };
         let gated_flat = err(qkv.gdn_step_fused(
             &a,
@@ -202,13 +254,18 @@ impl ResidentLinearLayer {
             qkv.shape()[1],
         ))?;
         st.toggle = !st.toggle;
+        let gated_flat = if active == x.shape()[0] {
+            gated_flat
+        } else {
+            let pad = err(Array::zeros(x.device(), x.shape()[0] - active, gated_flat.shape()[1]))?;
+            err(Array::concat(&[gated_flat, pad], false))?
+        };
         let attn_out = lin(&gated_flat, &self.w_out)?;
         let stream = err(x.add(&attn_out))?;
         let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
         let gate = lin(&y, &self.w_gate)?;
         let up = lin(&y, &self.w_up)?;
-        let both = err(Array::concat(&[gate, up], true))?;
-        let act = err(both.swiglu())?;
+        let act = err(gate.swiglu_with(&up))?;
         let mlp_out = lin(&act, &self.w_down)?;
         let out = err(stream.add(&mlp_out))?;
         Ok((attn_out, out))
@@ -245,6 +302,20 @@ impl ResidentFullLayer {
         cfg: &LmTextConfig,
         physical: usize,
     ) -> MR<Self> {
+        Self::load(device, weights, cfg, physical, &mut SharedPrefix::default())
+    }
+
+    fn load(
+        device: &Device,
+        weights: &LmWeights,
+        cfg: &LmTextConfig,
+        physical: usize,
+        shared: &mut SharedPrefix,
+    ) -> MR<Self> {
+        let mut quant = |name: &str, rows, cols| {
+            let pages = (physical < shared.depth).then_some(&mut *shared);
+            up_quant(pages, weights, device, name, rows, cols)
+        };
         let p = LmWeights::layer_prefix(physical);
         let up_folded = |name: &str, cols: usize| -> MR<Array> {
             let data: Vec<f32> = weights
@@ -257,17 +328,17 @@ impl ResidentFullLayer {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         Ok(Self {
-            w_q: up_quant(weights, device, &format!("{p}self_attn.q_proj.weight"), cfg.num_attention_heads * cfg.head_dim * 2, hidden)?,
-            w_k: up_quant(weights, device, &format!("{p}self_attn.k_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
-            w_v: up_quant(weights, device, &format!("{p}self_attn.v_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
-            w_o: up_quant(weights, device, &format!("{p}self_attn.o_proj.weight"), hidden, cfg.num_attention_heads * cfg.head_dim)?,
+            w_q: quant(&format!("{p}self_attn.q_proj.weight"), cfg.num_attention_heads * cfg.head_dim * 2, hidden)?,
+            w_k: quant(&format!("{p}self_attn.k_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
+            w_v: quant(&format!("{p}self_attn.v_proj.weight"), cfg.num_key_value_heads * cfg.head_dim, hidden)?,
+            w_o: quant(&format!("{p}self_attn.o_proj.weight"), hidden, cfg.num_attention_heads * cfg.head_dim)?,
             q_norm: up_folded(&format!("{p}self_attn.q_norm.weight"), cfg.head_dim)?,
             k_norm: up_folded(&format!("{p}self_attn.k_norm.weight"), cfg.head_dim)?,
             in_ln: up_folded(&format!("{p}input_layernorm.weight"), hidden)?,
             post_ln: up_folded(&format!("{p}post_attention_layernorm.weight"), hidden)?,
-            w_gate: up_quant(weights, device, &format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
-            w_up: up_quant(weights, device, &format!("{p}mlp.up_proj.weight"), inter, hidden)?,
-            w_down: up_quant(weights, device, &format!("{p}mlp.down_proj.weight"), hidden, inter)?,
+            w_gate: quant(&format!("{p}mlp.gate_proj.weight"), inter, hidden)?,
+            w_up: quant(&format!("{p}mlp.up_proj.weight"), inter, hidden)?,
+            w_down: quant(&format!("{p}mlp.down_proj.weight"), hidden, inter)?,
             heads: cfg.num_attention_heads,
             kv_heads: cfg.num_key_value_heads,
             dim: cfg.head_dim,
@@ -281,21 +352,37 @@ impl ResidentFullLayer {
         st: &mut ResidentKv,
         position: usize,
     ) -> MR<(Array, Array)> {
+        self.forward_at(device, x, st, position, None)
+    }
+
+    fn forward_at(
+        &self,
+        device: &Device,
+        x: &Array,
+        st: &mut ResidentKv,
+        position: usize,
+        visual_angles: Option<&Array>,
+    ) -> MR<(Array, Array)> {
         let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
         let q_raw = lin(&normed, &self.w_q)?;
         let k_raw = lin(&normed, &self.w_k)?;
         let v_raw = lin(&normed, &self.w_v)?;
         let (q_split, gate) = err(q_raw.deinterleave_qg(self.heads, self.dim))?;
         let rows = x.shape()[0];
-        let rot_dim = self.dim / 4;
-        let mut angles = Vec::with_capacity(rows * rot_dim / 2);
-        for pos in position..position + rows {
-            for i in 0..rot_dim / 2 {
-                let freq = 1e7f32.powf(-2.0 * i as f32 / rot_dim as f32);
-                angles.push(pos as f32 * freq);
+        let angles_t = match visual_angles {
+            Some(angles) => angles.clone(),
+            None => {
+                let rot_dim = self.dim / 4;
+                let mut angles = Vec::with_capacity(rows * rot_dim / 2);
+                for pos in position..position + rows {
+                    for i in 0..rot_dim / 2 {
+                        let freq = 1e7f32.powf(-2.0 * i as f32 / rot_dim as f32);
+                        angles.push(pos as f32 * freq);
+                    }
+                }
+                err(Array::from_f32(device, rows, rot_dim / 2, &angles))?
             }
-        }
-        let angles_t = err(Array::from_f32(device, rows, rot_dim / 2, &angles))?;
+        };
         let norm_rope = |input: &Array, heads: usize, norm: &Array| {
             let split = err(input.reshape(rows * heads, self.dim))?;
             let normed = err(split.norm(norm, 1e-6, false))?;
@@ -304,14 +391,13 @@ impl ResidentFullLayer {
         };
         let q = norm_rope(&q_split, self.heads, &self.q_norm)?;
         let k_new = norm_rope(&k_raw, self.kv_heads, &self.k_norm)?;
-        st.k = Some(match &st.k {
-            Some(old) => err(Array::concat(&[old.clone(), k_new], false))?,
-            None => k_new,
-        });
-        st.v = Some(match &st.v {
-            Some(old) => err(Array::concat(&[old.clone(), v_raw], false))?,
-            None => v_raw,
-        });
+        for (slot, next) in [(&mut st.k, k_new), (&mut st.v, v_raw)] {
+            match slot {
+                Some(old) if self.dim == 256 && (rows == 1 || visual_angles.is_some()) => err(old.append_rows(&next))?,
+                Some(old) => *old = err(Array::concat(&[old.clone(), next], false))?,
+                None => *slot = Some(next),
+            }
+        }
         let k_all = st.k.as_ref().unwrap();
         let v_all = st.v.as_ref().unwrap();
         let attn = err(q.attention(k_all, v_all, self.heads, self.kv_heads, rows > 1))?;
@@ -321,8 +407,7 @@ impl ResidentFullLayer {
         let y = err(stream.norm(&self.post_ln, 1e-6, false))?;
         let gate_mlp = lin(&y, &self.w_gate)?;
         let up = lin(&y, &self.w_up)?;
-        let both = err(Array::concat(&[gate_mlp, up], true))?;
-        let act = err(both.swiglu())?;
+        let act = err(gate_mlp.swiglu_with(&up))?;
         let mlp_out = lin(&act, &self.w_down)?;
         let out = err(stream.add(&mlp_out))?;
         Ok((attn_out, out))
@@ -358,7 +443,76 @@ pub struct LmMetal {
     plain: bool,
 }
 
+/// An independent listening stack with a fixed causal prompt. For each
+/// window only the audio changes. The prefix buffers are never overwritten.
+pub struct AcousticStack {
+    lm: LmMetal,
+    position: usize,
+}
+
+impl AcousticStack {
+    pub fn classify(&mut self, audio: &Array) -> MR<Array> {
+        // Submit the encoder tail separately. The default 64-operation
+        // batch otherwise spans several bandwidth-heavy Thinker layers.
+        err(self.lm.device.submit())?;
+        let mut x = audio.clone();
+        for &i in &self.lm.layout {
+            x = if let Some(layer) = self.lm.linear_layers.get(&i) {
+                let state = self.lm.linear_states.get_mut(&i).unwrap();
+                // The prompt is in the alternate pair. Always read that
+                // pair and discard the previous window's final state.
+                state.toggle = true;
+                layer.forward(&x, state)?.1
+            } else {
+                let prefix = &self.lm.kv_states[&i];
+                let mut kv = ResidentKv { k: prefix.k.clone(), v: prefix.v.clone() };
+                self.lm.full_layers[&i].forward(&self.lm.device, &x, &mut kv, self.position)?.1
+            };
+            err(self.lm.device.submit())?;
+        }
+        err(x.norm(&self.lm.final_norm, 1e-6, false))
+    }
+}
+
 impl LmMetal {
+    /// Prepare the listener once. Pad short prompts to the matrix path so
+    /// Q8 accumulation matches the combined prompt and audio window.
+    pub fn into_acoustic(mut self, prefix: &Array) -> MR<AcousticStack> {
+        let [position, width] = prefix.shape();
+        if !self.plain || width != self.cfg.hidden_size {
+            return Err("invalid acoustic prefix".into());
+        }
+        self.reset();
+        let mut x = if position < 16 {
+            let pad = err(Array::zeros(&self.device, 16 - position, width))?;
+            err(Array::concat(&[prefix.clone(), pad], false))?
+        } else {
+            prefix.clone()
+        };
+        for &i in &self.layout {
+            x = if let Some(layer) = self.linear_layers.get(&i) {
+                let mut state = ResidentLinearState::zero(
+                    &self.device, layer.value_heads, layer.key_dim, layer.value_dim,
+                    layer.value_heads * layer.key_dim * 3,
+                )?;
+                let out = layer.forward_rows(&x, &mut state, position)?.1;
+                self.linear_states.insert(i, state);
+                out
+            } else {
+                let mut kv = ResidentKv::default();
+                let out = self.full_layers[&i].forward(&self.device, &x, &mut kv, 0)?.1;
+                // Causal attention keeps padded rows out of the prefix.
+                for slot in [&mut kv.k, &mut kv.v] {
+                    let v = slot.as_ref().unwrap();
+                    *slot = Some(err(v.slice(0, position, 0, v.shape()[1]))?);
+                }
+                self.kv_states.insert(i, kv);
+                out
+            };
+        }
+        Ok(AcousticStack { lm: self, position })
+    }
+
     /// Open a plain Qwen3.5 stack (no looped visits, no injection), e.g.
     /// the EdgeIn-Omni Thinker. `prefix` is a tensor-name prefix such as
     /// `"thinker."`.
@@ -367,6 +521,38 @@ impl LmMetal {
         weights_path: &std::path::Path,
         cfg: LmTextConfig,
         prefix: &str,
+    ) -> MR<Self> {
+        Self::load_plain(device, weights_path, cfg, prefix, &mut SharedPrefix::default())
+    }
+
+    /// Open a conversation and a shorter, independent stack for the
+    /// listening queue. Quantize the common prefix once per pair.
+    pub fn open_plain_pair(
+        device: Device,
+        listener: Device,
+        weights_path: &std::path::Path,
+        cfg: LmTextConfig,
+        prefix: &str,
+        depth: usize,
+    ) -> MR<(Self, Self)> {
+        if !(1..=cfg.num_layers).contains(&depth) {
+            return Err("invalid shared prefix depth".into());
+        }
+        let mut shared = SharedPrefix { depth, pages: HashMap::new() };
+        let mut short = cfg.clone();
+        short.num_layers = depth;
+        short.layer_types.truncate(depth);
+        let text = Self::load_plain(device, weights_path, cfg, prefix, &mut shared)?;
+        let audio = Self::load_plain(listener, weights_path, short, prefix, &mut shared)?;
+        Ok((text, audio))
+    }
+
+    fn load_plain(
+        device: Device,
+        weights_path: &std::path::Path,
+        cfg: LmTextConfig,
+        prefix: &str,
+        shared: &mut SharedPrefix,
     ) -> MR<Self> {
         let weights = LmWeights::open_with_prefix(weights_path, prefix)?;
         let lm_cfg_hidden = cfg.hidden_size;
@@ -377,12 +563,12 @@ impl LmMetal {
             if cfg.layer_types[physical] == "linear_attention" {
                 linear_layers.insert(
                     physical,
-                    ResidentLinearLayer::from_weights(&device, &weights, &cfg, physical)?,
+                    ResidentLinearLayer::load(&device, &weights, &cfg, physical, shared)?,
                 );
             } else {
                 full_layers.insert(
                     physical,
-                    ResidentFullLayer::from_weights(&device, &weights, &cfg, physical)?,
+                    ResidentFullLayer::load(&device, &weights, &cfg, physical, shared)?,
                 );
             }
         }
@@ -508,7 +694,55 @@ impl LmMetal {
         if self.capture_layers {
             self.layer_outputs.push(embed);
         }
-        self.forward_resident(position, stream, &[], &mut [])
+        self.forward_resident(position, stream, &[], &mut [], None)
+    }
+
+    /// Evaluate an independent acoustic window through the first `depth`
+    /// layers and the shared final norm. Only the weights are shared with
+    /// the text conversation.
+    pub fn classify_window(&self, embeddings: &[f32], depth: usize) -> MR<Vec<f32>> {
+        let width = self.cfg.hidden_size;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(width) {
+            return Err("invalid acoustic window or depth".into());
+        }
+        let stream = err(Array::from_f32(&self.device, embeddings.len() / width, width, embeddings))?;
+        err(self.classify_window_array(&stream, depth)?.to_f32())
+    }
+
+    /// Keep the microphone stream resident until the state head consumes it.
+    /// Every layer starts at position zero. The primary recurrent buffers
+    /// stay zero and the alternate buffers are disposable output scratch.
+    pub fn classify_window_array(&self, embeddings: &Array, depth: usize) -> MR<Array> {
+        let d = &self.cfg;
+        if !self.plain || !(1..=self.layout.len()).contains(&depth)
+            || embeddings.shape()[1] != d.hidden_size
+        {
+            return Err("invalid acoustic window or depth".into());
+        }
+        let mut stream = embeddings.clone();
+        let mut scratch = None;
+        for physical in &self.layout[..depth] {
+            stream = if let Some(layer) = self.linear_layers.get(physical) {
+                let state = match &mut scratch {
+                    Some(state) => state,
+                    None => scratch.insert(ResidentLinearState::zero(
+                        &self.device, d.linear_num_value_heads, d.linear_key_head_dim,
+                        d.linear_value_head_dim, d.linear_num_key_heads * d.linear_key_head_dim * 3,
+                    )?),
+                };
+                state.toggle = false;
+                layer.forward(&stream, state)?.1
+            } else {
+                self.full_layers[physical]
+                    .forward(&self.device, &stream, &mut ResidentKv::default(), 0)?.1
+            };
+        }
+        err(stream.norm(&self.final_norm, 1e-6, false))
+    }
+
+    /// Read one row from the existing mmap without loading a second model.
+    pub fn embedding(&self, token: u64) -> MR<Vec<f32>> {
+        self.weights.embed_row(token, self.cfg.hidden_size)
     }
 
     // Looped ACE uses this path for single-token decode only. Plain stacks
@@ -519,9 +753,13 @@ impl LmMetal {
         mut stream: Array,
         tap_logical: &[usize],
         taps: &mut [Vec<Vec<f32>>],
+        visual_angles: Option<&Array>,
     ) -> MR<Vec<f32>> {
         let hidden = self.cfg.hidden_size;
         let layout = self.layout.clone();
+        // Keep immutable tap outputs resident until the final norm has
+        // finished. Reading the Talker tap mid-stack would drain the decode queue.
+        let mut pending_taps = Vec::with_capacity(tap_logical.len());
         for (logical_index, &physical) in layout.iter().enumerate() {
             if !self.plain && physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
                 let visit = (logical_index - 8) / 8;
@@ -557,19 +795,29 @@ impl LmMetal {
             } else {
                 let layer = self.full_layers.get(&physical).unwrap();
                 let st = self.kv_states.entry(logical_index).or_default();
-                layer.forward(&self.device, &stream, st, position)?.1
+                layer.forward_at(&self.device, &stream, st, position, visual_angles)?.1
             };
             stream = out;
             if let Some(idx) = tap_logical.iter().position(|&t| t == logical_index) {
-                let flat = err(stream.to_f32())?;
-                taps[idx].extend(flat.chunks_exact(hidden).map(<[f32]>::to_vec));
+                pending_taps.push((idx, stream.clone()));
             }
             if self.capture_layers {
                 self.layer_outputs.push(err(stream.to_f32())?);
             }
         }
+        if visual_angles.is_some() && pending_taps.is_empty() {
+            // Only the recurrent and attention states survive visual prefill.
+            // Queue the tail without reading unused normalized rows back.
+            err(self.device.submit())?;
+            return Ok(Vec::new());
+        }
         let normed = err(stream.norm(&self.final_norm, 1e-6, false))?;
-        err(normed.to_f32())
+        let result = err(normed.to_f32())?;
+        for (idx, tensor) in pending_taps {
+            let flat = err(tensor.to_f32())?;
+            taps[idx].extend(flat.chunks_exact(hidden).map(<[f32]>::to_vec));
+        }
+        Ok(result)
     }
 
     /// The shared (lazily uploaded, Q8_0) embedding table as a linear
@@ -632,6 +880,12 @@ impl LmMetal {
     pub fn prime_embed(&self) -> MR<()> {
         let _ = self.embed_lin();
         Ok(())
+    }
+
+    /// Full-vocabulary greedy decode, preserving the last-index tie rule.
+    pub fn greedy_token(&self, hidden: &[f32]) -> MR<usize> {
+        let x = err(Array::from_f32(&self.device, 1, self.cfg.hidden_size, hidden))?;
+        err(lin(&x, self.embed_lin())?.argmax_total())
     }
 
     /// Tied-embedding logits for a final hidden state (embed table
@@ -793,10 +1047,6 @@ impl LmMetal {
     /// Deep snapshot of all mutable state (for speculative rollback).
     pub fn snapshot(&self) -> MR<BlockSnapshot> {
         let mut linear = std::collections::HashMap::new();
-        let copy = |x: &Array| {
-            let [rows, cols] = x.shape();
-            err(Array::from_f32(&self.device, rows, cols, &err(x.to_f32())?))
-        };
         for (k, st) in &self.linear_states {
             // Snapshot the current pair. Restore always starts in the primary buffers.
             let (s, conv) = if st.toggle {
@@ -804,7 +1054,7 @@ impl LmMetal {
             } else {
                 (&st.s, &st.conv)
             };
-            linear.insert(*k, (copy(s)?, copy(conv)?));
+            linear.insert(*k, (copy_state(s)?, copy_state(conv)?));
         }
         let mut kv = std::collections::HashMap::new();
         for (k, st) in &self.kv_states {
@@ -815,6 +1065,21 @@ impl LmMetal {
             kv,
             inj_write: self.inj_write.clone(),
         })
+    }
+
+    /// A speculative voice candidate can revisit the same conversation tip
+    /// several times. Its mutable GDN buffers must never alias the saved ones.
+    pub fn restore_copy(&mut self, snap: &BlockSnapshot) -> MR<()> {
+        let mut linear = std::collections::HashMap::new();
+        for (&k, (s, conv)) in &snap.linear {
+            linear.insert(k, (copy_state(s)?, copy_state(conv)?));
+        }
+        self.restore(BlockSnapshot {
+            linear,
+            kv: snap.kv.clone(),
+            inj_write: snap.inj_write.clone(),
+        });
+        Ok(())
     }
 
     pub fn restore(&mut self, snap: BlockSnapshot) {
@@ -835,6 +1100,58 @@ impl LmMetal {
         self.inj_write = snap.inj_write;
     }
 
+    /// Append already embedded text and projected audio rows to a plain
+    /// Thinker. Taps are zero-based layer outputs as in `forward_block`.
+    pub fn forward_embeddings(
+        &mut self,
+        start_pos: usize,
+        embeddings: &[f32],
+        tap_logical: &[usize],
+    ) -> MR<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)> {
+        let width = self.cfg.hidden_size;
+        if !self.plain || embeddings.is_empty() || !embeddings.len().is_multiple_of(width)
+            || tap_logical.iter().any(|&layer| layer >= self.layout.len())
+        {
+            return Err("invalid plain Thinker embeddings or layer taps".into());
+        }
+        let n = embeddings.len() / width;
+        let stream = err(Array::from_f32(&self.device, n, width, embeddings))?;
+        let mut taps = vec![Vec::new(); tap_logical.len()];
+        self.layer_outputs.clear();
+        if self.capture_layers {
+            self.layer_outputs.push(embeddings.to_vec());
+        }
+        let flat = self.forward_resident(start_pos, stream, tap_logical, &mut taps, None)?;
+        let rows = flat.chunks_exact(width).map(<[f32]>::to_vec).collect();
+        Ok((rows, taps))
+    }
+
+    /// Append a block of merged EdgeIn visual embeddings. The 32 rotary
+    /// frequencies interleave time, height and width (11, 11, 10).
+    /// Cache rows stay consecutive even when their rotary coordinates repeat.
+    pub fn append_visual(&mut self, embeddings: &[f32], positions: &[[usize; 3]]) -> MR<()> {
+        let rows = positions.len();
+        if !self.plain || self.cfg.head_dim != 256 || !(1..=64).contains(&rows)
+            || embeddings.len() != rows * self.cfg.hidden_size
+        {
+            return Err("invalid EdgeIn visual block".into());
+        }
+        let mut angles = Vec::with_capacity(rows * 32);
+        for pos in positions {
+            for i in 0..32 {
+                angles.push(pos[i % 3] as f32 * 1e7f32.powf(-(i as f32) / 32.));
+            }
+        }
+        let angles = err(Array::from_f32(&self.device, rows, 32, &angles))?;
+        let input = err(Array::from_f32(&self.device, rows, self.cfg.hidden_size, embeddings))?;
+        self.layer_outputs.clear();
+        if self.capture_layers {
+            self.layer_outputs.push(embeddings.to_vec());
+        }
+        self.forward_resident(positions[0][0], input, &[], &mut [], Some(&angles))?;
+        Ok(())
+    }
+
     /// Batched forward over `tokens` at consecutive positions
     /// `start_pos..`. Returns (per-position final-normed hidden,
     /// tap outputs per requested logical layer: taps[tap_idx][pos] ->
@@ -853,17 +1170,11 @@ impl LmMetal {
         for &t in tokens {
             host.extend(self.weights.embed_row(t, hidden).map_err(|e| e.to_string())?);
         }
+        if self.plain {
+            return self.forward_embeddings(start_pos, &host, tap_logical);
+        }
         let mut stream = err(Array::from_f32(&self.device, k, hidden, &host))?;
         let mut taps: Vec<Vec<Vec<f32>>> = tap_logical.iter().map(|_| Vec::with_capacity(k)).collect();
-        if self.plain {
-            self.layer_outputs.clear();
-            if self.capture_layers {
-                self.layer_outputs.push(host);
-            }
-            let flat = self.forward_resident(start_pos, stream, tap_logical, &mut taps)?;
-            let rows = flat.chunks_exact(hidden).map(<[f32]>::to_vec).collect();
-            return Ok((rows, taps));
-        }
         let mut block_write: Option<Array> = None;
         let layout = self.layout.clone();
         let cfg = self.cfg.clone();
@@ -1081,6 +1392,11 @@ enum FpBlockLayer {
         q_norm: Array,
         k_norm: Array,
     },
+}
+
+fn copy_state(x: &Array) -> MR<Array> {
+    let [rows, cols] = x.shape();
+    err(x.slice(0, rows, 0, cols))
 }
 
 pub struct BlockSnapshot {

@@ -71,6 +71,45 @@ float gelu_erf(float v) {
     return v < 0 ? v * tail : v - v * tail;
 }
 
+// Produce the accelerated audio front end's next 3x3 stride-two patches.
+// Padded coordinates start at zero. Each pixel owns all copies of its
+// activation, including the zero border. No two threads write the same tap.
+kernel void audio_patches(device const float *x [[buffer(0)]],
+                          device const float *w [[buffer(1)]],
+                          device const float *bias [[buffer(2)]],
+                          device float *out [[buffer(3)]],
+                          constant uint *p [[buffer(4)]],
+                          uint i [[thread_position_in_grid]]) {
+    const uint time = p[0], freq = p[1], channels = p[2];
+    const uint rows = (time + 1) / 2, cols = (freq + 1) / 2;
+    const uint c = i % channels, pixel = i / channels;
+    const uint f = pixel % (2 * cols + 1), y = pixel / (2 * cols + 1);
+    const uint t = y % (2 * rows + 1), batch = y / (2 * rows + 1);
+    float value = 0;
+    if (t > 0 && t <= time && f > 0 && f <= freq) {
+        const uint src = (batch * time + t - 1) * freq + f - 1;
+        if (p[3]) {
+            // The first convolution has exactly nine scalar inputs.
+            #pragma unroll
+            for (uint k = 0; k < 9; ++k)
+                value = fma(x[src * 9 + k], w[c * 9 + k], value);
+        } else {
+            value = x[src * channels + c];
+        }
+        value = gelu_erf(value + bias[c]);
+    }
+    for (uint dt = t % 2; dt <= 2; dt += 2) {
+        const uint row = (t - dt) / 2;
+        if (row >= rows) continue;
+        for (uint df = f % 2; df <= 2; df += 2) {
+            const uint col = (f - df) / 2;
+            if (col >= cols) continue;
+            const uint dst = (batch * rows + row) * cols + col;
+            out[(dst * 9 + df * 3 + dt) * channels + c] = value;
+        }
+    }
+}
+
 // GELU with the tanh approximation. Metal's tanh is NaN for large arguments, so they are clamped
 // where it is ±1 in FP32 already.
 float gelu_tanh(float v) {
@@ -347,20 +386,62 @@ kernel void hadamard(device const float *x [[buffer(0)]], device float *y [[buff
     y[block * 256 + lane] = values[lane] * (1.0f / 16.0f);
 }
 
+// During single-token decoding all eight SIMD groups score independent
+// keys, then each thread folds one value channel in the original row order.
+// This uses 1 KiB of shared storage and never pads seven nonexistent queries.
+kernel void attention_decode_256(device const float *q [[buffer(0)]],
+                                 device const float *k [[buffer(1)]],
+                                 device const float *v [[buffer(2)]],
+                                 device float *out [[buffer(3)]],
+                                 constant uint *p [[buffer(4)]],
+                                 uint head [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint stride = p[2] * 256;
+    const uint offset = head / (p[1] / p[2]) * 256;
+    threadgroup float scores[256];
+    float query[8];
+    for (uint c = 0; c < 8; ++c)
+        query[c] = q[head * 256 + lane + 32 * c];
+    float maximum = -INFINITY, total = 0, acc = 0;
+    for (uint base = 0; base < p[0]; base += 256) {
+        const uint length = min(256u, p[0] - base);
+        for (uint t = simd; t < length; t += 8) {
+            float dot = 0;
+            for (uint c = 0; c < 8; ++c)
+                dot += query[c] * k[(base + t) * stride + offset + lane + 32 * c];
+            float score = simd_sum(dot) * rsqrt(float(p[3]));
+            if (lane == 0) scores[t] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < length; ++t) {
+            float score = scores[t];
+            float next = max(maximum, score), correction = exp(maximum - next);
+            float probability = exp(score - next);
+            acc = acc * correction + probability * v[(base + t) * stride + offset + tid];
+            total = total * correction + probability;
+            maximum = next;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[head * 256 + tid] = acc / total;
+}
+
 // Eight queries share a K/V tile. Each SIMD group owns one query, keeping softmax
 // and output accumulators in registers; only tile loads need threadgroup barriers.
-template <uint D>
+template <uint D, uint Stride = 1, uint TILE = 16>
 void tiled_attention(device const float *q, device const float *k, device const float *v,
                      device float *o, constant uint *p, uint group, uint tid, uint lane, uint simd,
-                     threadgroup float *keys, threadgroup float *values) {
-    constexpr uint TILE = 16, QUERIES = 8, LANES = 32;
+                     threadgroup float *keys, threadgroup float *values, uint origin = 0) {
+    constexpr uint QUERIES = 8, LANES = 32;
     uint heads = p[1], kv_heads = p[2], dim = p[3];
     const uint groups_per_window = ((p[5] + QUERIES - 1) / QUERIES) * heads;
     const uint window = group / groups_per_window;
-    q += size_t(window) * p[5] * heads * dim;
+    q += size_t(window) * p[5] * heads * dim * Stride;
     o += size_t(window) * p[5] * heads * dim;
-    k += size_t(window) * p[0] * kv_heads * dim;
-    v += size_t(window) * p[0] * kv_heads * dim;
+    k += size_t(window) * p[0] * kv_heads * dim * Stride;
+    v += size_t(window) * p[0] * kv_heads * dim * Stride;
     group %= groups_per_window;
     const uint head = group % heads;
     uint first = (group / heads) * QUERIES, row = first + simd;
@@ -371,7 +452,7 @@ void tiled_attention(device const float *q, device const float *k, device const 
 
     for (uint c = 0; c < D / LANES; ++c) {
         uint col = lane + c * LANES;
-        query[c] = row < p[5] && col < dim ? q[(row * heads + head) * dim + col] : 0;
+        query[c] = row < p[5] && col < dim ? q[(row * heads * Stride + head) * dim + col] : 0;
         acc[c] = 0;
     }
 
@@ -380,7 +461,10 @@ void tiled_attention(device const float *q, device const float *k, device const 
         uint length = min(TILE, count - base);
         for (uint i = tid; i < length * D; i += 256) {
             uint t = i / D, col = i % D;
-            uint offset = ((base + t) * kv_heads + kh) * dim + col;
+            uint source = origin + base + t;
+            if (origin && source >= p[0])
+                source -= p[0];
+            uint offset = (source * kv_heads * Stride + kh) * dim + col;
             keys[i] = col < dim ? k[offset] : 0;
             values[i] = col < dim ? v[offset] : 0;
         }
@@ -421,14 +505,87 @@ void tiled_attention(device const float *q, device const float *k, device const 
         constant uint *p [[buffer(4)]], uint group [[threadgroup_position_in_grid]],               \
         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],         \
         uint simd [[simdgroup_index_in_threadgroup]]) {                                            \
-        threadgroup float keys[16 * D], values[16 * D];                                            \
-        tiled_attention<D>(q, k, v, o, p, group, tid, lane, simd, keys, values);                   \
+        constexpr uint tile = D == 256 ? 8 : 16;                                                  \
+        threadgroup float keys[tile * D], values[tile * D];                                        \
+        tiled_attention<D, 1, tile>(q, k, v, o, p, group, tid, lane, simd, keys, values);           \
     }
 ATTENTION(32)
 ATTENTION(64)
 ATTENTION(128)
 ATTENTION(256)
 #undef ATTENTION
+
+// One row contains all Q heads, then all K and all V heads. Keep its
+// original stride so the three views require no slice or transpose.
+kernel void acoustic_attention(device const float *qkv [[buffer(0)]],
+                               device float *out [[buffer(1)]],
+                               constant uint *p [[buffer(2)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float keys[16 * 64], values[16 * 64];
+    const uint width = p[1] * 64;
+    tiled_attention<64, 3>(qkv, qkv + width, qkv + 2 * width, out, p,
+                           group, tid, lane, simd, keys, values);
+}
+
+// The codec's oldest row moves after its 72-frame cache fills. Iterate
+// in logical order to keep the same online-softmax reduction as attention_64.
+kernel void codec_attention(device const float *q [[buffer(0)]],
+                            device const float *k [[buffer(1)]],
+                            device const float *v [[buffer(2)]],
+                            device float *o [[buffer(3)]],
+                            constant uint *p [[buffer(4)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float keys[16 * 64], values[16 * 64];
+    tiled_attention<64>(q, k, v, o, p, group, tid, lane, simd, keys, values, p[6]);
+}
+
+// Split one packed QKV projection by head, apply Talker Q/K gains and
+// rotary positions, then write new K/V rows straight into resident storage.
+kernel void voice_append(device const float *packed [[buffer(0)]],
+                         device const float *angles [[buffer(1)]],
+                         device const float *q_gain [[buffer(2)]],
+                         device const float *k_gain [[buffer(3)]],
+                         device float *query [[buffer(4)]],
+                         device float *keys [[buffer(5)]],
+                         device float *values [[buffer(6)]],
+                         constant uint *p [[buffer(7)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    const uint dim = p[0], heads = 16 + 1024 / dim;
+    const uint row = group / heads, head = group % heads;
+    const bool key = head >= 16;
+    const uint offset = key ? (p[1] + row) * 1024 + (head - 16) * dim
+                            : (row * 16 + head) * dim;
+    const device float *src = packed + row * (16 * dim + 2048) + head * dim;
+    if (key && tid < dim)
+        values[offset + tid] = src[1024 + tid];
+    threadgroup float scratch[8];
+    float inv = 1.0f;
+    if (dim == 128) {
+        const float x = tid < dim ? src[tid] : 0.0f;
+        inv = rsqrt(row_sum(x * x, scratch, tid) / float(dim) + 1e-6f);
+    }
+    if (tid >= dim / 2)
+        return;
+    const uint second = tid + dim / 2;
+    float lo = src[tid], hi = src[second];
+    if (dim == 128) {
+        const device float *gain = key ? k_gain : q_gain;
+        lo = lo * inv * gain[tid];
+        hi = hi * inv * gain[second];
+    }
+    const float angle = angles[row * (dim / 2) + tid];
+    const float c = cos(angle), s = sin(angle);
+    device float *dst = key ? keys : query;
+    dst[offset + tid] = lo * c - hi * s;
+    dst[offset + second] = lo * s + hi * c;
+}
 // im2col rows of sequences of p[1] samples, p[2] channels each, for a kernel of p[3] taps p[4]
 // apart that steps p[5] samples a row over p[6] samples of zero padding, giving p[7] rows a
 // sequence. The rows start at output row p[8], so that a long signal's go a slice at a time.
@@ -641,6 +798,15 @@ kernel void swiglu(device const float *x [[buffer(0)]], device float *y [[buffer
     const uint width = p[1], at = i / width * 2 * width + i % width;
     const float gate = x[at];
     y[i] = gate / (1 + exp(-gate)) * x[at + width];
+}
+
+// Separate projections can feed SiLU directly without two row copies.
+kernel void swiglu_split(device const float *gate [[buffer(0)]],
+                         device const float *up [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint *p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0])
+        y[i] = gate[i] / (1 + exp(-gate[i])) * up[i];
 }
 
 // swiglu of rows whose outputs alternate 16 gates and their 16 up values, as a SwiGLU layer's
@@ -2313,6 +2479,31 @@ kernel void spec_snake_beta(device const float *x, device const float *alpha,
     y[i] = v + s * s * inv_beta[idx];
 }
 
+// Finish the decoder's two residual convolutions without materializing
+// the biased intermediate. Preserve the order of the original adds.
+kernel void codec_bias_snake(device const float *x [[buffer(0)]],
+                             device const float *bias [[buffer(1)]],
+                             device const float *alpha [[buffer(2)]],
+                             device const float *inv_beta [[buffer(3)]],
+                             device float *y [[buffer(4)]],
+                             constant uint *p [[buffer(5)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    const uint col = i % p[1];
+    const float v = x[i] + bias[col];
+    const float s = sin(alpha[col] * v);
+    y[i] = v + s * s * inv_beta[col];
+}
+
+kernel void codec_bias_residual(device const float *x [[buffer(0)]],
+                                device const float *bias [[buffer(1)]],
+                                device const float *residual [[buffer(2)]],
+                                device float *y [[buffer(3)]],
+                                constant uint *p [[buffer(4)]],
+                                uint i [[thread_position_in_grid]]) {
+    if (i < p[0]) y[i] = residual[i] + (x[i] + bias[i % p[1]]);
+}
+
 // Nearest-neighbour upsample by integer factors (sy, sx).
 kernel void spec_upsample_nearest(device const float *x, device float *y,
                                   constant uint *p, uint i [[thread_position_in_grid]]) {
@@ -2644,7 +2835,9 @@ kernel void spec_gdn_step_fused(device const float *qkv [[buffer(0)]],
                                 constant uint *p [[buffer(13)]],
                                 uint tid [[thread_index_in_threadgroup]],
                                 uint h [[threadgroup_position_in_grid]]) {
-    const uint vh = p[0], dk = p[1], dv = p[2], kh = p[3], channels = p[4];
+    // Array::gdn_step_fused validates both widths. Constant bounds let
+    // Metal keep the 64 recurrent values per lane in registers.
+    const uint vh = p[0], dk = 128, dv = 128, kh = p[3], channels = p[4];
     if (h >= vh)
         return;
     const uint kh_h = h % kh;
@@ -2756,17 +2949,20 @@ inline void q8_0_product(device const uchar *w, device const float *x, device fl
         for (uint k = 0; k < R; ++k)
             blk[k] = w + (size_t(min(r + k, rows - 1)) * blocks + b) * 34;
         float4 sums[R][N] = {};
-        for (uint j = 0; j < 32; j += 4) {
-            float4 v[R];
+        for (uint j = 0; j < 32; j += 8) {
+            float4 lo[R], hi[R];
             for (uint k = 0; k < R; ++k) {
-                device const char *v8 = (device const char *)(blk[k] + 2 + j);
-                v[k] = float4(v8[0], v8[1], v8[2], v8[3]);
+                const ushort4 pair = ushort4(*(device const packed_ushort4 *)(blk[k] + 2 + j));
+                lo[k] = float4(as_type<char4>(pair.xy));
+                hi[k] = float4(as_type<char4>(pair.zw));
             }
             for (uint i = 0; i < N; ++i) {
                 const uint t = min(first + i, batch - 1);
-                const float4 a = ((device const float4 *)(x + t * cols + b * 32 + j))[0];
-                for (uint k = 0; k < R; ++k)
-                    sums[k][i] += v[k] * a;
+                const device float4 *a = (device const float4 *)(x + t * cols + b * 32 + j);
+                for (uint k = 0; k < R; ++k) {
+                    sums[k][i] += lo[k] * a[0];
+                    sums[k][i] += hi[k] * a[1];
+                }
             }
         }
         for (uint k = 0; k < R; ++k) {
@@ -2786,6 +2982,70 @@ inline void q8_0_product(device const uchar *w, device const float *x, device fl
     }
 }
 
+// Decode four channels per SIMD group. Keep the same 32-element blocks,
+// lane assignment and four partial sums as q8_0_product. Each block only
+// guarantees 2-byte alignment, including the eight-byte vector loads.
+kernel void q8_0_decode4(device const uchar *w [[buffer(0)]],
+                         device const float4 *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint *p [[buffer(3)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4, blocks = p[1] / 32;
+    float sum[4] = {};
+    for (uint b = lane; b < blocks; b += 32) {
+        float4 inputs[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j)
+            inputs[j] = x[b * 8 + j];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const device uchar *q = w + ((size_t(row) + r) * blocks + b) * 34;
+            const float scale = float(*(device const half *)q);
+            const device packed_ushort4 *values = (device const packed_ushort4 *)(q + 2);
+            float4 v = 0;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const ushort4 pair = ushort4(values[j]);
+                v += inputs[2 * j] * float4(as_type<char4>(pair.xy));
+                v += inputs[2 * j + 1] * float4(as_type<char4>(pair.zw));
+            }
+            sum[r] += scale * ((v.x + v.y) + (v.z + v.w));
+        }
+    }
+    for (uint r = 0; r < 4; ++r) {
+        const float score = simd_sum(sum[r]);
+        if (lane == 0) y[row + r] = score;
+    }
+}
+
+// One candidate per 256 scores. Map IEEE bits to the unsigned ordering
+// corresponding to Rust f32::total_cmp, preferring the last equal index.
+kernel void argmax_total(device const uint *scores [[buffer(0)]],
+                         device uint2 *best [[buffer(1)]],
+                         constant uint *p [[buffer(2)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint tile = group * 8 + simd;
+    if (tile >= p[1]) return;
+    uint key = 0, index = 0;
+    const uint count = min(256u, p[0] - tile * 256);
+    for (uint j = lane; j < count; j += 32) {
+        const uint i = tile * 256 + j;
+        const uint bits = scores[i];
+        const uint ordered = (bits >> 31) ? ~bits : (bits ^ 0x80000000u);
+        if (ordered >= key) {
+            key = ordered;
+            index = i;
+        }
+    }
+    const uint maximum = simd_max(key);
+    const uint winner = simd_max(key == maximum ? index : 0u);
+    if (lane == 0) best[tile] = uint2(maximum, winner);
+}
+
 kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
                              device const float *x [[buffer(1)]],
                              device float *y [[buffer(2)]],
@@ -2795,7 +3055,80 @@ kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
                              uint simd [[simdgroup_index_in_threadgroup]]) {
     if (p[2] == 1)
         q8_0_product<1, 1>(w, x, y, p, lane, group * 8 + simd);
+    // The two-token turn delimiter fits exactly, without duplicating
+    // the last row for two unused accumulators.
+    else if (p[2] == 2)
+        q8_0_product<2, 2>(w, x, y, p, lane, group * 8 + simd);
     else
         q8_0_product<2, 4>(w, x, y, p, lane, group * 8 + simd);
 }
 
+kernel void voice_depthwise(device const float *x [[buffer(0)]],
+                            device const float *history [[buffer(1)]],
+                            device const float *kernel_w [[buffer(2)]],
+                            device const float *bias [[buffer(3)]],
+                            device float *out [[buffer(4)]],
+                            device float *next [[buffer(5)]],
+                            constant uint *p [[buffer(6)]],
+                            uint i [[thread_position_in_grid]]) {
+    const uint channels = p[1], past = p[2];
+    if (i < p[0]) {
+        const uint channel = i % channels;
+        float value = 0.0f;
+        for (uint k = 0; k <= past; k += channels) {
+            const uint src = i + k;
+            const float sample = src < past ? history[src] : x[src - past];
+            value += sample * kernel_w[k + channel];
+        }
+        out[i] = value + bias[channel];
+    }
+    if (i < past) {
+        const uint src = p[0] + i;
+        next[i] = src < past ? history[src] : x[src - past];
+    }
+}
+
+// Gather [time, tap, channel] directly from two consecutive blocks. Vector
+// loads cover the normal codec widths, scalar loads cover odd channels.
+kernel void voice_windows(device const float *x [[buffer(0)]],
+                          device const float *history [[buffer(1)]],
+                          device float *windows [[buffer(2)]],
+                          device float *next [[buffer(3)]],
+                          constant uint *p [[buffer(4)]],
+                          uint i [[thread_position_in_grid]]) {
+    const uint channels = p[1], taps = p[2], dilation = p[3], past = p[4];
+    if (i < p[0]) {
+        const uint index = i / channels;
+        const uint src = (index / taps + (index % taps) * dilation) * channels + i % channels;
+        const device float *block = src < past ? history : x;
+        const uint j = src < past ? src : src - past;
+        if (p[6] == 4)
+            ((device float4 *)windows)[i] = ((const device float4 *)block)[j];
+        else
+            windows[i] = block[j];
+    }
+    if (i < past) {
+        const uint src = p[5] + i;
+        const device float *block = src < past ? history : x;
+        const uint j = src < past ? src : src - past;
+        if (p[6] == 4)
+            ((device float4 *)next)[i] = ((const device float4 *)block)[j];
+        else
+            next[i] = block[j];
+    }
+}
+
+kernel void voice_overlap(device const float *x [[buffer(0)]],
+                          device const float *carry [[buffer(1)]],
+                          device const float *bias [[buffer(2)]],
+                          device float *out [[buffer(3)]],
+                          device float *next [[buffer(4)]],
+                          constant uint *p [[buffer(5)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    const uint stride = p[1], at = i + i / stride * stride;
+    const float prev = i < stride ? carry[i] : x[at - stride];
+    out[i] = (x[at] + prev) + bias[i % p[2]];
+    if (i < stride)
+        next[i] = x[2 * p[0] - stride + i];
+}

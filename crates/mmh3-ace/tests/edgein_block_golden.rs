@@ -161,3 +161,55 @@ fn compare_prefill_modes() {
         assert_eq!(run(i % 2 == 0), run(i % 2 != 0), "{prompt}");
     }
 }
+
+#[test]
+fn voice_embeddings_match_token_input_and_can_branch_twice() {
+    let root = ckpt();
+    let path = root.join("model-lm-0.safetensors");
+    if !path.exists() {
+        eprintln!("skipping: no checkpoint at {}", root.display());
+        return;
+    }
+    let cfg = load_text_config(&root.join("config.json")).unwrap();
+    let width = cfg.hidden_size;
+    let weights = LmWeights::open_with_prefix(&path, WEIGHT_PREFIX).unwrap();
+    let mut model = LmMetal::open_plain(Device::new().unwrap(), &path, cfg, WEIGHT_PREFIX).unwrap();
+    let tokens = [248045, 785, 198, 13];
+    let mut input = Vec::new();
+    for id in tokens {
+        input.extend(weights.embed_row(id, width).unwrap());
+    }
+    // Protocol layers 8/10/12 (decision), 16 (Talker) are one-based.
+    let taps = [7, 9, 11, 15];
+    let (reference, saved) = model.forward_block(0, &tokens, &taps).unwrap();
+    let resident = mmh3_metal::ops::Array::from_f32(&model.device, tokens.len(), width, &input).unwrap();
+    let independent = model.classify_window_array(&resident, 24).unwrap();
+    assert_eq!(independent.to_f32().unwrap(), reference.concat());
+    model.reset();
+    assert!(model.forward_embeddings(0, &input[1..], &taps).is_err());
+    assert!(model.forward_embeddings(0, &[], &taps).is_err());
+    let (out, layers) = model.forward_embeddings(0, &input, &taps).unwrap();
+    assert_eq!(out, reference);
+    assert_eq!(layers, saved);
+    let tip = model.snapshot().unwrap();
+    let expected = model.forward_hidden(4, 42).unwrap();
+    model.prime_embed().unwrap();
+    let logits = model.logits(&expected).unwrap();
+    let greedy = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    assert_eq!(model.greedy_token(&expected).unwrap(), greedy);
+    let window = model.classify_window(&input, 8).unwrap();
+    assert_eq!(window.len(), input.len());
+    assert!(window.iter().all(|x| x.is_finite()));
+    assert!(model.classify_window(&input, 25).is_err());
+    for _ in 0..2 {
+        model.forward_hidden(5, 13).unwrap();
+        model.restore_copy(&tip).unwrap();
+        assert_eq!(window, model.classify_window(&input, 8).unwrap());
+        assert_eq!(model.forward_hidden(4, 42).unwrap(), expected);
+    }
+}

@@ -63,6 +63,15 @@ impl WeightFile {
         }
     }
 
+    /// Borrow packed BF16 bytes directly for a resident GPU weight.
+    pub fn bf16_bytes(&self, name: &str) -> Result<&[u8], String> {
+        let tensor = self.file.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        if tensor.dtype != DType::BF16 {
+            return Err(format!("{name}: expected BF16, got {}", tensor.dtype));
+        }
+        Ok(self.file.data(tensor))
+    }
+
     /// One row of a 2-D BF16 table without decoding the whole table.
     pub fn bf16_row(&self, name: &str, row: usize, cols: usize) -> Result<Vec<f32>, String> {
         let tensor = self

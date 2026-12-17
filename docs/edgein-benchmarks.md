@@ -1,9 +1,8 @@
 # EdgeIn-Omni-2B Thinker on Apple Silicon — benchmark log
 
-This tracks the **Thinker text path only** on mmh3's Metal runtime. It is a
-smoke-test/baseline, not yet a full-duplex voice engine: audio, vision,
-Talker/TTS and the duplex decoder are not ported. See the commit
-`feat(edgein): M1 smoke test for EdgeIn-Omni-2B Thinker text path`.
+This tracks the **Thinker text path only** on mmh3's Metal runtime. See
+[EdgeIn multimodal conversation](edgein-voice.md) for image and video input, audio replay, streaming,
+interruption tests and end-to-end timings with the native mmh3 Metal runtime.
 
 ## How to reproduce
 
@@ -34,7 +33,32 @@ prefill, the first logits and sampling, and 39 further decode steps.
 `first token` measures time from the start of generation to the first greedy
 selection. `incl. load` starts just before loading the model weights.
 
-## M1 results, 2026-12-17
+## Apple Silicon projection dispatch
+
+On arm64, Q8_0 projections with at least 16 input rows and a multiple of
+64 output channels use threadgroup tiles. Batches of 48–64 rows use one
+64-row tile per 64 output channels, so the acoustic classifier can decode
+each weight block once for the window. Other eligible batches use 32-row
+tiles. Both accumulate FP32 SIMD matrix products. Complete groups of
+eight output rows write directly to the result. Only a final partial group
+needs temporary storage. Smaller batches, unaligned outputs and single-token
+decode continue to use the earlier SIMD reductions.
+See [voice measurements](edgein-voice.md#m1-replay-measurement)
+for its effect on acoustic classification.
+
+One M1 release run of `compare_prefill_modes` with the original 32-row kernel measured
+the following prefill times, excluding logits and generation. Each pair used
+one primed model and returned identical four-token greedy continuations.
+The 73-token prompt uses a 64-token tile batch followed by a 9-token tail.
+
+| Input tokens | Sequential | Block |
+|---:|---:|---:|
+| 19 | 1.254 s | 0.140 s |
+| 22 | 1.534 s | 0.135 s |
+| 23 | 2.150 s | 0.146 s |
+| 73 | 5.209 s | 0.598 s |
+
+## M1 results at `9447bc3`, 2026-12-17
 
 Apple M1, 16 GB, macOS 27.2.1, release build, warm embedding cache.
 Each row is a single run. The baseline is a same-machine rerun of
@@ -116,5 +140,5 @@ Copy the output of `./scripts/bench-edgein-thinker.sh` here.
   layer operations. See `RESEARCH-metal-opportunities.md`.
 - Only the embedding table has a disk cache. The other projections are
   quantized during model loading.
-- Full-duplex latency also depends on the ASR encoder, Talker and TTS
-  decoder. These text measurements do not cover the voice pipeline.
+- Voice latency also includes acoustic detection, audio encoding, turn
+  decisions, Talker and codec decoding. Measure these with the voice runner.

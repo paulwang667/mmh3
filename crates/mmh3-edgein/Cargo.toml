@@ -1,0 +1,20 @@
+[package]
+name = "mmh3-edgein"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+earshot = "2"
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+mmh3-input = { path = "../mmh3-input" }
+mmh3-input-videotoolbox = { path = "../mmh3-input-videotoolbox" }
+mmh3-ace = { path = "../mmh3-ace" }
+mmh3-core = { path = "../mmh3-core" }
+mmh3-metal = { path = "../mmh3-metal" }
+rustfft = "6.4"
+serde_json = "1"

@@ -186,7 +186,7 @@ impl Array {
     }
 
     pub fn to_f32(&self) -> Result<Vec<f32>> {
-        self.buffer.to_f32()
+        self.buffer.read_f32(self.len())
     }
 
     pub fn len(&self) -> usize {
@@ -308,8 +308,63 @@ impl Array {
         Ok(out)
     }
 
+    /// FP32 projections for the 48-row acoustic window and short decoder
+    /// sequences. Other shapes use the regular matrix product.
+    pub fn linear_small_batch(&self, weight: &Self) -> Result<Self> {
+        if cfg!(target_arch = "aarch64")
+            && self.rows == 48
+            && self.cols == weight.cols
+            && self.cols.is_multiple_of(32)
+            && weight.rows.is_multiple_of(64)
+        {
+            let out = Self::empty(self.device(), self.rows, weight.rows)?;
+            self.device().run(
+                "acoustic_f32",
+                &[&weight.buffer, &self.buffer, &out.buffer],
+                &[weight.rows as u32, self.cols as u32, self.rows as u32],
+                weight.rows / 64,
+                true,
+            )?;
+            return Ok(out);
+        }
+        if !cfg!(target_arch = "aarch64")
+            || self.rows > 2
+            || !self.cols.is_multiple_of(4)
+            || self.cols != weight.cols
+        {
+            return self.linear(weight);
+        }
+        let out = Self::empty(self.device(), self.rows, weight.rows)?;
+        self.device().run(
+            "short_f32",
+            &[&weight.buffer, &self.buffer, &out.buffer],
+            &[weight.rows as u32, self.cols as u32, self.rows as u32],
+            weight.rows.div_ceil(8),
+            true,
+        )?;
+        Ok(out)
+    }
+
+    /// Packed BF16 projections for the short sequences in streaming speech.
+    pub fn linear_bf16_rows(&self, weights: &Buffer, outputs: usize) -> Result<Self> {
+        if !cfg!(target_arch = "aarch64") || !self.cols.is_multiple_of(4) || self.rows > 16 {
+            return self.linear_packed(weights, outputs, DType::BF16);
+        }
+        if size(outputs, self.cols)? / 2 != weights.0.bytes {
+            return Err(Error::new("BF16 projection shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), self.rows, outputs)?;
+        self.device().run(
+            "short_bf16",
+            &[weights, &self.buffer, &out.buffer],
+            &[outputs as u32, self.cols as u32, self.rows as u32],
+            outputs.div_ceil(8) * self.rows.div_ceil(2),
+            true,
+        )?;
+        Ok(out)
+    }
+
     /// Q8_0 projections for decode or prefill, returning [tokens, rows].
-    /// Each of the eight SIMD groups computes a 1×1 decode or 2×4 prefill tile.
     pub fn linear_q8_0_simd(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
         if self.cols != cols || !cols.is_multiple_of(32)
             || rows.checked_mul((cols / 32) * 34) != Some(weights.0.bytes)
@@ -317,6 +372,37 @@ impl Array {
             return Err(Error::new("q8_0_matvec_simd shape mismatch".into()));
         }
         let out = Self::empty(self.device(), self.rows, rows)?;
+        if cfg!(target_arch = "aarch64") && self.rows >= 16 && rows.is_multiple_of(64) {
+            let (kernel, height) = if self.rows == 48 {
+                ("q8_0_audio_rows", 48)
+            } else if (49..=56).contains(&self.rows) {
+                ("q8_0_acoustic_mm", 56)
+            } else if (57..=64).contains(&self.rows) {
+                ("q8_0_window_mm", 64)
+            } else {
+                ("q8_0_block_mm", 32)
+            };
+            self.device().run(
+                kernel,
+                &[weights, &self.buffer, &out.buffer],
+                &[rows as u32, cols as u32, self.rows as u32],
+                self.rows.div_ceil(height) * (rows / 64),
+                true,
+            )?;
+            return Ok(out);
+        }
+        if cfg!(target_arch = "aarch64") && self.rows == 1 && rows.is_multiple_of(32)
+            && cols >= 1024
+        {
+            self.device().run(
+                "q8_0_decode4",
+                &[weights, &self.buffer, &out.buffer],
+                &[rows as u32, cols as u32],
+                rows / 32,
+                true,
+            )?;
+            return Ok(out);
+        }
         let tiles = if self.rows == 1 {
             rows
         } else {
@@ -330,6 +416,32 @@ impl Array {
             true,
         )?;
         Ok(out)
+    }
+
+    /// Flat index of the last maximum under f32::total_cmp. Only the
+    /// winning key and index of each 256-value tile cross to the host.
+    pub fn argmax_total(&self) -> Result<usize> {
+        let tiles = self.len().div_ceil(256);
+        let best = self.device().alloc(tiles * 8, None)?;
+        self.device().run(
+            "argmax_total",
+            &[&self.buffer, &best],
+            &[self.len() as u32, tiles as u32],
+            tiles.div_ceil(8),
+            true,
+        )?;
+        let bytes = best.to_bytes()?;
+        let (_, index) = bytes
+            .chunks_exact(8)
+            .map(|pair| {
+                (
+                    u32::from_le_bytes(pair[..4].try_into().unwrap()),
+                    u32::from_le_bytes(pair[4..].try_into().unwrap()),
+                )
+            })
+            .max()
+            .ok_or_else(|| Error::new("empty score array".into()))?;
+        Ok(index as usize)
     }
 
     /// Fused gate+up Q4_K projections with SwiGLU:
@@ -1249,6 +1361,30 @@ impl Array {
         )
     }
 
+    /// Decay and update projections for the recurrent Thinker layers.
+    pub fn gdn_gates(&self, a: &Self, b: &Self) -> Result<(Self, Self)> {
+        // Only dispatch shapes verified against the M1 dense reduction.
+        // In particular, four input rows use a different summation order.
+        if !cfg!(target_arch = "aarch64")
+            || self.cols != 2048
+            || a.shape() != [16, 2048]
+            || b.shape() != a.shape()
+            || !matches!(self.rows, 1..=3 | 16..=64)
+        {
+            return Ok((self.linear(a)?, self.linear(b)?));
+        }
+        let av = Self::empty(self.device(), self.rows, 16)?;
+        let bv = Self::empty(self.device(), self.rows, 16)?;
+        self.device().run(
+            "gdn_gates",
+            &[&self.buffer, &a.buffer, &b.buffer, &av.buffer, &bv.buffer],
+            &[self.rows as u32],
+            self.rows * 32,
+            false,
+        )?;
+        Ok((av, bv))
+    }
+
     /// Fused LM GDN step or scan. Each row of `self` is a token's QKV.
     /// Reads the previous recurrent and convolution states, writes their
     /// final values to the alternate buffers and returns [tokens, vh*dv].
@@ -1534,6 +1670,34 @@ impl Array {
             false,
         )?;
         Ok(out)
+    }
+
+    /// Append to the live KV history, preserving any cloned snapshots. Logical
+    /// length is independent of spare capacity, including for readback.
+    pub fn append_rows(&mut self, tail: &Self) -> Result<()> {
+        if self.cols != tail.cols || !std::sync::Arc::ptr_eq(&self.device().0, &tail.device().0) {
+            return Err(Error::new("incompatible row append".into()));
+        }
+        let rows = self.rows.checked_add(tail.rows).ok_or_else(|| Error::new("row overflow".into()))?;
+        let bytes = size(rows, self.cols)?;
+        let copy = |src: &Self, dst: &Buffer, start: usize| {
+            src.device().run(
+                "copy_rows", &[&src.buffer, dst],
+                &[src.len() as u32, src.cols as u32, src.cols as u32, start as u32, 0],
+                src.len(), false,
+            )
+        };
+        // Native commands retain their Metal resources. Rust clones here are
+        // logical owners (snapshots, speculative branches or reshaped views).
+        if bytes > self.buffer.0.bytes || std::sync::Arc::strong_count(&self.buffer.0) != 1 {
+            let capacity = rows.next_power_of_two().min(rows + 512);
+            let fresh = Self::empty(self.device(), capacity, self.cols)?;
+            copy(self, &fresh.buffer, 0)?;
+            self.buffer = fresh.buffer;
+        }
+        copy(tail, &self.buffer, self.rows)?;
+        self.rows = rows;
+        Ok(())
     }
 
     pub fn concat(parts: &[Self], columns: bool) -> Result<Self> {
@@ -1938,6 +2102,22 @@ impl Array {
             "swiglu_interleaved",
             &[&self.buffer, &out.buffer],
             &[out.len() as u32, out.cols as u32],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Apply SwiGLU to separate gate and up projections of equal shape.
+    pub fn swiglu_with(&self, up: &Self) -> Result<Self> {
+        if self.shape() != up.shape() {
+            return Err(Error::new("SwiGLU projection shapes differ".into()));
+        }
+        let out = Self::empty(self.device(), self.rows, self.cols)?;
+        self.device().run(
+            "swiglu_split",
+            &[&self.buffer, &up.buffer, &out.buffer],
+            &[out.len() as u32],
             out.len(),
             false,
         )?;
@@ -2384,7 +2564,11 @@ fn float_attention(
 ) -> Result<Array> {
     let out = Array::empty(device, queries * windows, heads * dim)?;
     device.run(
-        &format!("attention_{}", dim.next_power_of_two().max(32)),
+        &if queries == 1 && dim == 256 && windows == 1 && cfg!(target_arch="aarch64") {
+            "attention_decode_256".to_owned()
+        } else {
+            format!("attention_{}", dim.next_power_of_two().max(32))
+        },
         &[q, k, v, &out.buffer],
         &[
             keys as u32,
