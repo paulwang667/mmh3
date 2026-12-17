@@ -18,6 +18,7 @@ Talker/TTS and the duplex decoder are not ported. See the commit
    done
    curl -sL -o model-lm-0.safetensors "$BASE/model-lm-0.safetensors"
    # md5 should be a9693afe167a20804f58afcf7f327c04
+   cd ../..
    ```
 
 2. Build and run the benchmark:
@@ -27,39 +28,66 @@ Talker/TTS and the duplex decoder are not ported. See the commit
    ./scripts/bench-edgein-thinker.sh
    ```
 
-The benchmark runs three fixed prompts, 40 greedy tokens each, with stop
-tokens disabled so every measurement has the same length. `logits` includes
-the one-time ~540 MB embedding-table upload; `forward` is the 24-layer stack.
+The script generates 40 greedy tokens per prompt with stop tokens disabled.
+It primes the tied embedding table before timing. Generation time includes
+prefill, the first logits and sampling, and 39 further decode steps.
+`first token` measures time from the start of generation to the first greedy
+selection. `incl. load` starts just before loading the model weights.
 
-## Results
+## M1 results, 2026-12-17
 
-Warm-cache, primed steady-state (`--prime`, 40 tokens):
+Apple M1, 16 GB, macOS 27.2.1, release build, warm embedding cache.
+Each row is a single run. The baseline is a same-machine rerun of
+`a9e13e7` with the same prompts, `--prime --no-stop --max-new 40`.
+The three decoded outputs matched the baseline byte for byte.
 
-| Machine | Prompt | Prefill | logits (39) | forward (39) | Total (40) | Throughput |
-|---|---|---:|---:|---:|---:|---:|
-| M1 16 GB | capital of France | 19 tok | 0.60 s (15 ms/t) | 3.33 s (85 ms/t) | 5.9 s | **6.82 tok/s** |
-| M1 16 GB | 中文全双工问题 | 22 tok | 0.62 s (16 ms/t) | 3.41 s (87 ms/t) | 6.0 s | **6.64 tok/s** |
-| M1 16 GB | sunset poem | 23 tok | 0.57 s (15 ms/t) | 3.20 s (82 ms/t) | 5.9 s | **6.82 tok/s** |
+| Prompt | Input tokens | Prefill | First token | Generation | New tok/s | Baseline tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Capital of France | 19 | 0.597 s | 0.628 s | 3.3 s | 12.04 | 7.56 |
+| 中文全双工问题 | 22 | 0.696 s | 0.724 s | 3.4 s | 11.62 | 7.09 |
+| Sunset poem | 23 | 0.699 s | 0.725 s | 3.5 s | 11.38 | 7.01 |
 
-Earlier cold-cache runs paid a one-time ~5–6 s BF16→Q8_0 embedding
-quantization (~3.9–4.5 tok/s end-to-end). `--prime` plus the on-disk cache
-removes that.
+Several changes contribute to the overall gain. Each of the eight SIMD
+groups in a threadgroup now computes an independent output tile, and the
+kernel writes directly to the final layout. Decode uses one weight row per
+SIMD group. Prefill shares two weight rows across four tokens per group.
+The decoder also skips the unused forward pass after reaching the token cap.
+In this run, the 24-layer forward cost 58–60 ms per decode step, the tied
+logits projection 10–11 ms and host argmax 0.7–0.8 ms. Model loading still
+took 4.6–5.2 s before priming.
 
-## Steady-state profile (M1, primed, 40 tokens)
+## Isolating prefill
 
-Per-token cost with the embedding cache warm:
+Plain Thinker stacks prefill up to 64 tokens at a time with the resident
+Q8_0 projections. Each linear-attention layer scans the block and carries
+both convolution and recurrent state into the next block. Full attention
+masks future rows while retaining all cached keys. A one-token tail uses
+the decode path. Looped ACE keeps its existing FP32 prefill.
 
-| Stage | ms/token | Share |
-|---|---:|---:|
-| host argmax over 248k logits | 0.6 | ~1% |
-| logits GEMV (Q8_0, 248k×2048) | 14 | ~15% |
-| **24-layer forward** | **82** | **~83%** |
+For a sequential control, pass `--sequential-prefill` to the CLI, or run
 
-Conclusion: the decoder forward pass, not sampling or the LM head, is the
-bottleneck. Do **not** optimize argmax first. The forward path already runs
-fully on GPU (fused GDN step, no per-layer host sync), so further gains
-require fewer dispatches per layer, lower-precision weights, or a faster
-Apple GPU (M5/M6). Primed steady-state ≈ 6.6 tok/s (40 tokens in 6.0 s).
+```sh
+./scripts/bench-edgein-thinker.sh models/edgein target/release/edgein-thinker --sequential-prefill
+```
+
+Machine load affects timings. In each of two separate runs, one primed
+model alternated which mode ran first. Every pair produced the same four
+greedy token IDs. The last prompt spans two blocks (64 + 9).
+
+| Input tokens | Sequential 1 | Block 1 | Sequential 2 | Block 2 | Paired speedup |
+|---:|---:|---:|---:|---:|---:|
+| 19 | 1.515 s | 0.798 s | 1.134 s | 0.611 s | 1.86–1.90× |
+| 22 | 1.696 s | 0.801 s | 1.290 s | 0.660 s | 1.95–2.12× |
+| 23 | 1.635 s | 0.845 s | 1.344 s | 0.695 s | 1.93–1.94× |
+| 73 | 5.253 s | 2.667 s | 4.399 s | 2.168 s | 1.97–2.03× |
+
+Run the numerical, rollback and stop-token checks, then the paired comparison,
+with the checkpoint installed at `models/edgein` on a Metal-capable Mac.
+
+```sh
+cargo test --release -p mmh3-ace --test edgein_block_golden -- --test-threads=1 --nocapture
+cargo test --release -p mmh3-ace --test edgein_block_golden compare_prefill_modes -- --ignored --nocapture
+```
 
 ## Q8_0 embedding cache
 
@@ -76,22 +104,17 @@ and unchanged after the Q8_0 cache was introduced.
 
 Copy the output of `./scripts/bench-edgein-thinker.sh` here.
 
-| Machine | macOS | Prompt | Prefill | logits (40) | forward (40) | Total | Throughput |
+| Machine | macOS | Prompt | Prefill | logits (39) | forward (39) | Total | Throughput |
 |---|---|---|---:|---:|---:|---:|---:|
 | M5 | | | | | | | |
 | M6 | | | | | | | |
 
 ## Known limitations / next steps
 
-- **Bottleneck is forward (83%), not argmax (1%)** — a GPU argmax kernel was
-  evaluated and would save <1 ms/token; not worth doing.
-- The 24-layer forward is ~82 ms/token on M1. Candidate improvements:
-  one-command-buffer-per-token (already partly present), fusing the remaining
-  per-layer small ops, and lower precision (INT4) — see
-  `RESEARCH-metal-opportunities.md`.
-- The LM head re-quantization at startup (~5–6 s) is now avoided by the
-  on-disk Q8_0 embedding cache (warm start 0.2 s).
-- No block-prefill in the EdgeIn path yet: prefill runs one token at a time
-  (~82 ms/token, so a 20-token prompt costs ~1.6 s).
-- Full-duplex latency depends on ASR encoder + Talker + TTS decoder, which
-  are not implemented here; M1 is unlikely to meet the 0.5–1.4 s target.
+- The 24-layer decoder forward still accounts for most of each steady
+  decode step. Further work could reduce weight traffic or fuse additional
+  layer operations. See `RESEARCH-metal-opportunities.md`.
+- Only the embedding table has a disk cache. The other projections are
+  quantized during model loading.
+- Full-duplex latency also depends on the ASR encoder, Talker and TTS
+  decoder. These text measurements do not cover the voice pipeline.

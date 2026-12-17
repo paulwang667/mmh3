@@ -35,14 +35,15 @@ fn main() {
     }
     eprintln!("config: {} layers, vocab {}, stops {:?}", cfg.num_layers, cfg.vocab_size, stops);
     eprintln!("loading Thinker weights ...");
-    let start = Instant::now();
+    let load_start = Instant::now();
     let mut model = EdgeInThinker::open(&checkpoint.join("model-lm-0.safetensors"), cfg)
         .expect("EdgeIn Thinker weights");
-    eprintln!("weights loaded in {:.1}s", start.elapsed().as_secs_f64());
+    eprintln!("weights loaded in {:.1}s", load_start.elapsed().as_secs_f64());
+    model.set_block_prefill(!args.iter().any(|a| a == "--sequential-prefill"));
 
     let text = if raw { prompt.clone() } else { chat_prompt(&prompt, system.as_deref()) };
     let prompt_ids: Vec<u64> = tokenizer.encode(&text).into_iter().map(u64::from).collect();
-    eprintln!("prompt {} chars -> {} tokens", text.len(), prompt_ids.len());
+    eprintln!("prompt {} chars -> {} tokens", text.chars().count(), prompt_ids.len());
 
     if args.iter().any(|a| a == "--prime") {
         let t = Instant::now();
@@ -58,10 +59,10 @@ fn main() {
     let decoded = tokenizer.decode(&ids);
     println!("=== output ===\n{decoded}");
     eprintln!(
-        "generated {} tokens in {:.1}s ({:.2} tok/s), total {:.1}s",
+        "generated {} tokens in {:.1}s ({:.2} tok/s), incl. load {:.1}s",
         out.len(),
         elapsed,
         out.len() as f64 / elapsed,
-        start.elapsed().as_secs_f64(),
+        load_start.elapsed().as_secs_f64(),
     );
 }

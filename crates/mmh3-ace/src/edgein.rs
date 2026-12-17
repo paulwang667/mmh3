@@ -7,7 +7,7 @@
 //! small greedy text generator so the checkpoint can be smoke-tested on an
 //! Apple Silicon Mac before the multimodal/full-duplex paths are ported.
 
-use crate::config::{read_json, LmTextConfig};
+use crate::config::{LmTextConfig, read_json};
 use crate::cpu_ops::softmax_in_place;
 use crate::lm_metal::LmMetal;
 use crate::lm_weights::LmWeights;
@@ -15,7 +15,7 @@ use mmh3_core::json::Value;
 use mmh3_metal::Device;
 use std::path::Path;
 
-const EPS: f32 = 1e-6;
+const PREFILL_BLOCK: usize = 64;
 /// Tensor-name prefix used by the released EdgeIn checkpoint.
 pub const WEIGHT_PREFIX: &str = "thinker.";
 
@@ -80,7 +80,7 @@ pub fn chat_prompt(user: &str, system: Option<&str>) -> String {
 /// using the Metal Q8_0 path (one command buffer per token).
 pub struct EdgeInThinker {
     lm: LmMetal,
-    cfg: LmTextConfig,
+    block_prefill: bool,
     position: usize,
 }
 
@@ -93,9 +93,18 @@ impl EdgeInThinker {
             ));
         }
         let device = Device::new().map_err(|e| e.to_string())?;
-        let lm = LmMetal::open_plain(device, weights_path, cfg.clone(), WEIGHT_PREFIX)
+        let lm = LmMetal::open_plain(device, weights_path, cfg, WEIGHT_PREFIX)
             .map_err(|e| e.to_string())?;
-        Ok(Self { lm, cfg, position: 0 })
+        Ok(Self {
+            lm,
+            block_prefill: true,
+            position: 0,
+        })
+    }
+
+    /// Disable batched prefill to compare against single-token decode.
+    pub fn set_block_prefill(&mut self, enabled: bool) {
+        self.block_prefill = enabled;
     }
 
     pub fn reset(&mut self) {
@@ -121,8 +130,24 @@ impl EdgeInThinker {
         self.lm.logits(hidden)
     }
 
+    fn prefill(&mut self, ids: &[u64]) -> Result<Vec<f32>, String> {
+        let mut hidden = None;
+        let size = if self.block_prefill { PREFILL_BLOCK } else { 1 };
+        for chunk in ids.chunks(size) {
+            if let [token] = chunk {
+                hidden = Some(self.forward(*token)?);
+            } else {
+                let (mut rows, _) = self.lm.forward_block(self.position, chunk, &[])?;
+                self.position += chunk.len();
+                hidden = rows.pop();
+            }
+        }
+        hidden.ok_or_else(|| "empty prompt".into())
+    }
+
     /// Greedy generation. Prefills `prompt_ids`, then generates up to
-    /// `max_new` tokens, stopping on any id in `stops`.
+    /// `max_new` tokens, stopping on any id in `stops`. The last sampled
+    /// token is returned without running an unused forward pass.
     pub fn generate_greedy(
         &mut self,
         prompt_ids: &[u64],
@@ -130,13 +155,18 @@ impl EdgeInThinker {
         stops: &[u64],
     ) -> Result<Vec<u64>, String> {
         self.reset();
-        if prompt_ids.is_empty() {
-            return Err("empty prompt".into());
-        }
-        let mut hidden = Vec::new();
-        for &token in prompt_ids {
-            hidden = self.forward(token)?;
-        }
+        let start = std::time::Instant::now();
+        let mut hidden = self.prefill(prompt_ids)?;
+        let mode = if self.block_prefill && prompt_ids.len() > 1 {
+            "block"
+        } else {
+            "sequential"
+        };
+        eprintln!(
+            "prefill ({mode}): {} tokens in {:.3}s",
+            prompt_ids.len(),
+            start.elapsed().as_secs_f64()
+        );
         let mut out = Vec::new();
         let mut forward_ns = 0u128;
         let mut logits_ns = 0u128;
@@ -147,21 +177,29 @@ impl EdgeInThinker {
             let lt = t.elapsed().as_nanos();
             let t = std::time::Instant::now();
             let token = argmax(&logits);
-            argmax_ns += t.elapsed().as_nanos();
+            let argmax_time = t.elapsed().as_nanos();
             if step == 0 {
-                eprintln!("first logits (incl. upload): {:.2}s", lt as f64 / 1e9);
+                eprintln!(
+                    "first logits: {:.3}s, first token in {:.3}s",
+                    lt as f64 / 1e9,
+                    start.elapsed().as_secs_f64()
+                );
             } else {
                 logits_ns += lt;
+                argmax_ns += argmax_time;
             }
             out.push(token);
-            if stops.contains(&token) {
+            if stops.contains(&token) || out.len() == max_new {
                 break;
             }
             let t = std::time::Instant::now();
             hidden = self.forward(token)?;
             forward_ns += t.elapsed().as_nanos();
         }
-        let steady = out.len().saturating_sub(1).max(1);
+        let steady = out.len().saturating_sub(1);
+        if steady == 0 {
+            return Ok(out);
+        }
         eprintln!(
             "timing (steady {} steps): logits {:.3}s ({:.0}ms/t), forward {:.3}s ({:.0}ms/t), argmax {:.3}s ({:.1}ms/t)",
             steady,
@@ -170,7 +208,7 @@ impl EdgeInThinker {
             forward_ns as f64 / 1e9,
             forward_ns as f64 / 1e9 / steady as f64 * 1e3,
             argmax_ns as f64 / 1e9,
-            argmax_ns as f64 / 1e9 / out.len() as f64 * 1e3,
+            argmax_ns as f64 / 1e9 / steady as f64 * 1e3,
         );
         Ok(out)
     }

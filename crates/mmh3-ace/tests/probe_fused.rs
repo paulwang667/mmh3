@@ -38,8 +38,8 @@ fn fused_vs_manual() {
     let q_f = q_f.to_f32().unwrap();
 
     // manual loop (old path math)
-    let mut state = Array::zeros(&dev, 1, vh * dk * dv).unwrap();
-    let mut conv_state = Array::zeros(&dev, channels, 3).unwrap();
+    let state = Array::zeros(&dev, 1, vh * dk * dv).unwrap();
+    let conv_state = Array::zeros(&dev, channels, 3).unwrap();
     let mut gated_rows: Vec<Array> = Vec::new();
     let mut q_rows: Vec<Array> = Vec::new();
     for pos in 0..len {
@@ -60,6 +60,36 @@ fn fused_vs_manual() {
     }
     let gated_m = Array::concat(&gated_rows, false).unwrap().to_f32().unwrap();
     let q_m = Array::concat(&q_rows, false).unwrap().to_f32().unwrap();
+
+    // LM prefill must carry both states across a short block, a longer
+    // block and the first decode step. No checkpoint is needed here.
+    let mut s = Array::zeros(&dev, 1, vh * dk * dv).unwrap();
+    let mut conv = Array::zeros(&dev, channels, 3).unwrap();
+    let mut output = Vec::new();
+    for (start, count) in [(0, 2), (2, 5), (7, 1)] {
+        let next_s = Array::zeros(&dev, 1, vh * dk * dv).unwrap();
+        let next_conv = Array::zeros(&dev, channels, 3).unwrap();
+        let rows = |x: &Array| x.slice(start, count, 0, x.shape()[1]).unwrap();
+        let gated = rows(&qkv)
+            .gdn_step_fused(
+                &rows(&a_all), &rows(&b_all), &rows(&z_all), &conv_w,
+                &dt_bias, &neg_exp_a, &norm_w, &s, &conv, &next_s, &next_conv,
+                vh, dk, dv, kh, channels,
+            )
+            .unwrap();
+        output.extend(gated.to_f32().unwrap());
+        s = next_s;
+        conv = next_conv;
+    }
+    let close = |actual: &[f32], expected: &[f32]| {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+            assert!((x - y).abs() < 1e-3, "index {i}: {x} vs {y}");
+        }
+    };
+    close(&output, &gated_m);
+    close(&s.to_f32().unwrap(), &state.to_f32().unwrap());
+    close(&conv.to_f32().unwrap(), &conv_state.to_f32().unwrap());
 
     let md_g = gated_f.iter().zip(&gated_m).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     let md_q = q_f.iter().zip(&q_m).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);

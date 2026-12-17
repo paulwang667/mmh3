@@ -308,26 +308,28 @@ impl Array {
         Ok(out)
     }
 
-    /// SIMD-group cooperative variant of [`Self::linear_q8_0`];
-    /// 32 lanes share each output row. Requires cols%32==0 and
-    /// the same Q8_0 weight layout.
+    /// Q8_0 projections for decode or prefill, returning [tokens, rows].
+    /// Each of the eight SIMD groups computes a 1×1 decode or 2×4 prefill tile.
     pub fn linear_q8_0_simd(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
-        if self.rows != 1 || self.cols != cols || cols % 32 != 0
-            || weights.0.bytes != rows * (cols / 32) * 34
+        if self.cols != cols || !cols.is_multiple_of(32)
+            || rows.checked_mul((cols / 32) * 34) != Some(weights.0.bytes)
         {
             return Err(Error::new("q8_0_matvec_simd shape mismatch".into()));
         }
-        let out = Self::empty(self.device(), rows, 1)?;
+        let out = Self::empty(self.device(), self.rows, rows)?;
+        let tiles = if self.rows == 1 {
+            rows
+        } else {
+            rows.div_ceil(2) * self.rows.div_ceil(4)
+        };
         self.device().run(
             "q8_0_matvec_simd",
             &[weights, &self.buffer, &out.buffer],
-            &[rows as u32, cols as u32],
-            rows,
+            &[rows as u32, cols as u32, self.rows as u32],
+            tiles.div_ceil(8),
             true,
         )?;
-        // Kernel writes y[r] flat; transpose to the [1,rows] layout
-        // expected by every caller of linear_q8_0.
-        out.transpose()
+        Ok(out)
     }
 
     /// Fused gate+up Q4_K projections with SwiGLU:
@@ -1247,10 +1249,9 @@ impl Array {
         )
     }
 
-    /// Fused single-token GDN step (looped LM). `self` is qkv
-    /// `[1, channels]`; `state.s` is `[1, vh*dk*dv]`, `state.conv`
-    /// is `[channels, 3]` (both updated in place via fresh output
-    /// buffers). Returns `gated` `[1, vh*dv]`.
+    /// Fused LM GDN step or scan. Each row of `self` is a token's QKV.
+    /// Reads the previous recurrent and convolution states, writes their
+    /// final values to the alternate buffers and returns [tokens, vh*dv].
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_step_fused(
         &self,
@@ -1271,13 +1272,17 @@ impl Array {
         kh: usize,
         channels: usize,
     ) -> Result<Self> {
-        if dk != 128 || dv != 128 || self.len() != channels || s.len() != vh * dk * dv
-            || conv.len() != channels * 3 || a.len() != vh || b.len() != vh
-            || z.len() != vh * dv || conv_w.len() != channels * 4
+        if dk != 128 || dv != 128 || self.cols != channels
+            || vh != kh || vh != channels / 384 || channels % 384 != 0
+            || s.len() != vh * dk * dv || s_out.len() != s.len()
+            || conv.len() != channels * 3 || conv_out.len() != conv.len()
+            || a.len() != self.rows * vh || b.len() != a.len()
+            || z.len() != self.rows * vh * dv || conv_w.len() != channels * 4
+            || dt_bias.len() != vh || neg_exp_a.len() != vh || norm_w.len() != dv
         {
             return Err(Error::new("gdn_step_fused shape mismatch".into()));
         }
-        let gated = Self::empty(self.device(), 1, vh * dv)?;
+        let gated = Self::empty(self.device(), self.rows, vh * dv)?;
         self.device().run(
             "spec_gdn_step_fused",
             &[
@@ -1285,7 +1290,7 @@ impl Array {
                 &conv_w.buffer, &dt_bias.buffer, &neg_exp_a.buffer, &norm_w.buffer,
                 &s.buffer, &conv.buffer, &gated.buffer, &s_out.buffer, &conv_out.buffer,
             ],
-            &[vh as u32, dk as u32, dv as u32, kh as u32, channels as u32],
+            &[vh as u32, dk as u32, dv as u32, kh as u32, channels as u32, self.rows as u32],
             vh,
             true,
         )?;
@@ -1690,6 +1695,7 @@ impl Array {
     }
 
     /// Online softmax: memory is O(tokens × heads × head_dim), never O(tokens²).
+    /// For causal attention the queries correspond to the last rows of the KV cache.
     pub fn attention(
         &self,
         key: &Self,
@@ -1706,7 +1712,7 @@ impl Array {
             || key.rows != value.rows
             || key.cols != value.cols
             || key.cols != kv_heads * (self.cols / heads)
-            || (causal && self.rows != key.rows)
+            || (causal && self.rows > key.rows)
         {
             return Err(Error::new("unsupported attention layout".into()));
         }
@@ -2652,6 +2658,50 @@ pub(crate) fn convert(
 mod tests {
     use super::*;
     use mmh3_core::numeric::{f32_to_bf16, f32_to_f16};
+
+    #[test]
+    fn causal_attention_includes_cached_prefix() {
+        let device = Device::new().unwrap();
+        // All scores are zero. Each row should average the cached keys and
+        // all prompt positions up to itself, including across a tile boundary.
+        let q = Array::zeros(&device, 9, 32).unwrap();
+        let k = Array::zeros(&device, 19, 32).unwrap();
+        let values: Vec<_> = (0..19 * 32).map(|i| (i / 32) as f32).collect();
+        let v = Array::from_f32(&device, 19, 32, &values).unwrap();
+        let result = q.attention(&k, &v, 1, 1, true).unwrap().to_f32().unwrap();
+        for (i, row) in result.chunks_exact(32).enumerate() {
+            assert!(row.iter().all(|x| (x - (10 + i) as f32 * 0.5).abs() < 1e-5));
+        }
+        assert!(k.attention(&q, &q, 1, 1, true).is_err());
+    }
+
+    #[test]
+    fn q8_0_simd_prefill_matches_single_rows() {
+        let device = Device::new().unwrap();
+        let (rows, cols) = (13, 2048);
+        let mut bytes = vec![0u8; rows * (cols / 32) * 34];
+        for (i, block) in bytes.chunks_exact_mut(34).enumerate() {
+            block[..2].copy_from_slice(&f32_to_f16(0.001 * (1 + i % 7) as f32).to_le_bytes());
+            for (j, byte) in block[2..].iter_mut().enumerate() {
+                *byte = (i * 37 + j * 13) as u8;
+            }
+        }
+        let weights = device.buffer_from_bytes(&bytes).unwrap();
+        for batch in [1, 2, 4, 9] {
+            let data: Vec<_> = (0..batch * cols).map(|i| (i % 17) as f32 - 8.0).collect();
+            let x = Array::from_f32(&device, batch, cols, &data).unwrap();
+            let out = x.linear_q8_0_simd(&weights, rows, cols).unwrap();
+            assert_eq!(out.shape(), [batch, rows]);
+            let got = out.to_f32().unwrap();
+            for (i, row) in data.chunks_exact(cols).enumerate() {
+                let single = Array::from_f32(&device, 1, cols, row).unwrap();
+                let want = single.linear_q8_0(&weights, rows, cols).unwrap().to_f32().unwrap();
+                for (actual, expected) in got[i * rows..].iter().zip(want) {
+                    assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
+                }
+            }
+        }
+    }
 
     /// The Q8_0 matvec must produce the same values as dequantizing each row
     /// on the host (GGUF Q8_0: f16 scale + 32 signed bytes per 34-byte block).

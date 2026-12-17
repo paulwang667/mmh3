@@ -26,7 +26,7 @@ fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
 }
 
 /// A resident linear weight: FP32 Array or Q8_0 quantized bytes.
-/// Decode is single-row, so Q8_0's GEMV kernel fits exactly.
+/// The Q8_0 kernel shares weights across prompt rows.
 pub enum LinAlg {
     F32(Array),
     Q8 { buf: Buffer, rows: usize, cols: usize },
@@ -163,7 +163,7 @@ impl ResidentLinearLayer {
         })
     }
 
-    /// One token step: `x` is the [1, hidden] residual stream.
+    /// Advance the [tokens, hidden] residual stream and recurrent state.
     /// Returns (attn_out, layer_out).
     pub fn forward(&self, x: &Array, st: &mut ResidentLinearState) -> MR<(Array, Array)> {
         let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
@@ -199,7 +199,7 @@ impl ResidentLinearLayer {
             self.key_dim,
             self.value_dim,
             self.value_heads,
-            qkv.len(),
+            qkv.shape()[1],
         ))?;
         st.toggle = !st.toggle;
         let attn_out = lin(&gated_flat, &self.w_out)?;
@@ -286,24 +286,24 @@ impl ResidentFullLayer {
         let k_raw = lin(&normed, &self.w_k)?;
         let v_raw = lin(&normed, &self.w_v)?;
         let (q_split, gate) = err(q_raw.deinterleave_qg(self.heads, self.dim))?;
-        // Per-head q/k RMSNorm (rows = heads after reshape), then RoPE
-        // on the [1, heads*dim] layout.
+        let rows = x.shape()[0];
         let rot_dim = self.dim / 4;
-        let angles: Vec<f32> = (0..rot_dim / 2)
-            .map(|i| {
+        let mut angles = Vec::with_capacity(rows * rot_dim / 2);
+        for pos in position..position + rows {
+            for i in 0..rot_dim / 2 {
                 let freq = 1e7f32.powf(-2.0 * i as f32 / rot_dim as f32);
-                position as f32 * freq
-            })
-            .collect();
-        let angles_t = err(Array::from_f32(device, 1, rot_dim / 2, &angles))?;
-        let q_reshaped = err(q_split.reshape(self.heads, self.dim))?;
-        let q_normed = err(q_reshaped.norm(&self.q_norm, 1e-6, false))?;
-        let q_flat = err(q_normed.reshape(1, self.heads * self.dim))?;
-        let q = err(q_flat.rope(self.heads, &angles_t))?;
-        let k_reshaped = err(k_raw.reshape(self.kv_heads, self.dim))?;
-        let k_normed = err(k_reshaped.norm(&self.k_norm, 1e-6, false))?;
-        let k_flat = err(k_normed.reshape(1, self.kv_heads * self.dim))?;
-        let k_new = err(k_flat.rope(self.kv_heads, &angles_t))?;
+                angles.push(pos as f32 * freq);
+            }
+        }
+        let angles_t = err(Array::from_f32(device, rows, rot_dim / 2, &angles))?;
+        let norm_rope = |input: &Array, heads: usize, norm: &Array| {
+            let split = err(input.reshape(rows * heads, self.dim))?;
+            let normed = err(split.norm(norm, 1e-6, false))?;
+            let flat = err(normed.reshape(rows, heads * self.dim))?;
+            err(flat.rope(heads, &angles_t))
+        };
+        let q = norm_rope(&q_split, self.heads, &self.q_norm)?;
+        let k_new = norm_rope(&k_raw, self.kv_heads, &self.k_norm)?;
         st.k = Some(match &st.k {
             Some(old) => err(Array::concat(&[old.clone(), k_new], false))?,
             None => k_new,
@@ -314,7 +314,7 @@ impl ResidentFullLayer {
         });
         let k_all = st.k.as_ref().unwrap();
         let v_all = st.v.as_ref().unwrap();
-        let attn = err(q.attention(k_all, v_all, self.heads, self.kv_heads, false))?;
+        let attn = err(q.attention(k_all, v_all, self.heads, self.kv_heads, rows > 1))?;
         let gated = err(attn.mul(&err(gate.sigmoid())?))?;
         let attn_out = lin(&gated, &self.w_o)?;
         let stream = err(x.add(&attn_out))?;
@@ -394,7 +394,6 @@ impl LmMetal {
         let final_norm = err(Array::from_f32(&device, 1, cfg.hidden_size, &final_data))?;
         // Injection weights are unused in plain mode; small zero arrays keep
         // the struct shape simple without loading loop/weights.safetensors.
-        let zero = err(Array::from_f32(&device, 1, 1, &[0.0]))?;
         let zero_w = err(Array::from_f32(&device, 1, cfg.hidden_size, &vec![0.0; cfg.hidden_size]))?;
         let zero_sq = err(Array::from_f32(&device, cfg.hidden_size, cfg.hidden_size, &vec![0.0; cfg.hidden_size * cfg.hidden_size]))?;
         Ok(Self {
@@ -504,11 +503,24 @@ impl LmMetal {
             .weights
             .embed_row(token, hidden)
             .map_err(|e| e.to_string())?;
-        let mut stream = err(Array::from_f32(&self.device, 1, hidden, &embed))?;
+        let stream = err(Array::from_f32(&self.device, 1, hidden, &embed))?;
         self.layer_outputs.clear();
         if self.capture_layers {
             self.layer_outputs.push(embed);
         }
+        self.forward_resident(position, stream, &[], &mut [])
+    }
+
+    // Looped ACE uses this path for single-token decode only. Plain stacks
+    // can run all prompt rows against the same resident weights and state.
+    fn forward_resident(
+        &mut self,
+        position: usize,
+        mut stream: Array,
+        tap_logical: &[usize],
+        taps: &mut [Vec<Vec<f32>>],
+    ) -> MR<Vec<f32>> {
+        let hidden = self.cfg.hidden_size;
         let layout = self.layout.clone();
         for (logical_index, &physical) in layout.iter().enumerate() {
             if !self.plain && physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
@@ -548,6 +560,10 @@ impl LmMetal {
                 layer.forward(&self.device, &stream, st, position)?.1
             };
             stream = out;
+            if let Some(idx) = tap_logical.iter().position(|&t| t == logical_index) {
+                let flat = err(stream.to_f32())?;
+                taps[idx].extend(flat.chunks_exact(hidden).map(<[f32]>::to_vec));
+            }
             if self.capture_layers {
                 self.layer_outputs.push(err(stream.to_f32())?);
             }
@@ -777,12 +793,18 @@ impl LmMetal {
     /// Deep snapshot of all mutable state (for speculative rollback).
     pub fn snapshot(&self) -> MR<BlockSnapshot> {
         let mut linear = std::collections::HashMap::new();
+        let copy = |x: &Array| {
+            let [rows, cols] = x.shape();
+            err(Array::from_f32(&self.device, rows, cols, &err(x.to_f32())?))
+        };
         for (k, st) in &self.linear_states {
-            let s_shape = st.s.shape();
-            let s_copy = err(Array::from_f32(&self.device, s_shape[0], s_shape[1], &err(st.s.to_f32())?))?;
-            let c_shape = st.conv.shape();
-            let c_copy = err(Array::from_f32(&self.device, c_shape[0], c_shape[1], &err(st.conv.to_f32())?))?;
-            linear.insert(*k, (s_copy, c_copy, st.toggle));
+            // Snapshot the current pair. Restore always starts in the primary buffers.
+            let (s, conv) = if st.toggle {
+                (&st.s_alt, &st.conv_alt)
+            } else {
+                (&st.s, &st.conv)
+            };
+            linear.insert(*k, (copy(s)?, copy(conv)?));
         }
         let mut kv = std::collections::HashMap::new();
         for (k, st) in &self.kv_states {
@@ -799,10 +821,10 @@ impl LmMetal {
         self.linear_states = snap
             .linear
             .into_iter()
-            .map(|(k, (s, conv, toggle))| {
+            .map(|(k, (s, conv))| {
                 let s_alt = Array::zeros(&self.device, s.shape()[0], s.shape()[1]).expect("state alloc");
                 let conv_alt = Array::zeros(&self.device, conv.shape()[0], conv.shape()[1]).expect("state alloc");
-                (k, ResidentLinearState { s, s_alt, conv, conv_alt, toggle })
+                (k, ResidentLinearState { s, s_alt, conv, conv_alt, toggle: false })
             })
             .collect();
         self.kv_states = snap
@@ -817,8 +839,8 @@ impl LmMetal {
     /// `start_pos..`. Returns (per-position final-normed hidden,
     /// tap outputs per requested logical layer: taps[tap_idx][pos] ->
     /// [hidden]). Leaves state after the last token, exactly as a
-    /// sequential loop of forward_hidden would (modulo FP32 vs Q8_0
-    /// projection paths).
+    /// sequential loop of forward_hidden would. Plain stacks share Q8_0
+    /// projections with decode. Looped ACE uses its FP32 block cache.
     pub fn forward_block(
         &mut self,
         start_pos: usize,
@@ -833,6 +855,15 @@ impl LmMetal {
         }
         let mut stream = err(Array::from_f32(&self.device, k, hidden, &host))?;
         let mut taps: Vec<Vec<Vec<f32>>> = tap_logical.iter().map(|_| Vec::with_capacity(k)).collect();
+        if self.plain {
+            self.layer_outputs.clear();
+            if self.capture_layers {
+                self.layer_outputs.push(host);
+            }
+            let flat = self.forward_resident(start_pos, stream, tap_logical, &mut taps)?;
+            let rows = flat.chunks_exact(hidden).map(<[f32]>::to_vec).collect();
+            return Ok((rows, taps));
+        }
         let mut block_write: Option<Array> = None;
         let layout = self.layout.clone();
         let cfg = self.cfg.clone();
@@ -1053,7 +1084,7 @@ enum FpBlockLayer {
 }
 
 pub struct BlockSnapshot {
-    linear: std::collections::HashMap<usize, (Array, Array, bool)>,
+    linear: std::collections::HashMap<usize, (Array, Array)>,
     kv: std::collections::HashMap<usize, (Option<Array>, Option<Array>)>,
     inj_write: Option<Array>,
 }

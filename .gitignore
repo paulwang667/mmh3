@@ -1,4 +1,5 @@
 /target
+/.codegraph/
 /models
 __pycache__/
 
