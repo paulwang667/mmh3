@@ -239,6 +239,31 @@ void normalize_row(device const float *x, device const float *w, device float *y
     }
 }
 
+// Keep the eight input values per thread in registers across the reduction.
+kernel void add_rms_2048(device const float *x [[buffer(0)]],
+                         device const float *delta [[buffer(1)]],
+                         device const float *w [[buffer(2)]],
+                         device float *stream [[buffer(3)]],
+                         device float *y [[buffer(4)]],
+                         constant uint *p [[buffer(5)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    float v[8], ss = 0;
+    const uint base = row * 2048 + tid;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const uint i = base + j * 256;
+        v[j] = x[i] + delta[i];
+        stream[i] = v[j];
+        ss += v[j] * v[j];
+    }
+    const float inv = rsqrt(row_sum(ss, scratch, tid) / 2048.0f + as_type<float>(p[0]));
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j)
+        y[base + j * 256] = v[j] * inv * w[tid + j * 256];
+}
+
 kernel void normalize(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                       device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
                       uint row [[threadgroup_position_in_grid]],
@@ -347,6 +372,48 @@ kernel void hadamard(device const float *x [[buffer(0)]], device float *y [[buff
     y[block * 256 + lane] = values[lane] * (1.0f / 16.0f);
 }
 
+// During single-token decoding all eight SIMD groups score independent
+// keys, then each thread folds one value channel in the original row order.
+// This uses 1 KiB of shared storage and never pads seven nonexistent queries.
+kernel void attention_decode_256(device const float *q [[buffer(0)]],
+                                 device const float *k [[buffer(1)]],
+                                 device const float *v [[buffer(2)]],
+                                 device float *out [[buffer(3)]],
+                                 constant uint *p [[buffer(4)]],
+                                 uint head [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint stride = p[2] * 256;
+    const uint offset = head / (p[1] / p[2]) * 256;
+    threadgroup float scores[256];
+    float query[8];
+    for (uint c = 0; c < 8; ++c)
+        query[c] = q[head * 256 + lane + 32 * c];
+    float maximum = -INFINITY, total = 0, acc = 0;
+    for (uint base = 0; base < p[0]; base += 256) {
+        const uint length = min(256u, p[0] - base);
+        for (uint t = simd; t < length; t += 8) {
+            float dot = 0;
+            for (uint c = 0; c < 8; ++c)
+                dot += query[c] * k[(base + t) * stride + offset + lane + 32 * c];
+            float score = simd_sum(dot) * rsqrt(float(p[3]));
+            if (lane == 0) scores[t] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < length; ++t) {
+            float score = scores[t];
+            float next = max(maximum, score), correction = exp(maximum - next);
+            float probability = exp(score - next);
+            acc = acc * correction + probability * v[(base + t) * stride + offset + tid];
+            total = total * correction + probability;
+            maximum = next;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[head * 256 + tid] = acc / total;
+}
+
 // Eight queries share a K/V tile. Each SIMD group owns one query, keeping softmax
 // and output accumulators in registers; only tile loads need threadgroup barriers.
 template <uint D>
@@ -365,7 +432,8 @@ void tiled_attention(device const float *q, device const float *k, device const 
     const uint head = group % heads;
     uint first = (group / heads) * QUERIES, row = first + simd;
     uint kh = head / (heads / kv_heads);
-    uint count = p[4] ? min(p[0], first + QUERIES) : p[0];
+    const uint prefix = p[4] ? p[0] - p[5] : 0;
+    uint count = p[4] ? min(p[0], prefix + first + QUERIES) : p[0];
     float query[D / LANES], acc[D / LANES];
 
     for (uint c = 0; c < D / LANES; ++c) {
@@ -387,7 +455,7 @@ void tiled_attention(device const float *q, device const float *k, device const 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (row < p[5]) {
             for (uint t = 0; t < length; ++t) {
-                if (p[4] && base + t > row)
+                if (p[4] && base + t > prefix + row)
                     break;
                 float dot = 0;
                 for (uint c = 0; c < D / LANES; ++c)
@@ -2340,11 +2408,15 @@ kernel void spec_split_freq(device const float *x, device float *y,
 
 // ACE loop injection: retained = state*decay; coeff = (retained.write)
 // / (write.write + eps) when ortho; out = retained - coeff*write + write.
-// One threadgroup over a single [width] row. p = [width, eps_bits, use_ortho].
+// One threadgroup per [width] row. p = [width, eps_bits, use_ortho].
 kernel void spec_loop_inject(device const float *state, device const float *decay,
                              device const float *write, device float *out,
-                             constant uint *p, uint tid [[thread_index_in_threadgroup]]) {
+                             constant uint *p, uint tid [[thread_index_in_threadgroup]],
+                             uint row [[threadgroup_position_in_grid]]) {
     const uint width = p[0];
+    state += row * width;
+    write += row * width;
+    out += row * width;
     const float eps = as_type<float>(p[1]);
     threadgroup float partial_num[256];
     threadgroup float partial_den[256];
@@ -2641,15 +2713,15 @@ kernel void spec_gdn_step_fused(device const float *qkv [[buffer(0)]],
                                 device const float *dt_bias [[buffer(5)]],
                                 device const float *neg_exp_a [[buffer(6)]],
                                 device const float *norm_w [[buffer(7)]],
-                                device const float *s [[buffer(8)]],
-                                device const float *conv [[buffer(9)]],
+                                device float *s [[buffer(8)]],
+                                device float *conv [[buffer(9)]],
                                 device float *gated [[buffer(10)]],
                                 device float *s_out [[buffer(11)]],
                                 device float *conv_out [[buffer(12)]],
                                 constant uint *p [[buffer(13)]],
                                 uint tid [[thread_index_in_threadgroup]],
                                 uint h [[threadgroup_position_in_grid]]) {
-    const uint vh = p[0], dk = p[1], dv = p[2], kh = p[3], channels = p[4];
+    const uint vh = p[0], dk = 128, dv = 128, kh = p[3], channels = p[4];
     if (h >= vh)
         return;
     const uint kh_h = h % kh;
@@ -2661,78 +2733,322 @@ kernel void spec_gdn_step_fused(device const float *qkv [[buffer(0)]],
     threadgroup float kn[128];
     threadgroup float part[256];
     threadgroup float scalars[2];
-    // depthwise conv1d step, 384 channels per head
-    for (uint c = tid; c < 384; c += 256) {
-        const uint gc = (c < dk) ? (kh_h * dk + c)
-                      : (c < 2 * dk) ? (kh * dk + kh_h * dk + (c - dk))
-                                     : (2 * kh * dk + h * dv + (c - 2 * dk));
-        const float xv = qkv[gc];
-        const float s0 = conv[gc * 3], s1 = conv[gc * 3 + 1], s2 = conv[gc * 3 + 2];
-        const float acc = conv_w[gc * 4] * s0 + conv_w[gc * 4 + 1] * s1 +
-                          conv_w[gc * 4 + 2] * s2 + conv_w[gc * 4 + 3] * xv;
-        mixed[c] = acc / (1.0f + exp(-acc));
-        conv_out[gc * 3] = s1;
-        conv_out[gc * 3 + 1] = s2;
-        conv_out[gc * 3 + 2] = xv;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float ssq = 0.0f, ssk = 0.0f;
-        for (uint j = 0; j < dk; j++) {
-            ssq += mixed[j] * mixed[j];
-            ssk += mixed[dk + j] * mixed[dk + j];
-        }
-        scalars[0] = rsqrt(ssq + 1e-6f) / sqrt(float(dk));
-        scalars[1] = rsqrt(ssk + 1e-6f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < dk) {
-        qn[tid] = mixed[tid] * scalars[0];
-        kn[tid] = mixed[dk + tid] * scalars[1];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // recurrence scalars
-    const float av = a_all[h] + dt_bias[h];
-    const float sp = av > 20.0f ? av : log(1.0f + exp(av));
-    const float decay = exp(sp * neg_exp_a[h]);
-    const float beta = 1.0f / (1.0f + exp(-b_all[h]));
+    // Start the coalesced state read before the serial q/k reductions.
+    // A verification pair retains the anchor state in registers and in
+    // the alternate buffer. Only the proposal overwrites the input state.
+    const uint first = h * dk * dv + koff * dv + vcol;
     float st[64];
-    for (uint j = 0; j < k_half; j++) {
-        st[j] = s[h * dk * dv + (koff + j) * dv + vcol] * decay;
-        s_out[h * dk * dv + (koff + j) * dv + vcol] = st[j];
+    for (uint j = 0; j < k_half; ++j)
+        st[j] = s[first + j * dv];
+    for (uint pos = 0; pos < p[5]; ++pos) {
+        device float *state = pos == 0 ? s_out : s;
+        device float *history = pos == 0 ? conv_out : conv;
+        // depthwise conv1d step, 384 channels per head
+        for (uint c = tid; c < 384; c += 256) {
+            const uint gc = (c < dk) ? (kh_h * dk + c)
+                          : (c < 2 * dk) ? (kh * dk + kh_h * dk + (c - dk))
+                                         : (2 * kh * dk + h * dv + (c - 2 * dk));
+            const float xv = qkv[pos * channels + gc];
+            const float s0 = conv[gc * 3 + pos], s1 = conv[gc * 3 + pos + 1];
+            const float s2 = pos == 0 ? conv[gc * 3 + 2] : qkv[gc];
+            const float acc = conv_w[gc * 4] * s0 + conv_w[gc * 4 + 1] * s1 +
+                              conv_w[gc * 4 + 2] * s2 + conv_w[gc * 4 + 3] * xv;
+            mixed[c] = acc / (1.0f + exp(-acc));
+            history[gc * 3] = s1;
+            history[gc * 3 + 1] = s2;
+            history[gc * 3 + 2] = xv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float ssq = 0.0f, ssk = 0.0f;
+            for (uint j = 0; j < dk; j++) {
+                ssq += mixed[j] * mixed[j];
+                ssk += mixed[dk + j] * mixed[dk + j];
+            }
+            scalars[0] = rsqrt(ssq + 1e-6f) / sqrt(float(dk));
+            scalars[1] = rsqrt(ssk + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < dk) {
+            qn[tid] = mixed[tid] * scalars[0];
+            kn[tid] = mixed[dk + tid] * scalars[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // recurrence scalars
+        const float av = a_all[pos * vh + h] + dt_bias[h];
+        const float sp = av > 20.0f ? av : log(1.0f + exp(av));
+        const float decay = exp(sp * neg_exp_a[h]);
+        const float beta = 1.0f / (1.0f + exp(-b_all[pos * vh + h]));
+        for (uint j = 0; j < k_half; j++) {
+            st[j] *= decay;
+        }
+        float kvp = 0.0f;
+        for (uint j = 0; j < k_half; j++)
+            kvp += st[j] * kn[koff + j];
+        part[tid] = kvp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float kv = part[vcol] + part[vcol + dv];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float d = (mixed[2 * dk + vcol] - kv) * beta;
+        float outp = 0.0f;
+        for (uint j = 0; j < k_half; j++) {
+            st[j] += kn[koff + j] * d;
+            state[first + j * dv] = st[j];
+            outp += st[j] * qn[koff + j];
+        }
+        part[tid] = outp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float ov = part[vcol] + part[vcol + dv];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        part[tid] = (tid < dv) ? ov * ov : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float ss = 0.0f;
+            for (uint j = 0; j < dv; j++)
+                ss += part[j];
+            scalars[0] = rsqrt(ss / float(dv) + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < dv) {
+            const float zv = z_all[(pos * vh + h) * dv + tid];
+            const float silu_z = zv / (1.0f + exp(-zv));
+            gated[(pos * vh + h) * dv + tid] = ov * scalars[0] * norm_w[tid] * silu_z;
+        }
     }
-    float kvp = 0.0f;
-    for (uint j = 0; j < k_half; j++)
-        kvp += st[j] * kn[koff + j];
-    part[tid] = kvp;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float kv = part[vcol] + part[vcol + dv];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float d = (mixed[2 * dk + vcol] - kv) * beta;
-    float outp = 0.0f;
-    for (uint j = 0; j < k_half; j++) {
-        st[j] += kn[koff + j] * d;
-        s_out[h * dk * dv + (koff + j) * dv + vcol] = st[j];
-        outp += st[j] * qn[koff + j];
-    }
-    part[tid] = outp;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float ov = part[vcol] + part[vcol + dv];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    part[tid] = (tid < dv) ? ov * ov : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        float ss = 0.0f;
-        for (uint j = 0; j < dv; j++)
-            ss += part[j];
-        scalars[0] = rsqrt(ss / float(dv) + 1e-6f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Stateful LM scan. One threadgroup owns each head, including its
+// convolution history and delta state, for the entire block.
+// p = [vh, dk, dv, kh, channels, tokens], with kh == vh and dk == dv == 128.
+kernel void spec_gdn_prefill(device const float *qkv [[buffer(0)]],
+                                device const float *a_all [[buffer(1)]],
+                                device const float *b_all [[buffer(2)]],
+                                device const float *z_all [[buffer(3)]],
+                                device const float *conv_w [[buffer(4)]],
+                                device const float *dt_bias [[buffer(5)]],
+                                device const float *neg_exp_a [[buffer(6)]],
+                                device const float *norm_w [[buffer(7)]],
+                                device const float *s [[buffer(8)]],
+                                device const float *conv [[buffer(9)]],
+                                device float *gated [[buffer(10)]],
+                                device float *s_out [[buffer(11)]],
+                                device float *conv_out [[buffer(12)]],
+                                constant uint *p [[buffer(13)]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint h [[threadgroup_position_in_grid]]) {
+    // Match the FP32 block path's serial dot products and 256-thread
+    // RMS reduction. The decode kernel instead splits each dot in half.
+    const uint vh = p[0], dk = 128, dv = 128, kh = p[3], channels = p[4];
+    const uint kh_h = h;
+    threadgroup float mixed[384];
+    threadgroup float qn[128];
+    threadgroup float kn[128];
+    threadgroup float scratch[8];
+    threadgroup float scalars[2];
+    float st[128];
     if (tid < dv) {
-        const float zv = z_all[h * dv + tid];
-        const float silu_z = zv / (1.0f + exp(-zv));
-        gated[h * dv + tid] = ov * scalars[0] * norm_w[tid] * silu_z;
+        for (uint j = 0; j < dk; ++j)
+            st[j] = s[(h * dk + j) * dv + tid];
     }
+    for (uint pos = 0; pos < p[5]; ++pos) {
+        // depthwise conv1d step, 384 channels per head
+        for (uint c = tid; c < 384; c += 256) {
+            const uint gc = (c < dk) ? (kh_h * dk + c)
+                          : (c < 2 * dk) ? (kh * dk + kh_h * dk + (c - dk))
+                                         : (2 * kh * dk + h * dv + (c - 2 * dk));
+            const float xv = qkv[pos * channels + gc];
+            const float s0 = pos < 3 ? conv[gc * 3 + pos] : qkv[(pos - 3) * channels + gc];
+            const float s1 = pos < 2 ? conv[gc * 3 + pos + 1] : qkv[(pos - 2) * channels + gc];
+            const float s2 = pos == 0 ? conv[gc * 3 + 2] : qkv[(pos - 1) * channels + gc];
+            const float acc = conv_w[gc * 4] * s0 + conv_w[gc * 4 + 1] * s1 +
+                              conv_w[gc * 4 + 2] * s2 + conv_w[gc * 4 + 3] * xv;
+            mixed[c] = acc / (1.0f + exp(-acc));
+            if (pos + 1 == p[5]) {
+                conv_out[gc * 3] = s1;
+                conv_out[gc * 3 + 1] = s2;
+                conv_out[gc * 3 + 2] = xv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float ssq = 0.0f, ssk = 0.0f;
+            for (uint j = 0; j < dk; j++) {
+                ssq += mixed[j] * mixed[j];
+                ssk += mixed[dk + j] * mixed[dk + j];
+            }
+            scalars[0] = rsqrt(ssq + 1e-6f) / sqrt(float(dk));
+            scalars[1] = rsqrt(ssk + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < dk) {
+            qn[tid] = mixed[tid] * scalars[0];
+            kn[tid] = mixed[dk + tid] * scalars[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // recurrence scalars
+        const float av = a_all[pos * vh + h] + dt_bias[h];
+        const float sp = av > 20.0f ? av : log(1.0f + exp(av));
+        const float decay = exp(sp * neg_exp_a[h]);
+        const float beta = 1.0f / (1.0f + exp(-b_all[pos * vh + h]));
+        float ov = 0;
+        if (tid < dv) {
+            float kv = 0;
+            for (uint j = 0; j < dk; ++j) {
+                st[j] *= decay;
+                kv += st[j] * kn[j];
+            }
+            const float delta = (mixed[2 * dk + tid] - kv) * beta;
+            for (uint j = 0; j < dk; ++j) {
+                st[j] += kn[j] * delta;
+                ov += st[j] * qn[j];
+            }
+        }
+        const float inv = rsqrt(row_sum(ov * ov, scratch, tid) / float(dv) + 1e-6f);
+        if (tid < dv) {
+            const uint i = (pos * vh + h) * dv + tid;
+            const float zv = z_all[i];
+            gated[i] = ov * inv * norm_w[tid] * (zv / (1.0f + exp(-zv)));
+        }
+    }
+    if (tid < dv) {
+        for (uint j = 0; j < dk; ++j)
+            s_out[(h * dk + j) * dv + tid] = st[j];
+    }
+}
+
+// Decode four channels per SIMD group. Keep the same 32-element blocks,
+// lane assignment and four partial sums as q8_0_matvec_simd. Each block only
+// guarantees 2-byte alignment, including the eight-byte vector loads.
+kernel void q8_0_decode4(device const uchar *w [[buffer(0)]],
+                         device const float4 *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint *p [[buffer(3)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4, blocks = p[1] / 32;
+    if (row >= p[0]) return;
+    w += size_t(p[2]) * blocks * 34;
+    float sum[4] = {};
+    for (uint b = lane; b < blocks; b += 32) {
+        float4 inputs[8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j)
+            inputs[j] = x[b * 8 + j];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const device uchar *q = w + (size_t(min(row + r, p[0] - 1)) * blocks + b) * 34;
+            const float scale = float(*(device const half *)q);
+            const device packed_ushort4 *values = (device const packed_ushort4 *)(q + 2);
+            float4 v = 0;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const ushort4 pair = ushort4(values[j]);
+                v += inputs[2 * j] * float4(as_type<char4>(pair.xy));
+                v += inputs[2 * j + 1] * float4(as_type<char4>(pair.zw));
+            }
+            sum[r] += scale * ((v.x + v.y) + (v.z + v.w));
+        }
+    }
+    for (uint r = 0; r < 4; ++r) {
+        const float score = simd_sum(sum[r]);
+        if (lane == 0 && row + r < p[0]) y[row + r] = score;
+    }
+}
+
+// Each 4 x 1,024 tile holds 128 scales followed by four pairs of uint4 planes.
+// Each SIMD load is contiguous. Dot-product ordering matches q8_0_decode4.
+template<uint N, bool ADD>
+inline void tiled_dot(device const uchar *w, device const float4 *x, device float *y,
+                      uint row, uint blocks, uint lane, uint stride, device const float *residual, uint offset) {
+    float sum[N][4] = {};
+    for (uint b = lane; b < blocks; b += 32) {
+        float4 inputs[N][8];
+        #pragma unroll
+        for (uint n = 0; n < N; ++n)
+            for (uint j = 0; j < 8; ++j)
+                inputs[n][j] = x[(n * blocks + b) * 8 + j];
+        const uint tile = (row / 4) * (blocks / 32) + b / 32;
+        const device uchar *codes = w + 2048 + tile * 160;
+        const uint low = offset ? ((device const uint *)codes)[lane] : 0;
+        const uint high = offset ? codes[128 + lane] : 0;
+        const device uchar *data = offset ? w + offset + tile * 4096 : w + tile * 4352 + 256;
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint index = ((low >> (8 * r)) & 255) | (((high >> (2 * r)) & 3) << 8);
+            const uint scale_slot = offset ? index : tile * 2176 + r * 32 + lane;
+            const float scale = float(((device const half *)w)[scale_slot]);
+            const device uint4 *values = (device const uint4 *)(data + r * 1024);
+            float4 v[N] = {};
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                const uint4 packed = values[j * 32 + lane];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    for (uint n = 0; n < N; ++n)
+                        v[n] += inputs[n][j * 4 + i] * float4(as_type<char4>(packed[i]));
+            }
+            for (uint n = 0; n < N; ++n)
+                sum[n][r] += scale * ((v[n].x + v[n].y) + (v[n].z + v[n].w));
+        }
+    }
+    for (uint r = 0; r < 4; ++r) {
+        for (uint n = 0; n < N; ++n) {
+            const float score = simd_sum(sum[n][r]);
+            const uint i = n * stride + row + r;
+            if (lane == 0) y[i] = ADD ? residual[i] + score : score;
+        }
+    }
+}
+
+kernel void q8_0_tiled(device const uchar *w [[buffer(0)]],
+                         device const float4 *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint *p [[buffer(3)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4, blocks = p[1] / 32;
+    tiled_dot<1, false>(w, x, y, row, blocks, lane, p[0], y, p[2]);
+}
+
+kernel void q8_0_verify(device const uchar *w [[buffer(0)]],
+                         device const float4 *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint *p [[buffer(3)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4, blocks = p[1] / 32;
+    // Both token rows reuse each unpacked weight, with the same reduction as decode.
+    tiled_dot<2, false>(w, x, y, row, blocks, lane, p[0], y, p[2]);
+}
+
+kernel void q8_0_add(device const uchar *w [[buffer(0)]],
+                         device const float4 *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         device const float *residual [[buffer(3)]],
+                         constant uint *p [[buffer(4)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4, blocks = p[1] / 32;
+    tiled_dot<1, true>(w, x, y, row, blocks, lane, p[0], residual, p[2]);
+}
+
+kernel void q8_0_parallel(device const uchar *w [[buffer(0)]],
+                         device const float4 *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         device const uchar *other_w [[buffer(3)]],
+                         device float *other_y [[buffer(4)]],
+                         constant uint *p [[buffer(5)]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4, blocks = p[1] / 32;
+    const bool second = row >= p[0];
+    tiled_dot<1, false>(second ? other_w : w, x, second ? other_y : y,
+                        second ? row - p[0] : row, blocks, lane, 0, y, second ? p[3] : p[2]);
 }
 
 // SIMD-group cooperative Q8_0 matvec: 32 lanes split the 2048-wide
@@ -2743,14 +3059,15 @@ kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
                              device const float *x [[buffer(1)]],
                              device float *y [[buffer(2)]],
                              constant uint *p [[buffer(3)]],
-                             uint lane [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
                              uint sg [[threadgroup_position_in_grid]]) {
     const uint rows = p[0], cols = p[1];
-    const uint r = sg;
+    const uint r = sg * 8 + simd;
     if (r >= rows)
         return;
     const uint blocks = cols / 32;
-    device const uchar *row = w + r * blocks * 34;
+    device const uchar *row = w + (size_t(p[2]) + r) * blocks * 34;
     float partial = 0.0f;
     for (uint b = lane; b < blocks; b += 32) {
         device const uchar *blk = row + b * 34;
@@ -2767,10 +3084,39 @@ kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
         }
         partial += d * ((p0 + p1) + (p2 + p3));
     }
-    // 32-lane SIMD reduction; lane argument is thread_index_in_threadgroup,
-    // which equals the lane id for a 32-wide SIMD group.
     const float total = simd_sum(partial);
     if (lane == 0)
         y[r] = total;
 }
 
+// The two Gated DeltaNet projections each have 16 output channels.
+// One SIMD group handles both for one row. Keep the M1 dot product in
+// input order, including across the four components of each load.
+kernel void gdn_gates(device const float4 *x [[buffer(0)]],
+                      device const float4 *wa [[buffer(1)]],
+                      device const float4 *wb [[buffer(2)]],
+                      device float *a [[buffer(3)]],
+                      device float *b [[buffer(4)]],
+                      constant uint *p [[buffer(5)]],
+                      uint t [[thread_position_in_grid]]) {
+    if (t >= p[0] * 32) return;
+    const uint row = t / 32, head = t % 16;
+    const device float4 *w = (t % 32 < 16 ? wa : wb) + head * 512;
+    float sum = 0;
+    #pragma unroll(4)
+    for (uint j = 0; j < 512; ++j) {
+        const float4 values = x[row * 512 + j], weight = w[j];
+        for (uint i = 0; i < 4; ++i)
+            sum = fma(values[i], weight[i], sum);
+    }
+    (t % 32 < 16 ? a : b)[row * 16 + head] = sum;
+}
+
+// Separate projections can feed SiLU directly without two row copies.
+kernel void swiglu_split(device const float *gate [[buffer(0)]],
+                         device const float *up [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint *p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0])
+        y[i] = gate[i] / (1 + exp(-gate[i])) * up[i];
+}

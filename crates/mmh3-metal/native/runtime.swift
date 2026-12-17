@@ -30,6 +30,15 @@ private final class Context {
     lazy var fragmentLayout = probeFragments()
     var pipelines: [String: MTLComputePipelineState] = [:]
     var pending: MTLCommandBuffer?
+    var reuseDepth = 0
+    var reuseEncoder: Bool { reuseDepth > 0 }
+    var compute: MTLComputeCommandEncoder?
+
+    func endCompute() {
+        compute?.endEncoding()
+        compute = nil
+    }
+
     var operations = 0
     var allocatedSinceSync = 0
     var products: [String: MPSMatrixMultiplication] = [:]
@@ -141,6 +150,7 @@ private final class Context {
         }
 
         if let command = pending {
+            endCompute()
             pending = nil
             operations = 0
             allocatedSinceSync = 0
@@ -406,6 +416,14 @@ func metalName(_ pointer: UnsafeMutableRawPointer) -> UnsafePointer<CChar> {
     UnsafePointer(context(pointer).name)
 }
 
+@_cdecl("mmh3_metal_encoder_scope")
+func metalEncoderScope(_ pointer: UnsafeMutableRawPointer, _ enter: Bool) {
+    locked(pointer) { ctx in
+        ctx.reuseDepth += enter ? 1 : -1
+        if !ctx.reuseEncoder { ctx.endCompute() }
+    }
+}
+
 @_cdecl("mmh3_metal_synchronize")
 func metalSynchronize(_ pointer: UnsafeMutableRawPointer) -> Int32 {
     autoreleasepool {
@@ -499,8 +517,9 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
             ctx.allocatedSinceSync += bytes
             if let data {
                 result.contents().copyMemory(from: data, byteCount: bytes)
-                // A model's weights go back to the device with the model rather than into the pool.
-                result.label = weightsLabel
+                // Short LM inputs (angles, embeddings and feature
+                // vectors) recur each step. Larger uploads bypass the pool.
+                result.label = ctx.reuseEncoder && bytes <= 32768 ? nil : weightsLabel
             } else {
                 result.label = nil
             }
@@ -621,7 +640,7 @@ func metalDispatch(
 
                 let command = try ctx.command()
                 guard groupSize <= pipeline.maxTotalThreadsPerThreadgroup,
-                      let encoder = command.makeComputeCommandEncoder()
+                      let encoder = ctx.compute ?? command.makeComputeCommandEncoder()
                 else {
                     throw BridgeError.message("Could not create Metal compute command")
                 }
@@ -640,7 +659,13 @@ func metalDispatch(
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
                 }
 
-                encoder.endEncoding()
+                // The default compute encoder is serial. Rebind every argument
+                // on each dispatch and close the pass before MPS or commit.
+                if ctx.reuseEncoder {
+                    ctx.compute = encoder
+                } else {
+                    encoder.endEncoding()
+                }
                 try ctx.encoded()
                 return 0
             } catch {
@@ -693,6 +718,7 @@ func metalMatmul(
                 }
 
                 let command = try ctx.command()
+                ctx.endCompute()
                 multiply.encode(
                     commandBuffer: command, leftMatrix: left, rightMatrix: right, resultMatrix: result
                 )

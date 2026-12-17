@@ -136,6 +136,7 @@ struct GenRequest {
     abc: bool,
     greedy: bool,
     dspark: bool,
+    dspark_light: bool,
     temp_override: Option<f64>,
     top_p_override: Option<f64>,
     stream: bool,
@@ -176,7 +177,7 @@ fn run_generation(
             keyscale: None,
             timesignature: None,
             greedy: req.greedy,
-            dspark: req.dspark,
+            dspark: req.dspark || req.dspark_light,
             temp_override: req.temp_override,
             top_p_override: req.top_p_override,
         };
@@ -190,9 +191,12 @@ fn run_generation(
             )
             .map_err(|e| e.to_string())?;
             let bounds = lm_cfg.music_token_range();
-            let mut drafter = if req.dspark {
+            let mut drafter = if opts.dspark {
+                let light = req.dspark_light;
+                use mmh3_ace::drafter_metal::DrafterMetal;
+                let open = if light { DrafterMetal::open_light } else { DrafterMetal::open };
                 Some(
-                    mmh3_ace::drafter_metal::DrafterMetal::open(
+                    open(
                         device.clone(),
                         &root.join("drafter/model.safetensors"),
                         &root.join("lm/model.safetensors"),
@@ -332,6 +336,7 @@ fn parse_gen_request(body: &Value) -> Result<GenRequest, String> {
         seed: body.get("seed").and_then(Value::as_u64).unwrap_or(42),
         abc: body.get("abc").and_then(Value::as_bool).unwrap_or(true),
         greedy,
+        dspark_light: body.get("dspark_light").and_then(Value::as_bool).unwrap_or(false),
         dspark: body.get("dspark").and_then(Value::as_bool).unwrap_or(false),
         temp_override: if greedy { None } else { temperature },
         top_p_override: body.get("top_p").and_then(Value::as_f64),
@@ -401,6 +406,7 @@ fn handle_chat(stream: &mut TcpStream, state: &Arc<State>, body: &[u8]) {
         abc: req.abc,
         greedy: req.greedy,
         dspark: req.dspark,
+        dspark_light: req.dspark_light,
         temp_override: req.temp_override,
         top_p_override: req.top_p_override,
         stream: req.stream,

@@ -49,8 +49,36 @@ impl WeightFile {
             .file
             .get(name)
             .ok_or_else(|| format!("missing tensor {name}"))?;
+        Self::decode(name, tensor.dtype, self.file.data(tensor))
+    }
+
+    /// Decode only the requested rows of a mapped table.
+    pub(crate) fn f32_rows(
+        &self,
+        name: &str,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<f32>, String> {
+        let tensor = self
+            .file
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        let [n, _] = tensor.shape.as_slice() else {
+            return Err(format!("expected a matrix for {name}"));
+        };
+        if rows.is_empty() || rows.end > *n {
+            return Err(format!("invalid row range for {name}"));
+        }
         let bytes = self.file.data(tensor);
-        match tensor.dtype {
+        let stride = bytes.len() / n;
+        Self::decode(
+            name,
+            tensor.dtype,
+            &bytes[rows.start * stride..rows.end * stride],
+        )
+    }
+
+    fn decode(name: &str, dtype: DType, bytes: &[u8]) -> Result<Vec<f32>, String> {
+        match dtype {
             DType::BF16 => Ok(bytes
                 .chunks_exact(2)
                 .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))

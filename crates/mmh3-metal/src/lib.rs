@@ -129,6 +129,7 @@ unsafe extern "C" {
     fn mmh3_metal_supports_tensor_ops(context: *mut c_void) -> bool;
     fn mmh3_metal_destroy(context: *mut c_void);
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
+    fn mmh3_metal_encoder_scope(context: *mut c_void, enter: bool);
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
     fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
     fn mmh3_metal_wrap(
@@ -340,6 +341,23 @@ impl Device {
         }
     }
 
+    /// Reuse a serial encoder within this scope. Commits and MPS products
+    /// end the current encoder. Nested users share the same device scope.
+    #[must_use]
+    pub fn reuse_compute_encoder(&self) -> impl Drop + '_ {
+        struct Scope<'a>(&'a Device);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                let device = self.0;
+                // SAFETY: the borrow keeps the context alive until this matching exit.
+                unsafe { mmh3_metal_encoder_scope(device.0.0.as_ptr(), false) }
+            }
+        }
+        // SAFETY: the native call takes the context lock and retains no Rust data.
+        unsafe { mmh3_metal_encoder_scope(self.0.0.as_ptr(), true) }
+        Scope(self)
+    }
+
     /// Complete pending GPU work and report asynchronous execution errors.
     pub fn synchronize(&self) -> Result<()> {
         // SAFETY: this thread owns the live context and all work is submitted to its queue.
@@ -364,6 +382,13 @@ impl Device {
     }
 
     pub fn new() -> Result<Self> {
+        #[cfg(target_arch = "aarch64")]
+        let source = CString::new(concat!(
+            include_str!("../kernels/ops.metal"),
+            "\n",
+            include_str!("../kernels/lm_prefill.metal")
+        )).unwrap();
+        #[cfg(not(target_arch = "aarch64"))]
         let source = CString::new(include_str!("../kernels/ops.metal")).unwrap();
         let tensor_source = CString::new(include_str!("../kernels/matmul.metal")).unwrap();
         // SAFETY: source is a valid string and is copied by the native runtime.
@@ -574,14 +599,24 @@ impl Buffer {
     }
 
     pub fn to_f32(&self) -> Result<Vec<f32>> {
+        if !self.0.bytes.is_multiple_of(4) {
+            return Err(Error::new("unaligned FP32 buffer length".into()));
+        }
+        self.read_f32(self.0.bytes / 4)
+    }
+
+    fn read_f32(&self, count: usize) -> Result<Vec<f32>> {
+        if count > self.0.bytes / 4 {
+            return Err(Error::new("read outside FP32 buffer".into()));
+        }
         self.0.device.synchronize()?;
-        let mut data = vec![0.0; self.0.bytes / 4];
-        // SAFETY: the destination covers the entire allocation. Commands have completed.
+        let mut data = vec![0.0; count];
+        // SAFETY: both buffers cover count floats. Commands have completed.
         unsafe {
             mmh3_metal_read(
                 self.0.pointer.as_ptr(),
                 data.as_mut_ptr().cast(),
-                self.0.bytes,
+                count * 4,
             )
         }
 

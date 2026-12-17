@@ -126,21 +126,27 @@ pub fn truncate_probs(probs: &mut [f32], top_k: usize, top_p: f64) {
         return;
     }
     let mut order: Vec<usize> = (0..size).collect();
-    order.sort_by(|&a, &b| {
+    let compare = |&a: &usize, &b: &usize| {
         probs[b]
             .partial_cmp(&probs[a])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.cmp(&b))
-    });
+    };
+    // Only top-k entries can survive. The ID tiebreak makes the partition
+    // deterministic. Retain the original vocabulary order for both sums.
+    if limit < size {
+        order.select_nth_unstable_by(limit, compare);
+        order.truncate(limit);
+    }
+    order.sort_unstable_by(compare);
     let total: f32 = probs.iter().sum();
     let mut cumulative = 0.0f32;
     let mut keep = vec![false; size];
     for (rank, &id) in order.iter().enumerate() {
         let before = cumulative;
         cumulative += probs[id];
-        let in_top_k = rank < limit;
         let in_top_p = top_p >= 1.0 || before < (top_p as f32) * total || rank == 0;
-        keep[id] = in_top_k && in_top_p;
+        keep[id] = in_top_p;
     }
     let kept_sum: f32 = probs
         .iter()

@@ -35,6 +35,34 @@ fn truncate_topk_ties_keep_lowest_id() {
 }
 
 #[test]
+fn partial_topk_matches_full_sort_with_ties_and_top_p() {
+    let mut probs: Vec<f32> = (0..4099).map(|i| ((i * 71) % 113) as f32).collect();
+    let total: f32 = probs.iter().sum();
+    probs.iter_mut().for_each(|p| *p /= total);
+    let mut ranks: Vec<_> = (0..probs.len()).collect();
+    ranks.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+    for (k, p) in [(0, 1.0), (1, 1.0), (30, 0.9), (100, 0.03), (5000, 0.95)] {
+        let mut actual = probs.clone();
+        truncate_probs(&mut actual, k, p);
+        let threshold = p as f32 * probs.iter().sum::<f32>();
+        let mut expected = vec![0.0; probs.len()];
+        let mut mass = 0.0;
+        for &id in ranks.iter().take(k) {
+            if mass >= threshold {
+                break;
+            }
+            expected[id] = probs[id];
+            mass += probs[id];
+        }
+        let norm: f32 = expected.iter().sum();
+        if norm > 0.0 {
+            expected.iter_mut().for_each(|v| *v /= norm);
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn truncate_topp_keeps_crossing_token() {
     let mut probs = vec![0.5f32, 0.3, 0.15, 0.05];
     truncate_probs(&mut probs, 100, 0.85);

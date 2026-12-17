@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "macos")]
 
-use crate::lm_metal::LinAlg;
+use crate::lm_metal::{LinAlg, lin_pub, mlp, upload_q8};
 use crate::weights::WeightFile;
 use mmh3_metal::ops::Array;
 use mmh3_metal::Device;
@@ -27,25 +27,27 @@ const MASK_TOKEN: u64 = 248077;
 struct DLayer {
     in_ln: Array,
     post_ln: Array,
-    w_q: Array,
+    w_q: LinAlg,
     w_k: Array,
     w_v: Array,
-    w_o: Array,
+    w_o: LinAlg,
     q_norm: Array,
     k_norm: Array,
-    w_gate: Array,
-    w_up: Array,
-    w_down: Array,
+    w_gate: LinAlg,
+    w_up: LinAlg,
+    w_down: LinAlg,
 }
 
 pub struct DrafterMetal {
     device: Device,
     layers: Vec<DLayer>,
+    query_rows: usize,
     fc_w: Array,
     hidden_norm: Array,
     final_norm: Array,
-    markov_w1: Array,
-    markov_w2: Array,
+    markov: WeightFile,
+    music_w2: Option<(usize, Array)>,
+    full_w2: std::cell::OnceCell<Array>,
     embed_host: WeightFile, // target LM weights for embed rows (anchor/mask)
     pub ctx_len: usize,
     ctx_k: Vec<Option<Array>>,
@@ -84,32 +86,81 @@ impl DrafterMetal {
         drafter_path: &std::path::Path,
         lm_weights_path: &std::path::Path,
     ) -> MR<Self> {
+        Self::load(device, drafter_path, lm_weights_path, false)
+    }
+
+    /// A one-proposal drafter. The trained K/V context projections still
+    /// handle batched prefix rows. Only the query path uses Q8 matrix-vector
+    /// products. The main LM verifies every sample with its original weights.
+    pub fn open_light(
+        device: Device,
+        drafter_path: &std::path::Path,
+        lm_weights_path: &std::path::Path,
+    ) -> MR<Self> {
+        Self::load(device, drafter_path, lm_weights_path, true)
+    }
+
+    fn load(
+        device: Device,
+        drafter_path: &std::path::Path,
+        lm_weights_path: &std::path::Path,
+        light: bool,
+    ) -> MR<Self> {
         let w = WeightFile::open(drafter_path)?;
+        let project = |name: &str, rows, cols| {
+            if light {
+                upload_q8(&device, name, &w.f32_tensor(name)?, rows, cols)
+            } else {
+                up(&w, &device, name, rows, cols).map(LinAlg::F32)
+            }
+        };
         let mut layers = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let p = format!("layers.{i}.");
             layers.push(DLayer {
                 in_ln: up_vec(&w, &device, &format!("{p}input_layernorm.weight"))?,
                 post_ln: up_vec(&w, &device, &format!("{p}post_attention_layernorm.weight"))?,
-                w_q: up(&w, &device, &format!("{p}self_attn.q_proj.weight"), HEADS * HEAD_DIM, HIDDEN)?,
-                w_k: up(&w, &device, &format!("{p}self_attn.k_proj.weight"), KV_HEADS * HEAD_DIM, HIDDEN)?,
-                w_v: up(&w, &device, &format!("{p}self_attn.v_proj.weight"), KV_HEADS * HEAD_DIM, HIDDEN)?,
-                w_o: up(&w, &device, &format!("{p}self_attn.o_proj.weight"), HIDDEN, HEADS * HEAD_DIM)?,
+                w_q: project(
+                    &format!("{p}self_attn.q_proj.weight"),
+                    HEADS * HEAD_DIM,
+                    HIDDEN,
+                )?,
+                w_k: up(
+                    &w,
+                    &device,
+                    &format!("{p}self_attn.k_proj.weight"),
+                    KV_HEADS * HEAD_DIM,
+                    HIDDEN,
+                )?,
+                w_v: up(
+                    &w,
+                    &device,
+                    &format!("{p}self_attn.v_proj.weight"),
+                    KV_HEADS * HEAD_DIM,
+                    HIDDEN,
+                )?,
+                w_o: project(
+                    &format!("{p}self_attn.o_proj.weight"),
+                    HIDDEN,
+                    HEADS * HEAD_DIM,
+                )?,
                 q_norm: up_vec(&w, &device, &format!("{p}self_attn.q_norm.weight"))?,
                 k_norm: up_vec(&w, &device, &format!("{p}self_attn.k_norm.weight"))?,
-                w_gate: up(&w, &device, &format!("{p}mlp.gate_proj.weight"), 6144, HIDDEN)?,
-                w_up: up(&w, &device, &format!("{p}mlp.up_proj.weight"), 6144, HIDDEN)?,
-                w_down: up(&w, &device, &format!("{p}mlp.down_proj.weight"), HIDDEN, 6144)?,
+                w_gate: project(&format!("{p}mlp.gate_proj.weight"), 6144, HIDDEN)?,
+                w_up: project(&format!("{p}mlp.up_proj.weight"), 6144, HIDDEN)?,
+                w_down: project(&format!("{p}mlp.down_proj.weight"), HIDDEN, 6144)?,
             });
         }
         Ok(Self {
             device: device.clone(),
             layers,
+            query_rows: if light { 1 } else { BLOCK },
             fc_w: up(&w, &device, "fc.weight", HIDDEN, 10240)?,
             hidden_norm: up_vec(&w, &device, "hidden_norm.weight")?,
             final_norm: up_vec(&w, &device, "norm.weight")?,
-            markov_w1: up(&w, &device, "markov_head.markov_w1.weight", 280845, 256)?,
-            markov_w2: up(&w, &device, "markov_head.markov_w2.weight", 280845, 256)?,
+            markov: w,
+            music_w2: None,
+            full_w2: std::cell::OnceCell::new(),
             embed_host: WeightFile::open(lm_weights_path)?,
             ctx_len: 0,
             ctx_k: (0..LAYERS).map(|_| None).collect(),
@@ -132,6 +183,11 @@ impl DrafterMetal {
             return Ok(());
         }
         let fused_in = err(Array::from_f32(&self.device, n, 10240, taps))?;
+        self.append_gpu(&fused_in, base_pos)
+    }
+
+    pub(crate) fn append_gpu(&mut self, fused_in: &Array, base_pos: usize) -> MR<()> {
+        let n = fused_in.shape()[0];
         let fused = err(fused_in.linear(&self.fc_w))?;
         let normed = err(fused.norm(&self.hidden_norm, 1e-6, false))?;
         let positions: Vec<usize> = (base_pos..base_pos + n).collect();
@@ -144,14 +200,12 @@ impl DrafterMetal {
             let k_normed = err(k_reshaped.norm(&layer.k_norm, 1e-6, false))?;
             let k_flat = err(k_normed.reshape(n, KV_HEADS * HEAD_DIM))?;
             let k = err(k_flat.rope(KV_HEADS, &angles_t))?;
-            self.ctx_k[li] = Some(match &self.ctx_k[li] {
-                Some(old) => err(Array::concat(&[old.clone(), k], false))?,
-                None => k,
-            });
-            self.ctx_v[li] = Some(match &self.ctx_v[li] {
-                Some(old) => err(Array::concat(&[old.clone(), v_raw], false))?,
-                None => v_raw,
-            });
+            for (slot, next) in [(&mut self.ctx_k[li], k), (&mut self.ctx_v[li], v_raw)] {
+                match slot {
+                    Some(old) => err(old.append_rows(&next))?,
+                    None => *slot = Some(next),
+                }
+            }
         }
         self.ctx_len += n;
         Ok(())
@@ -161,38 +215,39 @@ impl DrafterMetal {
         self.embed_host.bf16_row("model.language_model.embed_tokens.weight", token as usize, HIDDEN)
     }
 
-    /// Query-block forward: 8 rows at positions anchor_pos+1..+8,
-    /// inputs [anchor_token, mask×7]. Returns final hidden [8][2048]
-    /// (host). Context KV must already contain tokens up to anchor_pos.
+    /// Returns one hidden row for the light drafter or eight for the full drafter.
     pub fn forward_block(&self, anchor_token: u64, anchor_pos: usize) -> MR<Vec<f32>> {
-        let mut host = Vec::with_capacity(BLOCK * HIDDEN);
+        err(self.query(anchor_token, anchor_pos)?.to_f32())
+    }
+
+    pub(crate) fn query(&self, anchor_token: u64, anchor_pos: usize) -> MR<Array> {
+        let n = self.query_rows;
+        let mut host = Vec::with_capacity(n * HIDDEN);
         host.extend(self.embed_row(anchor_token)?);
-        let mask_row = self.embed_row(MASK_TOKEN)?;
-        for _ in 1..BLOCK {
-            host.extend_from_slice(&mask_row);
+        if n > 1 {
+            let mask_row = self.embed_row(MASK_TOKEN)?;
+            for _ in 1..n {
+                host.extend_from_slice(&mask_row);
+            }
         }
-        let mut hidden = err(Array::from_f32(&self.device, BLOCK, HIDDEN, &host))?;
-        // Query row i embeds the token at anchor_pos+i (row 0: the
-        // anchor itself) and predicts the next token — vLLM's prepare
-        // kernel places the (unfed) bonus token at query_pos =
-        // last_valid+1, i.e. RoPE position == its own position; our
-        // anchor is already fed, so rows sit at anchor_pos+i.
-        let positions: Vec<usize> = (0..BLOCK).map(|i| anchor_pos + i).collect();
+        let mut hidden = err(Array::from_f32(&self.device, n, HIDDEN, &host))?;
+        // The unfed anchor occupies its own position after the committed context.
+        let positions: Vec<usize> = (0..n).map(|i| anchor_pos + i).collect();
         let angles = rope_angles(&positions);
-        let angles_t = err(Array::from_f32(&self.device, BLOCK, HEAD_DIM / 2, &angles))?;
+        let angles_t = err(Array::from_f32(&self.device, n, HEAD_DIM / 2, &angles))?;
         for (li, layer) in self.layers.iter().enumerate() {
             let residual = hidden.clone();
             let normed = err(hidden.norm(&layer.in_ln, 1e-6, false))?;
-            let q_raw = err(normed.linear(&layer.w_q))?;
+            let q_raw = lin_pub(&normed, &layer.w_q)?;
             let k_block = err(normed.linear(&layer.w_k))?;
             let v_block = err(normed.linear(&layer.w_v))?;
-            let q_reshaped = err(q_raw.reshape(BLOCK * HEADS, HEAD_DIM))?;
+            let q_reshaped = err(q_raw.reshape(n * HEADS, HEAD_DIM))?;
             let q_normed = err(q_reshaped.norm(&layer.q_norm, 1e-6, false))?;
-            let q_flat = err(q_normed.reshape(BLOCK, HEADS * HEAD_DIM))?;
+            let q_flat = err(q_normed.reshape(n, HEADS * HEAD_DIM))?;
             let q = err(q_flat.rope(HEADS, &angles_t))?;
-            let k_reshaped = err(k_block.reshape(BLOCK * KV_HEADS, HEAD_DIM))?;
+            let k_reshaped = err(k_block.reshape(n * KV_HEADS, HEAD_DIM))?;
             let k_normed = err(k_reshaped.norm(&layer.k_norm, 1e-6, false))?;
-            let k_flat = err(k_normed.reshape(BLOCK, KV_HEADS * HEAD_DIM))?;
+            let k_flat = err(k_normed.reshape(n, KV_HEADS * HEAD_DIM))?;
             let k_block_r = err(k_flat.rope(KV_HEADS, &angles_t))?;
             let (k_all, v_all) = match (&self.ctx_k[li], &self.ctx_v[li]) {
                 (Some(ck), Some(cv)) => (
@@ -202,26 +257,24 @@ impl DrafterMetal {
                 _ => (k_block_r, v_block),
             };
             let attn = err(q.attention(&k_all, &v_all, HEADS, KV_HEADS, false))?;
-            let attn_out = err(attn.linear(&layer.w_o))?;
-            let stream = err(residual.add(&attn_out))?;
-            let normed2 = err(stream.norm(&layer.post_ln, 1e-6, false))?;
-            let gate = err(normed2.linear(&layer.w_gate))?;
-            let up = err(normed2.linear(&layer.w_up))?;
-            let both = err(Array::concat(&[gate, up], true))?;
-            let act = err(both.swiglu())?;
-            let mlp_out = err(act.linear(&layer.w_down))?;
-            hidden = err(stream.add(&mlp_out))?;
+            let attn_out = lin_pub(&attn, &layer.w_o)?;
+            hidden = mlp(
+                &residual,
+                &attn_out,
+                &layer.post_ln,
+                &layer.w_gate,
+                &layer.w_up,
+                &layer.w_down,
+            )?;
         }
         // Final norm with residual: standard Qwen3 pattern adds the
         // last residual stream (here: hidden already includes it).
-        let out = err(hidden.norm(&self.final_norm, 1e-6, false))?;
-        err(out.to_f32())
+        err(hidden.norm(&self.final_norm, 1e-6, false))
     }
 
-    /// Base draft logits [8][vocab] host, via the shared target embed.
+    /// Base draft logits [query rows][vocab] via the shared target embedding.
     pub fn base_logits(&self, hidden: &[f32], embed: &LinAlg) -> MR<Vec<f32>> {
-        use crate::lm_metal::lin_pub;
-        let mut out = Vec::with_capacity(BLOCK * 280845);
+        let mut out = Vec::with_capacity(self.query_rows * 280845);
         for row in hidden.chunks_exact(HIDDEN) {
             let x = err(Array::from_f32(&self.device, 1, HIDDEN, row))?;
             let y = lin_pub(&x, embed)?;
@@ -230,10 +283,43 @@ impl DrafterMetal {
         Ok(out)
     }
 
-    /// Markov bias [vocab] host for a previously sampled token.
+    fn markov_input(&self, token: u64) -> MR<Array> {
+        let i = usize::try_from(token).map_err(|e| e.to_string())?;
+        let data = self
+            .markov
+            .f32_rows("markov_head.markov_w1.weight", i..i.saturating_add(1))?;
+        err(Array::from_f32(&self.device, 1, 256, &data))
+    }
+
+    /// The draft head uses the same score interval as the target. Only one
+    /// input embedding and the active suffix of W2 need to be resident.
+    pub(crate) fn music_bias(&mut self, token: u64, offset: usize) -> MR<Array> {
+        let emb = self.markov_input(token)?;
+        if self.music_w2.as_ref().map(|p| p.0) != Some(offset) {
+            let data = self
+                .markov
+                .f32_rows("markov_head.markov_w2.weight", offset..280845)?;
+            self.music_w2 = Some((
+                offset,
+                err(Array::from_f32(&self.device, 280845 - offset, 256, &data))?,
+            ));
+        }
+        err(emb.linear(&self.music_w2.as_ref().unwrap().1))
+    }
+
+    /// Full vocabulary diagnostic projection.
     pub fn markov_bias(&self, prev_token: u64) -> MR<Vec<f32>> {
-        let emb = err(self.markov_w1.gather_rows(&[prev_token as u32]))?;
-        let bias = err(emb.linear(&self.markov_w2))?;
-        err(bias.to_f32())
+        let emb = self.markov_input(prev_token)?;
+        if self.full_w2.get().is_none() {
+            let w = up(
+                &self.markov,
+                &self.device,
+                "markov_head.markov_w2.weight",
+                280845,
+                256,
+            )?;
+            let _ = self.full_w2.set(w);
+        }
+        err(err(emb.linear(self.full_w2.get().unwrap()))?.to_f32())
     }
 }

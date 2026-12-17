@@ -186,7 +186,7 @@ impl Array {
     }
 
     pub fn to_f32(&self) -> Result<Vec<f32>> {
-        self.buffer.to_f32()
+        self.buffer.read_f32(self.len())
     }
 
     pub fn len(&self) -> usize {
@@ -312,22 +312,152 @@ impl Array {
     /// 32 lanes share each output row. Requires cols%32==0 and
     /// the same Q8_0 weight layout.
     pub fn linear_q8_0_simd(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
-        if self.rows != 1 || self.cols != cols || cols % 32 != 0
-            || weights.0.bytes != rows * (cols / 32) * 34
+        self.linear_q8_0_range(weights, rows, cols, 0..rows)
+    }
+
+    fn check_tiled(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<u32> {
+        if !std::sync::Arc::ptr_eq(&self.device().0, &weights.0.device.0)
+            || self.cols != cols
+            || !cols.is_multiple_of(1024)
+            || !rows.is_multiple_of(32)
+        {
+            return Err(Error::new("invalid tiled Q8 projection".into()));
+        }
+        let tiles = (rows / 4)
+            .checked_mul(cols / 1024)
+            .ok_or_else(|| Error::new("Q8 tile count overflow".into()))?;
+        if tiles.checked_mul(4352) == Some(weights.0.bytes) {
+            return Ok(0);
+        }
+        if tiles.checked_mul(4256).and_then(|n| n.checked_add(2048)) == Some(weights.0.bytes) {
+            return u32::try_from(2048 + tiles * 160)
+                .map_err(|_| Error::new("Q8 dictionary offset overflow".into()));
+        }
+        Err(Error::new("invalid Q8 tile buffer length".into()))
+    }
+
+    /// Q8 in 4 × 1024 tiles. The buffer length distinguishes inline FP16
+    /// scales from a 2 KiB dictionary and 160 bytes of indices per tile.
+    pub fn linear_q8_0_tiled(&self, weights: &Buffer, rows: usize, cols: usize) -> Result<Self> {
+        let offset = self.check_tiled(weights, rows, cols)?;
+        let kernel = match self.rows {
+            1 => "q8_0_tiled",
+            2 => "q8_0_verify",
+            _ => return Err(Error::new("expected one or two Q8 token rows".into())),
+        };
+        let out = Self::empty(self.device(), self.rows, rows)?;
+        self.device().run(
+            kernel,
+            &[weights, &self.buffer, &out.buffer],
+            &[rows as u32, cols as u32, offset],
+            rows / 32,
+            true,
+        )?;
+        Ok(out)
+    }
+
+    /// Two independent projections in one grid. No intermediate weight concatenation.
+    pub fn tiled_parallel(&self, a: (&Buffer, usize), b: (&Buffer, usize)) -> Result<(Self, Self)> {
+        let left_offset = self.check_tiled(a.0, a.1, self.cols)?;
+        let right_offset = self.check_tiled(b.0, b.1, self.cols)?;
+        if self.rows != 1 {
+            return Err(Error::new("parallel Q8 expects one row".into()));
+        }
+        let left = Self::empty(self.device(), 1, a.1)?;
+        let right = Self::empty(self.device(), 1, b.1)?;
+        self.device().run(
+            "q8_0_parallel",
+            &[a.0, &self.buffer, &left.buffer, b.0, &right.buffer],
+            &[a.1 as u32, self.cols as u32, left_offset, right_offset],
+            (a.1 + b.1) / 32,
+            true,
+        )?;
+        Ok((left, right))
+    }
+
+    /// Fold the residual addition into the last projection of the MLP.
+    pub fn tiled_add(&self, weights: &Buffer, rows: usize, residual: &Self) -> Result<Self> {
+        let offset = self.check_tiled(weights, rows, self.cols)?;
+        if self.rows != 1
+            || residual.shape() != [1, rows]
+            || !std::sync::Arc::ptr_eq(&self.device().0, &residual.device().0)
+        {
+            return Err(Error::new("invalid Q8 residual shape".into()));
+        }
+        let out = Self::empty(self.device(), 1, rows)?;
+        self.device().run(
+            "q8_0_add",
+            &[weights, &self.buffer, &out.buffer, &residual.buffer],
+            &[rows as u32, self.cols as u32, offset],
+            rows / 32,
+            true,
+        )?;
+        Ok(out)
+    }
+
+    /// Return both the updated residual stream and its RMS-normalized projection input.
+    pub fn add_rms(&self, delta: &Self, gain: &Self, epsilon: f32) -> Result<(Self, Self)> {
+        if self.shape() != delta.shape() || gain.len() != self.cols {
+            return Err(Error::new("invalid residual normalization shape".into()));
+        }
+        if self.cols != 2048 {
+            let stream = self.add(delta)?;
+            let y = stream.norm(gain, epsilon, false)?;
+            return Ok((stream, y));
+        }
+        let stream = Self::empty(self.device(), self.rows, self.cols)?;
+        let y = Self::empty(self.device(), self.rows, self.cols)?;
+        self.device().run(
+            "add_rms_2048",
+            &[
+                &self.buffer,
+                &delta.buffer,
+                &gain.buffer,
+                &stream.buffer,
+                &y.buffer,
+            ],
+            &[epsilon.to_bits()],
+            self.rows,
+            true,
+        )?;
+        Ok((stream, y))
+    }
+
+    /// Project a contiguous range of output rows without slicing or copying
+    /// the underlying Q8_0 weight buffer. Output indices start at zero.
+    pub fn linear_q8_0_range(
+        &self,
+        weights: &Buffer,
+        rows: usize,
+        cols: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self> {
+        if self.rows != 1
+            || self.cols != cols
+            || !cols.is_multiple_of(32)
+            || range.is_empty()
+            || range.end > rows
+            || rows > u32::MAX as usize
+            || cols > u32::MAX as usize
+            || rows.checked_mul((cols / 32) * 34) != Some(weights.0.bytes)
         {
             return Err(Error::new("q8_0_matvec_simd shape mismatch".into()));
         }
-        let out = Self::empty(self.device(), rows, 1)?;
+        let count = range.len();
+        let out = Self::empty(self.device(), 1, count)?;
+        let (kernel, tile) = if cfg!(target_arch = "aarch64") && cols >= 1024 {
+            ("q8_0_decode4", 32)
+        } else {
+            ("q8_0_matvec_simd", 8)
+        };
         self.device().run(
-            "q8_0_matvec_simd",
+            kernel,
             &[weights, &self.buffer, &out.buffer],
-            &[rows as u32, cols as u32],
-            rows,
+            &[count as u32, cols as u32, range.start as u32],
+            count.div_ceil(tile),
             true,
         )?;
-        // Kernel writes y[r] flat; transpose to the [1,rows] layout
-        // expected by every caller of linear_q8_0.
-        out.transpose()
+        Ok(out)
     }
 
     /// Fused gate+up Q4_K projections with SwiGLU:
@@ -392,6 +522,26 @@ impl Array {
                 false,
             )
         })
+    }
+
+    /// Expand BF16 checkpoint weights in each FP32 matrix tile on Apple Silicon.
+    pub fn linear_bf16_tiles(&self, weight: &Buffer, rows: usize) -> Result<Self> {
+        if !cfg!(target_arch = "aarch64")
+            || !rows.is_multiple_of(64)
+            || !self.cols.is_multiple_of(32)
+            || size(rows, self.cols)? / 2 != weight.0.bytes
+        {
+            return Err(Error::new("invalid BF16 checkpoint matrix".into()));
+        }
+        let out = Self::empty(self.device(), self.rows, rows)?;
+        self.device().run(
+            "lm_prefill_bf16",
+            &[weight, &self.buffer, &out.buffer],
+            &[rows as u32, self.cols as u32, self.rows as u32],
+            self.rows.div_ceil(64) * (rows / 64),
+            true,
+        )?;
+        Ok(out)
     }
 
     /// Expand packed weights in reusable FP32 slabs of at most 32 MiB (or one weight row).
@@ -1247,10 +1397,9 @@ impl Array {
         )
     }
 
-    /// Fused single-token GDN step (looped LM). `self` is qkv
-    /// `[1, channels]`; `state.s` is `[1, vh*dk*dv]`, `state.conv`
-    /// is `[channels, 3]` (both updated in place via fresh output
-    /// buffers). Returns `gated` `[1, vh*dv]`.
+    /// Decode one token or verify two consecutive tokens. The first state goes to
+    /// `s_out, conv_out`. With two rows the second state replaces `s, conv` in
+    /// place, leaving the anchor available for rollback. Use distinct state buffers.
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_step_fused(
         &self,
@@ -1271,21 +1420,104 @@ impl Array {
         kh: usize,
         channels: usize,
     ) -> Result<Self> {
-        if dk != 128 || dv != 128 || self.len() != channels || s.len() != vh * dk * dv
-            || conv.len() != channels * 3 || a.len() != vh || b.len() != vh
-            || z.len() != vh * dv || conv_w.len() != channels * 4
+        let n = self.rows;
+        if !matches!(n, 1 | 2)
+            || dk != 128
+            || dv != 128
+            || self.cols != channels
+            || (n == 2 && (std::sync::Arc::ptr_eq(&s.buffer.0, &s_out.buffer.0)
+                || std::sync::Arc::ptr_eq(&conv.buffer.0, &conv_out.buffer.0)))
+            || s.len() != vh * dk * dv
+            || vh != kh
+            || vh != channels / 384
+            || channels % 384 != 0
+            || s_out.len() != s.len()
+            || conv_out.len() != conv.len()
+            || dt_bias.len() != vh
+            || neg_exp_a.len() != vh
+            || norm_w.len() != dv
+            || conv.len() != channels * 3
+            || a.len() != n * vh
+            || b.len() != n * vh
+            || z.len() != n * vh * dv
+            || conv_w.len() != channels * 4
         {
             return Err(Error::new("gdn_step_fused shape mismatch".into()));
         }
-        let gated = Self::empty(self.device(), 1, vh * dv)?;
+        let gated = Self::empty(self.device(), n, vh * dv)?;
         self.device().run(
             "spec_gdn_step_fused",
+            &[
+                &self.buffer,
+                &a.buffer,
+                &b.buffer,
+                &z.buffer,
+                &conv_w.buffer,
+                &dt_bias.buffer,
+                &neg_exp_a.buffer,
+                &norm_w.buffer,
+                &s.buffer,
+                &conv.buffer,
+                &gated.buffer,
+                &s_out.buffer,
+                &conv_out.buffer,
+            ],
+            &[
+                vh as u32,
+                dk as u32,
+                dv as u32,
+                kh as u32,
+                channels as u32,
+                n as u32,
+            ],
+            vh,
+            true,
+        )?;
+        Ok(gated)
+    }
+
+    /// Stateful FP32 LM prefill scan. Each row of `self` is a token's QKV.
+    /// Reads the previous recurrent and convolution states, writes their
+    /// final values to the alternate buffers and returns [tokens, vh*dv].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_prefill(
+        &self,
+        a: &Self,
+        b: &Self,
+        z: &Self,
+        conv_w: &Self,
+        dt_bias: &Self,
+        neg_exp_a: &Self,
+        norm_w: &Self,
+        s: &Self,
+        conv: &Self,
+        s_out: &Self,
+        conv_out: &Self,
+        vh: usize,
+        dk: usize,
+        dv: usize,
+        kh: usize,
+        channels: usize,
+    ) -> Result<Self> {
+        if dk != 128 || dv != 128 || self.cols != channels
+            || vh != kh || vh != channels / 384 || channels % 384 != 0
+            || s.len() != vh * dk * dv || s_out.len() != s.len()
+            || conv.len() != channels * 3 || conv_out.len() != conv.len()
+            || a.len() != self.rows * vh || b.len() != a.len()
+            || z.len() != self.rows * vh * dv || conv_w.len() != channels * 4
+            || dt_bias.len() != vh || neg_exp_a.len() != vh || norm_w.len() != dv
+        {
+            return Err(Error::new("gdn_prefill shape mismatch".into()));
+        }
+        let gated = Self::empty(self.device(), self.rows, vh * dv)?;
+        self.device().run(
+            "spec_gdn_prefill",
             &[
                 &self.buffer, &a.buffer, &b.buffer, &z.buffer,
                 &conv_w.buffer, &dt_bias.buffer, &neg_exp_a.buffer, &norm_w.buffer,
                 &s.buffer, &conv.buffer, &gated.buffer, &s_out.buffer, &conv_out.buffer,
             ],
-            &[vh as u32, dk as u32, dv as u32, kh as u32, channels as u32],
+            &[vh as u32, dk as u32, dv as u32, kh as u32, channels as u32, self.rows as u32],
             vh,
             true,
         )?;
@@ -1353,20 +1585,19 @@ impl Array {
         Ok(out)
     }
 
-    /// ACE loop injection over a single row: `self` is the state
-    /// `[1, width]`, `decay`/`write` are `[1, width]`; returns
+    /// ACE loop injection for each state/write pair, sharing a decay vector. Returns
     /// `state*decay - coeff*write + write` with
     /// `coeff = (retained·write)/(write·write+eps)` when `ortho`.
     pub fn loop_inject(&self, decay: &Self, write: &Self, eps: f32, ortho: bool) -> Result<Self> {
-        if self.rows != 1 || decay.len() != self.cols || write.len() != self.cols {
+        if decay.len() != self.cols || write.shape() != self.shape() {
             return Err(Error::new("loop_inject shape mismatch".into()));
         }
-        let out = Self::empty(self.device(), 1, self.cols)?;
+        let out = Self::empty(self.device(), self.rows, self.cols)?;
         self.device().run(
             "spec_loop_inject",
             &[&self.buffer, &decay.buffer, &write.buffer, &out.buffer],
             &[self.cols as u32, eps.to_bits(), ortho as u32],
-            1,
+            self.rows,
             true,
         )?;
         Ok(out)
@@ -1531,6 +1762,57 @@ impl Array {
         Ok(out)
     }
 
+    /// Shorten a live history without copying its prefix or giving up spare capacity.
+    pub fn truncate_rows(&mut self, rows: usize) -> Result<()> {
+        if rows == 0 || rows > self.rows {
+            return Err(Error::new("invalid row truncation".into()));
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// Append to the live KV history, preserving any cloned snapshots. Logical
+    /// length is independent of spare capacity, including for readback.
+    pub fn append_rows(&mut self, tail: &Self) -> Result<()> {
+        if self.cols != tail.cols || !std::sync::Arc::ptr_eq(&self.device().0, &tail.device().0) {
+            return Err(Error::new("incompatible row append".into()));
+        }
+        let rows = self
+            .rows
+            .checked_add(tail.rows)
+            .ok_or_else(|| Error::new("row overflow".into()))?;
+        let bytes = size(rows, self.cols)?;
+        let copy = |src: &Self, dst: &Buffer, start: usize| {
+            src.device().run(
+                "copy_rows",
+                &[&src.buffer, dst],
+                &[
+                    src.len() as u32,
+                    src.cols as u32,
+                    src.cols as u32,
+                    start as u32,
+                    0,
+                ],
+                src.len(),
+                false,
+            )
+        };
+        // Native commands retain their Metal resources. Rust clones here are
+        // logical owners (snapshots, speculative branches or reshaped views).
+        if bytes > self.buffer.0.bytes || std::sync::Arc::strong_count(&self.buffer.0) != 1 {
+            let capacity = rows
+                .next_power_of_two()
+                .min(rows + 512)
+                .min(u32::MAX as usize / self.cols);
+            let fresh = Self::empty(self.device(), capacity, self.cols)?;
+            copy(self, &fresh.buffer, 0)?;
+            self.buffer = fresh.buffer;
+        }
+        copy(tail, &self.buffer, self.rows)?;
+        self.rows = rows;
+        Ok(())
+    }
+
     pub fn concat(parts: &[Self], columns: bool) -> Result<Self> {
         let first = parts
             .first()
@@ -1690,6 +1972,7 @@ impl Array {
     }
 
     /// Online softmax: memory is O(tokens × heads × head_dim), never O(tokens²).
+    /// Causal queries align with the last rows of the supplied KV cache.
     pub fn attention(
         &self,
         key: &Self,
@@ -1706,7 +1989,7 @@ impl Array {
             || key.rows != value.rows
             || key.cols != value.cols
             || key.cols != kv_heads * (self.cols / heads)
-            || (causal && self.rows != key.rows)
+            || (causal && self.rows > key.rows)
         {
             return Err(Error::new("unsupported attention layout".into()));
         }
@@ -1932,6 +2215,46 @@ impl Array {
             "swiglu_interleaved",
             &[&self.buffer, &out.buffer],
             &[out.len() as u32, out.cols as u32],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Decay and update projections for the recurrent LM layers.
+    pub fn gdn_gates(&self, a: &Self, b: &Self) -> Result<(Self, Self)> {
+        // Only dispatch shapes verified against the M1 dense reduction.
+        // In particular, four input rows use a different summation order.
+        if !cfg!(target_arch = "aarch64")
+            || self.cols != 2048
+            || a.shape() != [16, 2048]
+            || b.shape() != a.shape()
+            || !matches!(self.rows, 1 | 2)
+        {
+            return Ok((self.linear(a)?, self.linear(b)?));
+        }
+        let av = Self::empty(self.device(), self.rows, 16)?;
+        let bv = Self::empty(self.device(), self.rows, 16)?;
+        self.device().run(
+            "gdn_gates",
+            &[&self.buffer, &a.buffer, &b.buffer, &av.buffer, &bv.buffer],
+            &[self.rows as u32],
+            self.rows * 32,
+            false,
+        )?;
+        Ok((av, bv))
+    }
+
+    /// Apply SwiGLU to separate gate and up projections of equal shape.
+    pub fn swiglu_with(&self, up: &Self) -> Result<Self> {
+        if self.shape() != up.shape() {
+            return Err(Error::new("SwiGLU projection shapes differ".into()));
+        }
+        let out = Self::empty(self.device(), self.rows, self.cols)?;
+        self.device().run(
+            "swiglu_split",
+            &[&self.buffer, &up.buffer, &out.buffer],
+            &[out.len() as u32],
             out.len(),
             false,
         )?;
@@ -2378,7 +2701,11 @@ fn float_attention(
 ) -> Result<Array> {
     let out = Array::empty(device, queries * windows, heads * dim)?;
     device.run(
-        &format!("attention_{}", dim.next_power_of_two().max(32)),
+        &if queries == 1 && dim == 256 && windows == 1 && cfg!(target_arch = "aarch64") {
+            "attention_decode_256".to_owned()
+        } else {
+            format!("attention_{}", dim.next_power_of_two().max(32))
+        },
         &[q, k, v, &out.buffer],
         &[
             keys as u32,

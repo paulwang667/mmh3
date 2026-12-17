@@ -10,7 +10,7 @@
 //! Usage: generate_song --models-root ace-music/models --out song.wav
 //!   --caption "..." --lyrics "..." [--lyrics-file F] [--duration 30]
 //!   [--no-abc] [--bpm 120] [--keyscale "C major"] [--timesignature "4/4"]
-//!   [--seed 42] [--nfe 16] [--greedy] [--dspark]
+//!   [--seed 42] [--nfe 16] [--greedy] [--dspark | --dspark-light]
 //!   [--latent-in F] [--latent-out F] [--session-in F] [--session-out F]
 
 use mmh3_ace::config::{read_json, DecoderConfig, DitConfig, LmTextConfig, LoopConfig};
@@ -223,7 +223,7 @@ fn main() {
         keyscale: arg_value(&args, "--keyscale"),
         timesignature: arg_value(&args, "--timesignature"),
         greedy: args.iter().any(|a| a == "--greedy"),
-        dspark: args.iter().any(|a| a == "--dspark"),
+        dspark: args.iter().any(|a| a == "--dspark" || a == "--dspark-light"),
         temp_override: arg_value(&args, "--temperature").and_then(|v| v.parse().ok()),
         top_p_override: arg_value(&args, "--top-p").and_then(|v| v.parse().ok()),
     };
@@ -273,8 +273,11 @@ fn main() {
             .unwrap();
             let bounds = lm_cfg.music_token_range();
             let mut drafter = if opts.dspark {
+                let light = args.iter().any(|a| a == "--dspark-light");
+                use mmh3_ace::drafter_metal::DrafterMetal;
+                let open = if light { DrafterMetal::open_light } else { DrafterMetal::open };
                 Some(
-                    mmh3_ace::drafter_metal::DrafterMetal::open(
+                    open(
                         device.clone(),
                         &root.join("drafter/model.safetensors"),
                         &root.join("lm/model.safetensors"),

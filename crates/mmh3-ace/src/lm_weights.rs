@@ -30,6 +30,23 @@ impl LmWeights {
         self.file.get(name).map(|t| t.shape.clone())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn projection(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(&[u8], DType), String> {
+        let tensor = self
+            .file
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        if tensor.shape != [rows, cols] || !matches!(tensor.dtype, DType::BF16 | DType::F32) {
+            return Err(format!("unexpected prefill projection {name}"));
+        }
+        Ok((self.file.data(tensor), tensor.dtype))
+    }
+
     /// Decodes one BF16/F16/F32 tensor to F32 (row-major, as stored).
     pub fn f32_tensor(&self, name: &str) -> Result<Vec<f32>, String> {
         let tensor = self
@@ -81,6 +98,39 @@ impl LmWeights {
             .chunks_exact(2)
             .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect())
+    }
+
+    /// Quantize the tied head in small chunks. A full FP32 staging copy of
+    /// the ACE table would occupy another 2.14 GiB alongside the prefill cache.
+    pub(crate) fn q8_embedding(
+        &self,
+        rows: usize,
+        cols: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>, String> {
+        use crate::quant::{Q8_0_BLOCK, Q8_0_BYTES, encode_q8_0};
+        let tensor = self
+            .file
+            .get("model.language_model.embed_tokens.weight")
+            .ok_or("missing embedding table")?;
+        if tensor.dtype != DType::BF16
+            || tensor.shape != [rows, cols]
+            || range.is_empty()
+            || range.end > rows
+        {
+            return Err("expected BF16 embedding table matching LM config".into());
+        }
+        let mut packed = Vec::with_capacity(range.len() * (cols / Q8_0_BLOCK) * Q8_0_BYTES);
+        for chunk in self.file.data(tensor)[range.start * cols * 2..range.end * cols * 2]
+            .chunks(512 * cols * 2)
+        {
+            let values: Vec<_> = chunk
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect();
+            packed.extend(encode_q8_0(&values, values.len() / cols, cols));
+        }
+        Ok(packed)
     }
 
     /// Final-norm weight name.

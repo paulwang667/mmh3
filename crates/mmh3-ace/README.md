@@ -14,7 +14,7 @@ it (CPU reference and Metal paths agree with the official outputs).
 - `src/dit_metal.rs` — resident DiT (ConvRot INT8 tower via
   `linear_convrot`, fused whole-sequence GDN scan kernel)
 - `src/decoder_metal.rs` — SpecDecoder (im2col convs + gather output conv)
-- `src/drafter_metal.rs` — DSpark drafter (behind `--dspark`, parked;
+- `src/drafter_metal.rs` — DSpark drafter (opt in with `--dspark` or `--dspark-light`;
   see `ace-music/DSpark_SPEC.md`)
 - `src/engine.rs` — formal generation path (plan → ABC → music stages,
   sampling defaults, natural stops, windowed DiT rendering)
@@ -52,7 +52,210 @@ English arrangement description (genre, vocal types, per-section
 instrumentation arc, mood); lyrics use section tags with vocal cues,
 e.g. `[Verse 1 - Male Lead, Intimate Piano]`, `[Chorus - Duet, Lush Strings]`.
 
-## Measured performance (Apple M1, 16 GB)
+## Music LM benchmark (Apple M1, 16 GB)
+
+Run from the repository root with the ACE Flash weights in `ace-music/models`.
+The example calls the standard `generate_stage` path with an 87-token piano
+prompt, seed 43 and the normal loop depth. It reports wall time on stderr
+and writes the raw token IDs to stdout for comparison.
+
+```sh
+cargo build --release -p mmh3-ace --example bench_music_lm
+MMH3_ACE_PROFILE=1 /usr/bin/time -l target/release/examples/bench_music_lm --long > target/music.ids
+cargo test --release -p mmh3-ace --test probe_simd -- --nocapture --test-threads=1
+```
+
+Each process warms up with four tokens, runs three 64-token samples,
+then one 64-token greedy check. The optional `--long` adds a 256-token
+sample. `MMH3_ACE_PROFILE` prints time to first token and throughput for
+the remaining tokens separately. Timings include fresh FP32 prefix prefill
+and sampling. They exclude model loading, warmup, planning, ABC, DiT and
+waveform decoding. The six short sample times per version come from two
+separate processes.
+
+| Version | Run times (s) | Median (s) | 64 / median (tokens/s) |
+|---|---|---:|---:|
+| `4cc0f63` | 12.06, 9.24, 9.22, 13.50, 11.01, 10.80 | 10.91 | 5.87 |
+| Music head and Q8 decode | 6.13, 4.31, 4.54, 5.64, 4.20, 4.29 | 4.42 | 14.47 |
+| Encoder reuse, GDN scan, KV append and tiled projections | 3.70, 3.19, 3.19, 3.78, 3.19, 3.15 | 3.19 | 20.05 |
+
+The sample and greedy IDs matched byte for byte across runs. Peak process
+memory footprint from `time -l` was 10.03 GiB for the instrumented baseline
+and 7.88 GiB after the music head changes. Quantizing the tied embedding in
+512-row chunks avoids materializing a 2.14 GiB FP32 table.
+
+During single-token decoding the LM keeps its last hidden row on the GPU,
+uses four-output Q8 SIMD groups on Apple Silicon, and feeds separate gate
+and up projections to SwiGLU. Music projects rows 248044 through 280844
+of the shared head in one dispatch. Masking leaves the two stops and
+32,768 codes, in original ID order. Plan and ABC exclude the music tail.
+The DSpark verifier uses the same music interval as the target. At 25 codes per second of audio, further speedup is
+needed for real-time generation.
+
+The separate `probe_simd` test alternates full and compact projections
+using the same synthetic 280,845 × 2,048 Q8 table and optimized kernel.
+Median projection plus readback took 13.50 ms for the full table and
+2.09 ms for the music interval (11 timed samples each). Every compact
+score matched the corresponding full output exactly.
+
+The encoder-reuse revision keeps the source BF16 prefill weights on Apple Silicon
+and expands them into FP32 tiles inside each Metal threadgroup. GDN scans
+each block in one dispatch per logical layer. Causal attention aligns the
+query block with the end of the KV history. The cache grows in place until
+capacity runs out or a snapshot shares its storage. Recurrent snapshots
+copy the active state on the GPU. Compute encoder reuse is scoped to stage
+generation and ends at MPS products and command submission.
+
+With encoder reuse the six short samples had a median first-token time
+of 0.43 s and 22.76 tokens/s for the remaining 63 tokens. Both processes
+reported 5.48 GiB peak memory footprint. The 64-token outputs matched
+the earlier version and the two long runs produced identical token IDs.
+
+| 256-token sample | First token (s) | Remaining 255 (tokens/s) | Total (s) | Including prefill (tokens/s) |
+|---|---:|---:|---:|---:|
+| 1 | 0.416 | 22.49 | 11.757 | 21.77 |
+| 2 | 0.415 | 22.83 | 11.583 | 22.10 |
+
+These are warm Music-stage timings on one fixed prompt. The first four-token
+warmup also initializes the projection cache and tied head. It took
+9.05 s and 8.71 s respectively, after opening the LM.
+
+### Stage-specific weights and paired verification
+
+The music-only path reads and packs 32,801 of 280,845 embedding rows.
+Before scale compression the padded Q8 buffer uses 68.13 MiB. The text head is loaded only if
+needed. Each 4 × 1,024 weight tile groups its scales before the aligned
+byte planes. The signed bytes, scales and accumulation order are unchanged.
+The single-token kernels dispatch QKV and Z together, K and V together,
+and gate and up together. Residual addition runs inside the MLP output
+projection and alongside post-attention RMS normalization.
+
+DSpark proposes one token after an unfed target token. Their projections
+read each Q8 tile once. The drafter samples with a clone of the target
+RNG. Only the target draw advances generation. On rejection, the LM
+selects the anchor's GDN buffers, shortens KV history by one row and
+reuses the verified draw. After at least three proposals, acceptance
+below 50% disables drafting for the rest of that request.
+
+```sh
+cargo build --release -p mmh3-ace --example bench_music_lm
+export MMH3_ACE_PROFILE=1
+bench=target/release/examples/bench_music_lm
+/usr/bin/time -l "$bench" --tokens 256 --runs 3 > target/steady.ids
+"$bench" --long > target/target.ids
+"$bench" --long --dspark > target/verified.ids
+cmp target/target.ids target/verified.ids
+"$bench" --tokens 256 --seed 137 --caption 'Upright bass and muted trumpet, brushed jazz drums'
+```
+
+On the M1, three consecutive 256-token piano samples produced identical
+IDs to the previous encoder-reuse build. Peak process footprint was
+4.47 GiB, down from 5.48 GiB. The older executable produced non-finite
+first-step logits on the third attempt of a fresh baseline run, so its
+two successful measurements are reported separately.
+
+| Music sample | Decode only (tokens/s) | Including prefill (tokens/s) |
+|---|---:|---:|
+| Prior build, piano, seed 43 | 22.00, 20.58 | 20.41, 19.93 |
+| Current, piano, seed 43 | 19.92, 21.49, 20.69 | 19.16, 19.94, 19.67 |
+| Prior build, jazz, seed 137 | 20.49 | 19.12 |
+| Current, jazz, seed 137 | 22.35 | 21.64 |
+
+An independent `--long` process measured 18.69 tokens/s for piano decode
+(18.01 including prefill). The corresponding `--long --dspark` process
+measured 21.73 (21.05 including prefill). Both matched the earlier
+516-token output file, including the greedy case. The verifier accepted
+one proposal and rejected two in the 256-token run, so the timing
+difference between processes cannot be attributed to speculation alone.
+
+The 256 jazz tokens also matched. These runs show a memory saving and
+variable throughput. They do not establish a sustained speedup or reach
+25 tokens/s. The earlier non-finite result remains unexplained.
+
+At the default loop depth there are 24 GDN and eight full attention
+steps. Before scale compression the 32 MLPs and attention projections read 1,943,011,328 logical
+Q8 bytes per target step. The padded music head adds 71,442,432 bytes.
+At 25 tokens/s those projections alone would process 50.36 GB/s, before
+GDN state, KV history, injection and activation traffic. This estimate
+uses tensor shapes. Hardware traffic also depends on cache behavior.
+
+### Lossless Q8 scale compression and light drafting
+
+The target uses the same Q8 numbers as before. Each projection stores
+up to 1,024 distinct FP16 scale bit patterns in a 2 KiB dictionary. One
+SIMD lane reads four indices from five bytes. A 4 × 1,024 tile occupies
+4,256 bytes including the signed weights, down from 4,352. Tables that
+would grow or exceed the dictionary capacity keep their original layout.
+Set `MMH3_ACE_RAW_SCALES=1` to disable compression for comparisons.
+
+All 150 physical backbone projections in the tested checkpoint fit, with
+at most 724 scales in one matrix. This saves 30.36 MiB in resident Q8
+buffers. Counting repeated layers, the encoded weight size per single
+decode step falls from 1,943,011,328 to 1,900,560,384 bytes (2.18%).
+This count excludes the vocabulary head and does not measure DRAM traffic.
+
+A paired GDN dispatch loads each FP32 state once and retains the first
+step in the spare buffer for rollback. This eliminates 24 MiB of logical
+state reads per pair. In an alternating M1 microbenchmark, two serial
+steps took 102.2 µs and the paired dispatch took 103.0 µs per layer.
+That measurement excludes the separate row slices and concatenation
+previously required by the serial verifier.
+
+The CLI and benchmark accept `--dspark-light`. The server accepts
+`"dspark_light": true`. This selects a one-row query without seven
+mask rows. The five-layer drafter uses Q8 for query, attention output
+and MLP projections. K/V and the context projection remain FP32. Only
+the draft model changes precision. The target sampler verifies each
+proposal and controls the RNG. Both draft modes are optional. After
+three proposals with at least 50% acceptance, the decoder measures two
+useful serial steps, then switches to serial if its faster step beats
+or ties the speculative time per committed token.
+
+```sh
+cargo test --release -p mmh3-ace --lib bench_scale_dictionary -- --ignored --nocapture
+MMH3_ACE_PROFILE=1 cargo test --release -p mmh3-ace --test probe_fused paired_gdn -- --nocapture
+cargo build --release -p mmh3-ace --example bench_music_lm
+bench=target/release/examples/bench_music_lm
+"$bench" --long > target/music-plain.ids
+"$bench" --long --dspark-light > target/music-light.ids
+cmp target/music-plain.ids target/music-light.ids
+```
+
+#### Monitored M1 comparison
+
+Each process used the 87-token piano prompt and seed 43. The table shows
+three consecutive 256-token samples after a four-token warmup. During
+these runs the combined CPU use of Java, rustc, aapt2 and cc1 stayed
+below 3% of one core at the four-second sample points. An earlier run
+overlapping a build was stopped and excluded.
+
+| Version | Decode only (tokens/s) | Including prefill (tokens/s) |
+|---|---:|---:|
+| Before scale compression and paired GDN | 19.79, 21.25, 20.80 | 19.19, 19.79, 20.17 |
+| With scale compression and paired GDN | 21.34, 22.76, 21.58 | 20.67, 21.04, 20.73 |
+
+All 768 output IDs matched. Median decode throughput rose 3.7% in this
+comparison. Variation across runs is significant and the 25 tokens/s
+goal remains open. In the alternating projection benchmark, single-row
+MLP gate time decreased from 241.9 to 223.0 µs and down projection time
+increased from 261.0 to 267.2 µs. Both two-row projections got faster.
+
+A separate light-draft piano run reached 20.97 tokens/s for the last
+255 tokens (20.33 with prefill). The greedy trial accepted two of three
+proposals but took 70.05 ms per committed token versus 43.83 ms for
+the faster serial step. The decoder stopped drafting. Its complete
+516-token benchmark output matched the baseline. The standard jazz
+sample with seed 137 reached 21.91 tokens/s (21.18 with prefill) and
+also matched all 256 reference IDs.
+
+After adding the prefill recovery described below, a final independent
+three-run check gave 21.10, 21.60 and 21.54 tokens/s for decode and
+20.45, 20.12 and 20.71 including prefill. No retry occurred in those
+three runs. All 768 tokens matched again. In a separate alternating
+plain/full/light regression test two first-step retries did occur,
+both recovering with matching output.
+
+## Earlier full-pipeline measurements (Apple M1, 16 GB)
 
 | Stage | Rate |
 |---|---|
@@ -66,11 +269,17 @@ one at a time.
 
 ## Known limitations
 
+- In repeated generation a non-finite score was observed at the first
+  token after prefill, including on the earlier build. The cause is still
+  under investigation. Generation logs this condition, resets the LM and
+  draft context, and repeats prefill once with a GPU synchronization after
+  each target layer. Sampling starts only after the scores are finite.
+  A second failure or a Metal error ends the request.
 - `conv2d_im2col` synchronizes per slice as a workaround for an
   unidentified buffer-lifecycle race in the Metal runtime's recycle
   pool (see the comment in `crates/mmh3-metal/src/ops.rs`); measured
   cost is small relative to GEMM time.
-- DSpark speculative decoding is implemented but parked: measured
-  greedy acceptance 13.7% made it slower than plain decoding here.
+- DSpark is optional. The fixed piano prompt accepted one of the first
+  three proposals. The overhead of drafting limits its usefulness here.
 - macOS only (Metal backend). CPU reference paths exist for parity
   testing (`lm_cpu`, `dit_cpu`, `decoder_cpu`).
