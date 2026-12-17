@@ -24,6 +24,6 @@ PROMPTS=(
 )
 for p in "${PROMPTS[@]}"; do
   echo "=== prompt: $p ==="
-  "$BIN" --checkpoint "$CKPT" --prompt "$p" --max-new 40 --no-stop 2>&1 \
-    | grep -E "prompt [0-9]+ chars|timing:|generated [0-9]+ tokens"
+  "$BIN" --checkpoint "$CKPT" --prompt "$p" --max-new 40 --no-stop --prime 2>&1 \
+    | grep -E "prompt [0-9]+ chars|primed|first logits|timing|generated [0-9]+ tokens"
 done
