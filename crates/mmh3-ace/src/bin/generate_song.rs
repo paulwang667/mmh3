@@ -11,15 +11,10 @@
 //!   --caption "..." --lyrics "..." [--lyrics-file F] [--duration 30]
 //!   [--no-abc] [--bpm 120] [--keyscale "C major"] [--timesignature "4/4"]
 //!   [--seed 42] [--nfe 16] [--greedy] [--dspark | --dspark-light]
-//!   [--latent-in F] [--latent-out F] [--session-in F] [--session-out F]
+//!   [--serial] [--latent-in F] [--latent-out F] [--session-in F] [--session-out F]
 
-use mmh3_ace::config::{read_json, DecoderConfig, DitConfig, LmTextConfig, LoopConfig};
-use mmh3_ace::decoder_metal::SpecDecoderMetal;
-use mmh3_ace::dit_metal::DitMetal;
-use mmh3_ace::engine::{generate_tokens, render_windows, Condition, SongOptions};
-use mmh3_ace::lm_metal::LmMetal;
-use mmh3_ace::text::{format_condition_texts, load_hf_tokenizer};
-use mmh3_ace::weights::WeightFile;
+use mmh3_ace::engine::{Condition, SongOptions, SongTokens};
+use mmh3_ace::pipeline::{self, Renderer, dit_language};
 use mmh3_core::json::Value;
 use mmh3_metal::Device;
 use std::io::Write;
@@ -68,25 +63,6 @@ fn read_f32_bin(path: &str) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
-}
-
-fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
-    const KNOWN: [&str; 12] = [
-        "en", "zh", "yue", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar",
-    ];
-    if let Some(l) = planned {
-        let l = l.trim().to_lowercase();
-        if KNOWN.contains(&l.as_str()) {
-            return l;
-        }
-    }
-    if lyrics.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-        "zh".to_owned()
-    } else if lyrics.chars().any(|c| c.is_alphabetic()) {
-        "en".to_owned()
-    } else {
-        "zxx".to_owned()
-    }
 }
 
 fn json_escape(s: &str) -> String {
@@ -159,50 +135,6 @@ fn load_session(path: &str) -> (Vec<u64>, Condition, u64) {
     (codes, cond, seed)
 }
 
-fn dit_render(
-    device: &Device,
-    root: &PathBuf,
-    codes: &[u64],
-    cond: &Condition,
-    seed: u64,
-    nfe: usize,
-) -> Vec<f32> {
-    let dit_cfg = DitConfig::parse(&read_json(&root.join("dit/config.json")).unwrap()).unwrap();
-    let dit_tok = load_hf_tokenizer(&root.join("dit/tokenizer/tokenizer.json")).unwrap();
-    let language = dit_language(&cond.language, &cond.lyrics);
-    let (prompt_text, lyric_text) = format_condition_texts(
-        &cond.caption,
-        &cond.lyrics,
-        cond.bpm.as_deref(),
-        cond.timesignature.as_deref(),
-        cond.keyscale.as_deref(),
-        cond.duration_seconds,
-        &language,
-    );
-    let mut prompt_ids: Vec<u64> = dit_tok.encode(&prompt_text).iter().map(|&i| i as u64).collect();
-    prompt_ids.truncate(512);
-    let mut lyric_ids: Vec<u64> = dit_tok.encode(&lyric_text).iter().map(|&i| i as u64).collect();
-    lyric_ids.truncate(2048);
-    eprintln!(
-        "dit tokens: prompt={} lyric={} lang={language}",
-        prompt_ids.len(),
-        lyric_ids.len()
-    );
-    let int8 = root.join("dit/weights_int8.safetensors");
-    let dit_path = if int8.is_file() {
-        int8
-    } else {
-        root.join("dit/weights.safetensors")
-    };
-    let dit = DitMetal::open(device.clone(), &dit_path, dit_cfg.clone()).unwrap();
-    let prompt_h = dit.encode_text(0, &prompt_ids).unwrap();
-    let lyric_h = dit.encode_text(1, &lyric_ids).unwrap();
-    let dw = WeightFile::open(&dit_path).unwrap();
-    let silence = dw.f32_tensor("silence_latents").unwrap();
-    render_windows(&dit, codes, &silence, &prompt_h, &lyric_h, seed, nfe, dit_cfg.sampler.shift as f32)
-        .unwrap()
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let root = PathBuf::from(
@@ -234,68 +166,12 @@ fn main() {
         arg_value(&args, "--latent-out").unwrap_or_else(|| format!("{out_path}.latent.bin"));
     let session_out =
         arg_value(&args, "--session-out").unwrap_or_else(|| format!("{out_path}.session.json"));
-    let device = Device::shared().unwrap();
-
-    let latent: Vec<f32> = if let Some(path) = &latent_in {
-        let latent = read_f32_bin(path);
-        eprintln!("loaded latent {} frames from {path}", latent.len() / 128);
-        latent
-    } else if let Some(path) = &session_in {
-        let (codes, cond, seed) = load_session(path);
-        eprintln!("loaded session: {} codes from {path}", codes.len());
-        let dit_t = std::time::Instant::now();
-        let latent = dit_render(&device, &root, &codes, &cond, seed, nfe);
-        eprintln!(
-            "DiT done in {:.1}s: {} latent frames",
-            dit_t.elapsed().as_secs_f32(),
-            latent.len() / 128
-        );
-        write_f32_bin(&latent_out, &latent);
-        eprintln!("wrote latent checkpoint {latent_out}");
-        latent
-    } else {
-        let lm_cfg =
-            LmTextConfig::parse(&read_json(&root.join("lm/config.json")).unwrap()).unwrap();
-        let loop_cfg =
-            LoopConfig::parse(&read_json(&root.join("lm/loop/config.json")).unwrap()).unwrap();
-        let lm_tok = load_hf_tokenizer(&root.join("lm/tokenizer.json")).unwrap();
-
-        // --- LM stages ---
-        let lm_t = std::time::Instant::now();
-        let tokens = {
-            let mut lm = LmMetal::open(
-                device.clone(),
-                &root.join("lm/model.safetensors"),
-                lm_cfg.clone(),
-                &loop_cfg,
-                loop_cfg.depth,
-            )
-            .unwrap();
-            let bounds = lm_cfg.music_token_range();
-            let mut drafter = if opts.dspark {
-                let light = args.iter().any(|a| a == "--dspark-light");
-                use mmh3_ace::drafter_metal::DrafterMetal;
-                let open = if light { DrafterMetal::open_light } else { DrafterMetal::open };
-                Some(
-                    open(
-                        device.clone(),
-                        &root.join("drafter/model.safetensors"),
-                        &root.join("lm/model.safetensors"),
-                    )
-                    .unwrap(),
-                )
-            } else {
-                None
-            };
-            let tokens = generate_tokens(&mut lm, drafter.as_mut(), &lm_tok, bounds, &opts).unwrap();
-            let shown = tokens.codes.len().min(16);
-            eprintln!("music codes ({} total, first {shown}): {:?}", tokens.codes.len(), &tokens.codes[..shown]);
-            tokens
-            // lm dropped before DiT upload.
-        };
+    let light = args.iter().any(|a| a == "--dspark-light");
+    let start = std::time::Instant::now();
+    let checkpoint = |tokens: &SongTokens| -> Result<(), String> {
         eprintln!(
             "LM done in {:.1}s: {} music codes; condition duration={}s bpm={:?} key={:?} ts={:?} lang={:?}",
-            lm_t.elapsed().as_secs_f32(),
+            start.elapsed().as_secs_f32(),
             tokens.codes.len(),
             tokens.condition.duration_seconds,
             tokens.condition.bpm,
@@ -311,38 +187,53 @@ fn main() {
         write_session(&session_out, &tokens.codes, &tokens.condition, &language, opts.seed, &tokens.plan);
         eprintln!("wrote session checkpoint {session_out}");
 
-        // --- DiT windowed render ---
-        let dit_t = std::time::Instant::now();
-        let latent = dit_render(&device, &root, &tokens.codes, &tokens.condition, opts.seed, nfe);
-        eprintln!(
-            "DiT done in {:.1}s: {} latent frames",
-            dit_t.elapsed().as_secs_f32(),
-            latent.len() / 128
-        );
+        Ok(())
+    };
+    let mut wav = Vec::new();
+    if latent_in.is_none() && session_in.is_none() && !args.iter().any(|a| a == "--serial") {
+        let latent = pipeline::run(&root, &opts, light, nfe, checkpoint, |pcm| {
+            wav.extend_from_slice(pcm);
+            Ok(())
+        })
+        .unwrap();
         write_f32_bin(&latent_out, &latent);
         eprintln!("wrote latent checkpoint {latent_out}");
-        latent
-    };
-
-    // --- Decode ---
-    let dec_t = std::time::Instant::now();
-    let dec_cfg =
-        DecoderConfig::parse(&read_json(&root.join("decoder/config.json")).unwrap()).unwrap();
-    let decoder = SpecDecoderMetal::open(
-        device.clone(),
-        &root.join("decoder/weights.safetensors"),
-        dec_cfg.width,
-        dec_cfg.chunk_frames,
-        dec_cfg.chunk_overlap,
-        dec_cfg.samples_per_latent,
-    )
-    .unwrap();
-    let wav = decoder.decode(&latent).unwrap();
+    } else {
+        let device = Device::shared().unwrap();
+        let latent = if let Some(path) = latent_in {
+            read_f32_bin(&path)
+        } else {
+            let (codes, cond, seed) = if let Some(path) = session_in {
+                load_session(&path)
+            } else {
+                let tokens =
+                    pipeline::plan_and_sample(&root, device.clone(), &opts, light, None).unwrap();
+                checkpoint(&tokens).unwrap();
+                (tokens.codes, tokens.condition, opts.seed)
+            };
+            let dit_t = std::time::Instant::now();
+            let mut latent = Vec::new();
+            let renderer = Renderer::open(&root, device.clone(), &cond, seed, nfe).unwrap();
+            renderer.append(&codes, &mut latent).unwrap();
+            eprintln!(
+                "DiT done in {:.1}s: {} latent frames",
+                dit_t.elapsed().as_secs_f32(),
+                latent.len() / 128
+            );
+            write_f32_bin(&latent_out, &latent);
+            eprintln!("wrote latent checkpoint {latent_out}");
+            latent
+        };
+        let dec_t = std::time::Instant::now();
+        let decoder = pipeline::open_decoder(&root, device).unwrap();
+        wav = decoder.decode(&latent).unwrap();
+        eprintln!("Decode done in {:.1}s", dec_t.elapsed().as_secs_f32());
+    }
     eprintln!(
-        "Decode done in {:.1}s: {} samples ({:.2}s) peak={:.4}",
-        dec_t.elapsed().as_secs_f32(),
+        "Generation done in {:.3}s: {} samples ({:.2}s) peak={:.4}",
+        start.elapsed().as_secs_f64(),
         wav.len() / 2,
-        wav.len() as f32 / 2.0 / 48000.0,
+        wav.len() as f32 / 96000.0,
         wav.iter().fold(0.0f32, |m, v| m.max(v.abs()))
     );
     write_wav_pcm16(&out_path, &wav, 48000, 2);

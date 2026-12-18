@@ -101,6 +101,16 @@ kernel void slice_rows(device const float *x [[buffer(0)]], device float *y [[bu
         y[i] = x[(i / p[2] + p[3]) * p[1] + i % p[2] + p[4]];
 }
 
+// Assemble the DiT tower input without materializing the audio sum.
+kernel void dit_pack(device const float *prefix, device const float *time,
+                     device const float *input, device const float *music,
+                     device float *out, constant uint *p, uint i [[thread_position_in_grid]]) {
+    if (i >= p[2]) return;
+    if (i < p[0]) out[i] = prefix[i];
+    else if (i < p[1]) out[i] = time[i - p[0]];
+    else out[i] = input[i - p[1]] + music[i - p[1]];
+}
+
 kernel void copy_rows(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
                       constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < p[0])
@@ -237,6 +247,16 @@ void normalize_row(device const float *x, device const float *w, device float *y
         for (uint c = tid; c < width; c += 256)
             write(c, x[c]);
     }
+}
+
+// Match mul -> zero prefix -> concat -> add. Do not contract the product
+// into the final add, even for non-power-of-two refiner scales.
+kernel void add_scaled_suffix(device const float *x, device const float *update,
+                              device const float *scale, device float *out,
+                              constant uint *p, uint i [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    float delta = i < p[0] ? 0.0f : update[i - p[0]] * scale[i % p[1]];
+    out[i] = x[i] + delta;
 }
 
 // Keep the eight input values per thread in registers across the reduction.
@@ -883,6 +903,50 @@ void pack_value(device uchar *packed, uint i, float value, float scale, bool int
         ((device char *)packed)[i] = char(rint(clamp(normalized * 127.0f, -127.0f, 127.0f)));
     else
         ((device half *)packed)[i] = half(normalized);
+}
+
+// The RMS reduction must use add_rms_2048's strided layout. Transpose
+// within the threadgroup only after rounding the normalized values, then
+// perform the same 256-wide rotation and packing as rotate_pack_linear_input.
+kernel void add_rms_pack_2048(device const float *x, device const float *delta,
+                              device const float *gain, device float *stream,
+                              device uchar *packed, device float *scales, constant uint *p,
+                              uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[8], normed[2048];
+    const uint base = row * 2048;
+    float v[8], ss = 0;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const uint i = base + j * 256 + tid;
+        v[j] = x[i] + delta[i];
+        stream[i] = v[j];
+        ss += v[j] * v[j];
+    }
+    const float inv = rsqrt(row_sum(ss, scratch, tid) / 2048.0f + as_type<float>(p[0]));
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j)
+        normed[j * 256 + tid] = v[j] * inv * gain[j * 256 + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint offset = simd * 256 + lane;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) v[j] = normed[offset + j * 32];
+    hadamard_registers(v, lane);
+    float maximum = 0;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) maximum = max(maximum, abs(v[j]));
+    maximum = simd_max(maximum);
+    if (lane == 0) scratch[simd] = maximum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    maximum = simd_max(lane < 8 ? scratch[lane] : 0.0f);
+    const float scale = maximum == 0 ? 1.0f : maximum;
+    if (tid == 0) scales[row] = scale / 127.0f;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j)
+        pack_value(packed, base + offset + j * 32, v[j], scale, true);
 }
 
 kernel void rotate_pack_linear_input(device const float *x [[buffer(0)]],
@@ -2054,6 +2118,37 @@ kernel void q4k_swiglu(device const uchar *gate [[buffer(0)]],
     y[r] = (g / (1.0f + exp(-g))) * u;
 }
 
+// Single-token and two-token verification share the same 256-lane
+// RMS reduction as normalize. Exchange normalized values through local
+// memory so rotation sees the rounded inputs of the separate kernels.
+kernel void ace_decode_qk(device const float *qg, device const float *key,
+                          device const float *qw, device const float *kw,
+                          device const float *angles, device float *q, device float *k,
+                          device float *gate, constant uint *p,
+                          uint group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    const uint heads = p[0], kv = p[1], token = group / (heads + kv);
+    const uint head = group % (heads + kv);
+    const bool query = head < heads;
+    const uint row = query ? token * heads + head : token * kv + head - heads;
+    const uint index = row * 256 + tid;
+    if (query) gate[index] = 1.0f / (1.0f + exp(-qg[row * 512 + 256 + tid]));
+    const float x = query ? qg[row * 512 + tid] : key[index];
+    threadgroup float sums[8], normalized[256];
+    const float inv = rsqrt(row_sum(x * x, sums, tid) / 256.0f + 1e-6f);
+    float v = x * inv * (query ? qw[tid] : kw[tid]);
+    normalized[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64) {
+        const uint j = tid % 32;
+        const float a = angles[token * 32 + j];
+        const float first = normalized[j], second = normalized[j + 32];
+        v = tid < 32 ? first * cos(a) - second * sin(a) : first * sin(a) + second * cos(a);
+    }
+    if (query) q[index] = v;
+    else k[index] = v;
+}
+
 // Deinterleave per-head [q | gate] rows: x[t, h, 2*dim] -> q[t, h, dim], g[t, h, dim].
 kernel void deinterleave_qg(device const float *x [[buffer(0)]],
                             device float *q [[buffer(1)]],
@@ -2447,6 +2542,116 @@ kernel void spec_loop_inject(device const float *state, device const float *deca
     }
 }
 
+// Crop time and transpose HWC to channel planes in one pass. The padded
+// tile keeps both the global reads and writes contiguous across lanes.
+kernel void spec_planes(device const float *x, device float *planes, constant uint *p,
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint group [[threadgroup_position_in_grid]]) {
+    threadgroup float tile[16][17];
+    const uint channels = p[0], pixels = p[1], begin = p[2];
+    const uint blocks = (channels + 15) / 16;
+    const uint c = group % blocks * 16, r = group / blocks * 16;
+    const uint u = tid % 16, v = tid / 16;
+    if (c + u < channels && r + v < pixels)
+        tile[v][u] = x[(begin + r + v) * channels + c + u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (c + v < channels && r + u < pixels)
+        planes[(c + v) * pixels + r + u] = tile[u][v];
+}
+
+// Final 7x7 projection. Both components share the same input. Keep
+// dy, dx, channel order (including the initial bias) for each sum.
+kernel void spec_output(device const float *x, device const float *w, device const float *bias,
+                        device float *out, constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint cin = p[0], h = p[1], width = p[2];
+    const uint t = i / width, f = i % width;
+    float2 acc(bias[0], bias[1]);
+    for (uint dy = 0; dy < 7; ++dy) {
+        const uint y = t + dy - 3;
+        if (y >= h) continue;
+        for (uint dx = 0; dx < 7; ++dx) {
+            const uint col = f + dx - 3;
+            if (col >= width) continue;
+            const uint tap = (dy * 7 + dx) * cin;
+            for (uint c = 0; c < cin; ++c) {
+                float v = x[(c * h + y) * width + col];
+                acc += float2(w[tap + c], w[49 * cin + tap + c]) * v;
+            }
+        }
+    }
+    out[i] = acc.x;
+    out[i + h * width] = acc.y;
+}
+
+// Spectral decoder activations are [time * frequency, channels]. Gather
+// a dense patch or one packed frequency phase in flipped-kernel order.
+kernel void spec_patch(device const float4 *x, device float4 *cols,
+                       constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint c4 = p[0], h = p[1], w = p[2], kh = p[3], kw = p[4];
+    const uint tap = i / c4, pix = p[7] + tap / (kh * kw);
+    const uint sy = p[8], sx = p[9], ow = w * sx;
+    const uint y = pix / ow + (tap / kw) % kh - p[5], f = pix % ow + tap % kw - p[6];
+    if (sy == 1 && sx == 1) {
+        cols[i] = y < h && f < w ? x[(y * w + f) * c4 + i % c4] : float4(0);
+        return;
+    }
+    cols[i] = y < h * sy && f < ow && y % sy == 0 && f % sx == 0
+        ? x[((y / sy) * w + f / sx) * c4 + i % c4] : float4(0);
+}
+
+// Apply the first SnakeBeta, or combine the 3x3 bias and second SnakeBeta.
+kernel void spec_activate(device const float4 *x, device const float4 *bias,
+                          device const float *alpha, device const float *inv_beta,
+                          device float4 *out, constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint c4 = p[0], f = (i / c4 + p[2]) % p[1];
+    float4 v = x[i];
+    if (p[3]) v += bias[i % c4];
+    const float4 s = sin(alpha[f] * v);
+    out[p[2] * c4 + i] = v + s * s * inv_beta[f];
+}
+
+// Scatter one phase. Keep both additions in the original order.
+kernel void spec_phase_add(device const float4 *x, device const float4 *bias,
+                           device const float4 *shortcut, device float4 *out,
+                           device const float4 *skip_bias,
+                           constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint c4 = p[0], pix = p[1] + i / c4;
+    // MPS slices may straddle the requested time range in planar mode.
+    if (p[4] && (pix - p[5]) * p[2] >= p[4]) return;
+    const uint dst = p[4] ? (i % c4) * p[4] + (pix - p[5]) * p[2] + p[3]
+                          : (pix * p[2] + p[3]) * c4 + i % c4;
+    float4 residual = shortcut[p[1] * c4 + i];
+    if (p[6]) residual += skip_bias[i % c4];
+    out[dst] = (x[i] + bias[i % c4]) + residual;
+}
+
+// Pixel shuffle one 2x2 phase directly into the output spectrum.
+kernel void spec_time_phase_add(device const float4 *x, device const float4 *bias,
+                                device const float4 *skip, device float4 *out,
+                                device const float4 *skip_bias,
+                                constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint c4 = p[0], pix = p[1] + i / c4, w = p[2], phase = p[3];
+    const uint dst = (2 * (pix / w) + phase / 2) * (2 * w) + 2 * (pix % w) + phase % 2;
+    float4 residual = skip[p[1] * c4 + i];
+    if (p[4]) residual += skip_bias[i % c4];
+    out[dst * c4 + i % c4] = (x[i] + bias[i % c4]) + residual;
+}
+
+// Dense path for time upsampling and short products.
+kernel void spec_shuffle_add(device const float4 *x, device const float4 *bias,
+                             device const float4 *shortcut, device float4 *out,
+                             device const float4 *skip_bias,
+                             constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint c4 = p[0], w = p[1], pix = p[2] + i / c4;
+    const uint ow = w * p[4];
+    const uint src = pix / ow / p[3] * w + (pix % ow) / p[4];
+    if (p[5] && pix - p[6] >= p[5]) return;
+    const uint dst = p[5] ? (i % c4) * p[5] + (pix - p[6]) : p[2] * c4 + i;
+    float4 residual = shortcut[src * c4 + i % c4];
+    if (p[7]) residual += skip_bias[i % c4];
+    out[dst] = (x[i] + bias[i % c4]) + residual;
+}
+
 // im2col for spec_conv2d: fills cols[pixel, (dy*kw+dx)*cin + ic] with
 // the zero-padded input patch. One thread per output pixel.
 // p = [pixels_in_chunk, cin, H, W, Hout, Wout, kh, kw, pad_h, pad_w, row0]
@@ -2583,6 +2788,110 @@ kernel void spec_conv2d_tiled(device const float *x [[buffer(0)]], device const 
 // Buffers: qkv_all, a_all, b_all, z_all, conv_w, dt_bias, neg_exp_a,
 //          norm_w, gated_out, q_out
 // p = [vh, dk, dv, kh, channels, len, reverse]
+// DiT with 128-wide heads. Move the time-independent causal convolution
+// and normalizations out of the sequential recurrence. Each reduction uses
+// the original channel order, including the two distinct 64-term dot sums.
+kernel void spec_scan_conv(device const float *x, device const float4 *weights,
+                           device float *mixed, device float *queries,
+                           constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint width = p[0] * 128, channels = 3 * width;
+    const uint t = i / channels, c = i % channels;
+    const uint step = p[2] ? p[1] - 1 - t : t;
+    const uint stride = p[2] ? 0u - channels : channels;
+    const float a = step >= 3 ? x[i - 3 * stride] : 0.0f;
+    const float b = step >= 2 ? x[i - 2 * stride] : 0.0f;
+    const float d = step >= 1 ? x[i - stride] : 0.0f;
+    const float4 w = weights[c];
+    const float v = w.x * a + w.y * b + w.z * d + w.w * x[i];
+    const float y = v / (1.0f + exp(-v));
+    mixed[i] = y;
+    if (c < width && t >= p[4]) queries[(t - p[4]) * width + c] = y;
+}
+
+kernel void spec_scan_params(device float *mixed, device const float *a, device const float *b,
+                             device const float *bias, device const float *neg_exp_a,
+                             device float2 *params, constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint heads = p[0], h = i % heads, width = heads * 128;
+    const uint base = (i / heads) * 3 * width + h * 128;
+    float ssq = 0.0f, ssk = 0.0f;
+    for (uint j = 0; j < 128; j++) {
+        const float q = mixed[base + j], k = mixed[base + width + j];
+        ssq += q * q;
+        ssk += k * k;
+    }
+    const float av = a[i] + bias[h];
+    const float sp = av > 20.0f ? av : log(1.0f + exp(av));
+    const float qs = rsqrt(ssq + 1e-6f) / sqrt(float(p[3]));
+    const float ks = rsqrt(ssk + 1e-6f);
+    // All 128 value columns of this head use the same normalized q and k.
+    device float4 *q = (device float4 *)(mixed + base);
+    device float4 *k = q + width / 4;
+    for (uint j = 0; j < 32; ++j) {
+        q[j] *= qs;
+        k[j] *= ks;
+    }
+    params[i] = float2(exp(sp * neg_exp_a[h]), 1.0f / (1.0f + exp(-b[i])));
+}
+
+// Lanes 0..15 and 16..31 own opposite halves of the state for the same
+// sixteen values. The shuffle replaces two threadgroup-wide reductions.
+kernel void spec_scan_recur(device const float *mixed, device const float2 *params,
+                            device float *values, constant uint *p,
+                            uint tid [[thread_position_in_grid]]) {
+    // Each SIMD group owns 16 independent values. Split one head across
+    // eight groups so the scheduler can distribute a 16-head scan.
+    const uint heads = p[0], width = heads * 128, h = tid / 256;
+    const uint col = (tid / 32 % 8) * 16 + tid % 16;
+    const uint first = (tid & 16) ? 64 : 0;
+    float4 state[16] = {};
+    for (uint step = 0; step < p[1]; ++step) {
+        const uint pos = p[2] ? p[1] - 1 - step : step;
+        const uint base = pos * 3 * width + h * 128;
+        const float2 s = params[pos * heads + h];
+        const device float4 *q = (const device float4 *)(mixed + base + first);
+        const device float4 *k = q + width / 4;
+        float kv = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) {
+            state[j] *= s.x;
+            const float4 key = k[j];
+            // Preserve the serial 64-term sum in each half.
+            #pragma unroll
+            for (uint c = 0; c < 4; ++c) kv += state[j][c] * key[c];
+        }
+        kv += simd_shuffle_xor(kv, 16);
+        const float delta = (mixed[base + 2 * width + col] - kv) * s.y;
+        float ov = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) {
+            state[j] += k[j] * delta;
+            const float4 query = q[j];
+            #pragma unroll
+            for (uint c = 0; c < 4; ++c) ov += state[j][c] * query[c];
+        }
+        ov += simd_shuffle_xor(ov, 16);
+        if (first == 0) values[pos * width + h * 128 + col] = ov;
+    }
+}
+
+kernel void spec_scan_gate(device const float *values, device const float *z,
+                           device const float *norm, device float *gated,
+                           constant uint *p, uint i [[thread_position_in_grid]]) {
+    const uint base = i * 128;
+    float ss = 0.0f;
+    for (uint j = 0; j < 128; ++j) {
+        const float v = values[base + j];
+        // The original kernel stores each square before summation.
+        // Explicit rounding prevents contraction with the running sum.
+        ss += fma(v, v, 0.0f);
+    }
+    const float inv = rsqrt(ss / float(p[3]) + 1e-6f);
+    for (uint j = 0; j < 128; ++j) {
+        const float zv = z[base + j];
+        gated[base + j] = values[base + j] * inv * norm[j] * (zv / (1.0f + exp(-zv)));
+    }
+}
+
 kernel void spec_gdn_scan_fused(device const float *qkv [[buffer(0)]],
                                 device const float *a_all [[buffer(1)]],
                                 device const float *b_all [[buffer(2)]],
@@ -2631,8 +2940,8 @@ kernel void spec_gdn_scan_fused(device const float *qkv [[buffer(0)]],
             hist[c * 3] = s1;
             hist[c * 3 + 1] = s2;
             hist[c * 3 + 2] = xv;
-            if (c < dk) {
-                q_out[(ulong)pos * (kh * dk) + kh_h * dk + c] = mixed[c];
+            if (c < dk && pos >= p[7]) {
+                q_out[(ulong)(pos - p[7]) * (kh * dk) + kh_h * dk + c] = mixed[c];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2958,10 +3267,40 @@ kernel void q8_0_decode4(device const uchar *w [[buffer(0)]],
 
 // Each 4 x 1,024 tile holds 128 scales followed by four pairs of uint4 planes.
 // Each SIMD load is contiguous. Dot-product ordering matches q8_0_decode4.
-template<uint N, bool ADD>
-inline void tiled_dot(device const uchar *w, device const float4 *x, device float *y,
-                      uint row, uint blocks, uint lane, uint stride, device const float *residual, uint offset) {
-    float sum[N][4] = {};
+template<uint N>
+inline void accumulate_tile(device const uchar *w, uint tile, uint lane, uint offset,
+                            thread const float4 (&inputs)[N][8], thread float (&sum)[N][4]) {
+    const device uchar *codes = w + 2048 + tile * 160;
+    const uint low = offset ? ((device const uint *)codes)[lane] : 0;
+    const uint high = offset ? codes[128 + lane] : 0;
+    const device uchar *data = offset ? w + offset + tile * 4096 : w + tile * 4352 + 256;
+    float scales[4];
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+        const uint index = ((low >> (8 * r)) & 255) | (((high >> (2 * r)) & 3) << 8);
+        const uint scale_slot = offset ? index : tile * 2176 + r * 32 + lane;
+        scales[r] = float(((device const half *)w)[scale_slot]);
+    }
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+        const device uint4 *values = (device const uint4 *)(data + r * 1024);
+        float4 v[N] = {};
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+            const uint4 packed = values[j * 32 + lane];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                for (uint n = 0; n < N; ++n)
+                    v[n] += inputs[n][j * 4 + i] * float4(as_type<char4>(packed[i]));
+        }
+        for (uint n = 0; n < N; ++n)
+            sum[n][r] += scales[r] * ((v[n].x + v[n].y) + (v[n].z + v[n].w));
+    }
+}
+
+template<uint N>
+inline void tiled_sum(device const uchar *w, device const float4 *x, uint row, uint blocks,
+                      uint lane, uint offset, thread float (&sum)[N][4]) {
     for (uint b = lane; b < blocks; b += 32) {
         float4 inputs[N][8];
         #pragma unroll
@@ -2969,29 +3308,41 @@ inline void tiled_dot(device const uchar *w, device const float4 *x, device floa
             for (uint j = 0; j < 8; ++j)
                 inputs[n][j] = x[(n * blocks + b) * 8 + j];
         const uint tile = (row / 4) * (blocks / 32) + b / 32;
-        const device uchar *codes = w + 2048 + tile * 160;
-        const uint low = offset ? ((device const uint *)codes)[lane] : 0;
-        const uint high = offset ? codes[128 + lane] : 0;
-        const device uchar *data = offset ? w + offset + tile * 4096 : w + tile * 4352 + 256;
-        #pragma unroll
-        for (uint r = 0; r < 4; ++r) {
-            const uint index = ((low >> (8 * r)) & 255) | (((high >> (2 * r)) & 3) << 8);
-            const uint scale_slot = offset ? index : tile * 2176 + r * 32 + lane;
-            const float scale = float(((device const half *)w)[scale_slot]);
-            const device uint4 *values = (device const uint4 *)(data + r * 1024);
-            float4 v[N] = {};
-            #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-                const uint4 packed = values[j * 32 + lane];
-                #pragma unroll
-                for (uint i = 0; i < 4; ++i)
-                    for (uint n = 0; n < N; ++n)
-                        v[n] += inputs[n][j * 4 + i] * float4(as_type<char4>(packed[i]));
-            }
-            for (uint n = 0; n < N; ++n)
-                sum[n][r] += scale * ((v[n].x + v[n].y) + (v[n].z + v[n].w));
-        }
+        accumulate_tile<N>(w, tile, lane, offset, inputs, sum);
     }
+}
+
+// Two projections with identical row ownership. Keep both reductions
+// in registers through the activation, preserving the original sums.
+kernel void q8_0_swiglu(device const uchar *gate, device const uchar *up,
+                        device const float4 *x, device float *y, constant uint *p,
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group * 8 + simd) * 4;
+    float g[1][4] = {}, u[1][4] = {};
+    // Gate and up consume the same 32 activations per lane. Stream both
+    // weight tiles before advancing, preserving each projection's block order.
+    for (uint b = lane; b < p[0]; b += 32) {
+        float4 inputs[1][8];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) inputs[0][j] = x[b * 8 + j];
+        const uint tile = (row / 4) * (p[0] / 32) + b / 32;
+        accumulate_tile<1>(gate, tile, lane, p[1], inputs, g);
+        accumulate_tile<1>(up, tile, lane, p[2], inputs, u);
+    }
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+        const float a = simd_sum(g[0][r]), b = simd_sum(u[0][r]);
+        if (lane == 0) y[row + r] = a / (1 + exp(-a)) * b;
+    }
+}
+
+template<uint N, bool ADD>
+inline void tiled_dot(device const uchar *w, device const float4 *x, device float *y,
+                      uint row, uint blocks, uint lane, uint stride, device const float *residual, uint offset) {
+    float sum[N][4] = {};
+    tiled_sum<N>(w, x, row, blocks, lane, offset, sum);
     for (uint r = 0; r < 4; ++r) {
         for (uint n = 0; n < N; ++n) {
             const float score = simd_sum(sum[n][r]);
@@ -3089,6 +3440,55 @@ kernel void q8_0_matvec_simd(device const uchar *w [[buffer(0)]],
         y[r] = total;
 }
 
+inline void gdn_gate_dot(device const float4 *x, device const float4 *wa,
+                         device const float4 *wb, device float *a, device float *b, uint t) {
+    const uint row = t / 32, head = t % 16;
+    const device float4 *w = (t % 32 < 16 ? wa : wb) + head * 512;
+    float sum = 0;
+    #pragma unroll(4)
+    for (uint j = 0; j < 512; ++j) {
+        const float4 values = x[row * 512 + j], weight = w[j];
+        for (uint i = 0; i < 4; ++i)
+            sum = fma(values[i], weight[i], sum);
+    }
+    (t % 32 < 16 ? a : b)[row * 16 + head] = sum;
+}
+
+// Submit the serial FP32 gate dots in the first group, so their dependent
+// FMAs can run alongside the large, independent Q8 projections.
+kernel void q8_0_gdn(device const uchar *w, device const float4 *x, device float *qkv,
+                     device const uchar *wz, device float *z,
+                     device const float4 *wa, device const float4 *wb,
+                     device float *a, device float *b, constant uint *p,
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint group [[threadgroup_position_in_grid]],
+                     uint simd [[simdgroup_index_in_threadgroup]]) {
+    if (group == 0) {
+        if (simd != 0) return;
+        if (p[3] == 0) {
+            gdn_gate_dot(x, wa, wb, a, b, lane);
+            return;
+        }
+        // The checkpoint BF16 bits are the high half of each FP32 weight.
+        // Adjacent lanes read consecutive vectors instead of striding 8 KiB.
+        const device ushort4 *pairs = (const device ushort4 *)wa;
+        float sum = 0;
+        #pragma unroll(4)
+        for (uint j = 0; j < 512; ++j) {
+            const float4 weight = as_type<float4>(uint4(pairs[j * 32 + lane]) << 16);
+            const float4 values = x[j];
+            for (uint i = 0; i < 4; ++i)
+                sum = fma(values[i], weight[i], sum);
+        }
+        (lane < 16 ? a : b)[lane % 16] = sum;
+        return;
+    }
+    const uint row = ((group - 1) * 8 + simd) * 4;
+    const bool second = row >= p[0];
+    tiled_dot<1, false>(second ? wz : w, x, second ? z : qkv,
+                        second ? row - p[0] : row, 64, lane, 0, qkv, second ? p[2] : p[1]);
+}
+
 // The two Gated DeltaNet projections each have 16 output channels.
 // One SIMD group handles both for one row. Keep the M1 dot product in
 // input order, including across the four components of each load.
@@ -3100,16 +3500,7 @@ kernel void gdn_gates(device const float4 *x [[buffer(0)]],
                       constant uint *p [[buffer(5)]],
                       uint t [[thread_position_in_grid]]) {
     if (t >= p[0] * 32) return;
-    const uint row = t / 32, head = t % 16;
-    const device float4 *w = (t % 32 < 16 ? wa : wb) + head * 512;
-    float sum = 0;
-    #pragma unroll(4)
-    for (uint j = 0; j < 512; ++j) {
-        const float4 values = x[row * 512 + j], weight = w[j];
-        for (uint i = 0; i < 4; ++i)
-            sum = fma(values[i], weight[i], sum);
-    }
-    (t % 32 < 16 ? a : b)[row * 16 + head] = sum;
+    gdn_gate_dot(x, wa, wb, a, b, t);
 }
 
 // Separate projections can feed SiLU directly without two row copies.

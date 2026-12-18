@@ -11,9 +11,10 @@ it (CPU reference and Metal paths agree with the official outputs).
 
 - `src/lm_metal.rs` — resident LM (Q8_0 projections, GPU loop-boundary
   injection, block prefill + batched block forward with snapshot/rollback)
-- `src/dit_metal.rs` — resident DiT (ConvRot INT8 tower via
-  `linear_convrot`, fused whole-sequence GDN scan kernel)
-- `src/decoder_metal.rs` — SpecDecoder (im2col convs + gather output conv)
+- `src/dit_metal.rs` — resident DiT with shared ConvRot INT8 packing,
+  fused SwiGLU and window-local conditioning and RoPE tables
+- `src/decoder_metal.rs` — SpecDecoder with incremental overlap handling
+- `src/pipeline.rs` — bounded LM, DiT and decoder workers for the CLI and HTTP service
 - `src/drafter_metal.rs` — DSpark drafter (opt in with `--dspark` or `--dspark-light`;
   see `ace-music/DSpark_SPEC.md`)
 - `src/engine.rs` — formal generation path (plan → ABC → music stages,
@@ -51,6 +52,166 @@ Prompt-writing (mirrors the official contract): the caption is an
 English arrangement description (genre, vocal types, per-section
 instrumentation arc, mood); lyrics use section tags with vocal cues,
 e.g. `[Verse 1 - Male Lead, Intimate Piano]`, `[Chorus - Duet, Lush Strings]`.
+
+## Full-song scheduling
+
+Full generation uses three Metal queues. Each worker owns its buffers.
+During planning the text head loads alongside the LM backbone. The DiT
+worker parses its tokenizer at the same time, but waits for the first
+music code before loading the model. The LM masks and samples the projected
+score buffer in place. For supported single-row inputs it dispatches the
+FP32 GDN gates alongside the Q8 QKV and Z projections.
+The LM sends confirmed codes after 256 tokens, then every 512 tokens and
+at the actual end of the song. Each channel holds one pending batch.
+DiT keeps 16 revisable frames private until the next window or EOF. The
+decoder waits for sufficient right context before emitting stereo PCM.
+The HTTP service waits for both the actual WAV length and the first PCM
+samples before sending audio. Concatenating the SSE audio payloads produces
+one WAV file.
+
+On devices with Metal tensor operations, the 16-step pipeline paces the
+decoder when the planned duration corresponds to 512–768 music codes.
+It renders the first DiT window while the LM continues. Decoder weights
+load after that window, avoiding a third large transfer during diffusion.
+With 12 codes left in the planned duration, the LM signals that the
+decoder can start on the 240 stable frames. A longer lead can increase
+peak memory and the gap before the third PCM chunk.
+Set `MMH3_ACE_PCM_LEAD=0` to wait for the next batch,
+or set a positive number of codes to adjust the lead. An earlier stop
+releases any held frames at EOF. The signal changes neither the window
+boundaries nor the number of codes sent to DiT.
+
+`MMH3_ACE_EAGER_PCM=1` takes precedence and delivers stable frames as
+soon as the first window completes. This may require more playback
+buffering. The actual stop token or generation limit determines the
+last batch and the WAV header length in all modes.
+
+Set `MMH3_ACE_PROFILE=1` to log stage timings and cumulative PCM availability.
+The last timing line reports the longest interval between callbacks
+(`max_gap`), the earliest uninterrupted start for this run
+(`continuous_start`), and the extra wait after the first callback
+(`startup_buffer`). The start estimate is the maximum over chunks of their
+arrival time minus the duration of all preceding audio. It excludes HTTP,
+device and player buffering. A zero extra wait can still mean a long
+initial delay. Measure total wall time separately for real-time factor.
+Use `--serial` on `generate_song` for lower peak memory or an output check.
+Checkpoint inputs run only the remaining stages in order. For example,
+compare both schedules with the same weights and flags on the same GPU.
+
+```sh
+for mode in serial pipeline; do
+  flag=
+  if [ "$mode" = serial ]; then flag=--serial; fi
+  MMH3_ACE_PROFILE=1 /usr/bin/time -lp ./target/release/generate_song $flag \
+    --caption 'Solo piano, gentle flowing arpeggios' --lyrics '[Instrumental]' \
+    --duration 30 --bpm 96 --keyscale 'C major' --timesignature 4 \
+    --no-abc --seed 42 --nfe 16 --out "$mode.wav"
+done
+for suffix in .session.json .latent.bin ''; do
+  cmp "serial.wav$suffix" "pipeline.wav$suffix" || exit 1
+done
+```
+
+Divide wall time by the actual WAV duration for end-to-end RTF.
+The music-token rate alone excludes planning, loading, rendering and decoding.
+
+The pipeline limits the decoder's free buffer pool to 512 MiB. Live
+activations and weights are separate. To compare pool sizes on a saved
+latent, build the `decoder_probe` binary and pass `--pool-mib N`. Set
+`MMH3_ACE_PROFILE=1` to log buffer allocations and reuse. The wide spectral
+layers use FP32 SIMD matrix tiles on supported Apple GPUs. The small
+and unaligned products, including short final slices, retain their MPS
+reduction order. Use `--raw path.f32` to compare interleaved floating-point
+samples before PCM16 conversion.
+
+Wide decoder filters are packed lazily into contiguous 8×8 fragments.
+Both stereo branches and later chunks reuse these GPU buffers. On the
+direct path each threadgroup covers 32 frequency bins and 128 output
+channels. All eight SIMD groups read the same input stripe. This also
+allows the 32- and 64-bin stages to avoid most patch copies.
+
+The upsampler adds the skip projection bias as it combines the two
+branches. Each branch adds its own bias before the residual sum. The
+last frequency upsampler writes the retained time rows directly into
+four-channel planes for the 7×7 projection. This removes one 512 MiB
+intermediate per channel for a 128-frame chunk at 2,048 bins and 128
+features. The MPS fallback retains the full product dimensions and
+crops only the stores. The projection uses nine input rows for three
+output rows, preserving each FP32 accumulator's tap and channel order.
+With `ACE_DEC_PROFILE` enabled, the last stage includes this projection.
+
+The INT8 DiT attention projections share one ConvRot activation pack
+for Q, K and V. The refiner
+adds its scaled update to the audio rows without allocating a padded copy.
+
+### Single-token LM and DiT memory traffic
+
+During single-token LM decoding the two SwiGLU projections share each
+input tile. For 16-head GDN layers with 2,048 input channels, the BF16
+gate weights are interleaved across heads. Each SIMD group reads 256
+contiguous bytes per four input channels, expands the checkpoint bits
+to FP32 and accumulates in input order. The FP32 arrays remain available
+for prefill. The extra decode buffer costs 128 KiB per physical GDN layer.
+Across 24 GDN steps, this saves 3 MiB of logical gate reads per token.
+Actual DRAM traffic depends on the GPU caches.
+
+For DiT sequences of at least 64 rows on Apple silicon, each head
+normalizes its queries and keys once before the recurrent scan. The
+refiner reads the original post-convolution queries for audio rows only.
+GDN layers without a refiner skip that extra query buffer. All rows still
+participate in the recurrence. Each half of
+the recurrent dot product keeps its 64-term FP32 accumulation order.
+The 2,048-channel INT8 MLP can pack the normalized residual directly
+for ConvRot. The conditioning prefix is assembled once per window and
+each model retains up to 64 timestep embeddings keyed by exact FP32 bits.
+
+Run the operator comparisons on the target GPU before checking full songs.
+
+```sh
+cargo test --release -p mmh3-metal --lib ace_scan_tests -- --test-threads=1 --nocapture
+cargo test --release -p mmh3-metal --lib spectral::tests -- --test-threads=1
+cargo test --release -p mmh3-ace --lib lm_metal::tests -- --test-threads=1
+```
+
+### LM planning startup
+
+For aligned BF16 backbone projections, Apple silicon workers quantize
+directly into the tiled Q8 layout in groups of four rows. Quantization
+still divides by the FP32 scale before storing its FP16 copy. With at
+least eight available CPU threads, planning loads two disjoint ranges of
+physical layers alongside the text head. Prefill weights remain lazy.
+
+Set `MMH3_ACE_PROFILE=1` and compare the pipeline's `LM loaded` and
+`first music code` timestamps separately. Each `Plan` line reports
+prefix length, time to first token and subsequent decode throughput.
+A request can include multiple planning passes. Compare identical
+prompts and check the output head cache hits for each run.
+
+### Persistent LM weight cache on Apple Silicon
+
+Set `MMH3_ACE_CACHE_DIR` to a private local directory for either
+`generate_song` or `serve`. Leave it unset to avoid disk writes.
+
+```sh
+export MMH3_ACE_CACHE_DIR="$HOME/Library/Caches/mmh3/ace"
+export MMH3_ACE_PROFILE=1
+```
+
+The first run saves the exact Q8 tiles of the text and music output heads
+atomically on demand. A full planning and music run uses about 570 MiB for
+the tested checkpoint. Later processes map and check the tiles before
+Metal upload. Prefill still needs the original BF16 backbone. Caching its
+Q8 copy as well increased disk traffic and delayed startup on the M5.
+This cache contains derived weights, never prompts, tokens or audio.
+
+The cache key includes file identity, size, modification and change times,
+tensor geometry, packing version and scale mode. A failed CRC or invalid
+length triggers conversion from the original checkpoint. CRC detects
+accidental damage only, so keep the directory under your control.
+If the directory is unavailable, generation continues without caching.
+Profile logs show hits, misses and write failures when the LM is released.
+Remove obsolete `lm-q8-v1-*` directories when their models are no longer
+in use. Compare clean, first-write and warm runs separately.
 
 ## Music LM benchmark (Apple M1, 16 GB)
 

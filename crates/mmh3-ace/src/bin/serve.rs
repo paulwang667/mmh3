@@ -16,15 +16,10 @@
 //!
 //! Usage: serve [--host 127.0.0.1] [--port 8000] [--models-root DIR]
 
-use mmh3_ace::config::{read_json, DecoderConfig, DitConfig, LmTextConfig, LoopConfig};
-use mmh3_ace::decoder_metal::SpecDecoderMetal;
-use mmh3_ace::dit_metal::DitMetal;
-use mmh3_ace::engine::{generate_tokens, render_windows, Condition, SongOptions};
-use mmh3_ace::lm_metal::LmMetal;
-use mmh3_ace::text::{format_condition_texts, load_hf_tokenizer};
-use mmh3_ace::weights::WeightFile;
+use mmh3_ace::config::{DecoderConfig, read_json};
+use mmh3_ace::engine::SongOptions;
+use mmh3_ace::pipeline;
 use mmh3_core::json::Value;
-use mmh3_metal::Device;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -85,9 +80,9 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn wav_bytes(interleaved: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(44 + interleaved.len() * 2);
-    let data_len = (interleaved.len() * 2) as u32;
+fn wav_header(data_len: u32) -> Vec<u8> {
+    let (sample_rate, channels) = (48000u32, 2u16);
+    let mut out = Vec::with_capacity(44);
     let byte_rate = sample_rate * channels as u32 * 2;
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -102,29 +97,49 @@ fn wav_bytes(interleaved: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for v in interleaved {
-        let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        out.extend_from_slice(&s.to_le_bytes());
-    }
     out
 }
 
-fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
-    const KNOWN: [&str; 12] = [
-        "en", "zh", "yue", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar",
-    ];
-    if let Some(l) = planned {
-        let l = l.trim().to_lowercase();
-        if KNOWN.contains(&l.as_str()) {
-            return l;
-        }
+// PCM may be ready before the LM determines the true length. Hold only
+// that prefix. Once the header is known, emit complete base64 groups.
+#[derive(Default)]
+struct WavStream {
+    pending: Vec<u8>,
+    expected: Option<usize>,
+    written: usize,
+}
+
+impl WavStream {
+    fn begin(&mut self, bytes: usize) {
+        self.expected = Some(bytes);
+        self.pending.splice(..0, wav_header(bytes as u32));
     }
-    if lyrics.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-        "zh".to_owned()
-    } else if lyrics.chars().any(|c| c.is_alphabetic()) {
-        "en".to_owned()
-    } else {
-        "zxx".to_owned()
+
+    fn push(&mut self, pcm: &[f32]) {
+        for v in pcm {
+            let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            self.pending.extend_from_slice(&s.to_le_bytes());
+        }
+        self.written += pcm.len() * 2;
+    }
+
+    fn take(&mut self, finish: bool) -> Option<Vec<u8>> {
+        self.expected?;
+        // A paced decoder may still be waiting on its first spectrum.
+        // Keep the WAV header with the first playable stereo samples.
+        if !finish && self.written == 0 {
+            return None;
+        }
+        let len = if finish {
+            self.pending.len()
+        } else {
+            self.pending.len() / 3 * 3
+        };
+        if len == 0 {
+            return None;
+        }
+        let tail = self.pending.split_off(len);
+        Some(std::mem::replace(&mut self.pending, tail))
     }
 }
 
@@ -163,10 +178,7 @@ fn run_generation(
     let _guard = state.gen_lock.lock().unwrap();
     let root = &state.root;
     let go = || -> Result<(), String> {
-        let device = Device::shared().map_err(|e| e.to_string())?;
-        let lm_cfg = LmTextConfig::parse(&read_json(&root.join("lm/config.json")).unwrap()).unwrap();
-        let loop_cfg = LoopConfig::parse(&read_json(&root.join("lm/loop/config.json")).unwrap()).unwrap();
-        let lm_tok = load_hf_tokenizer(&root.join("lm/tokenizer.json")).unwrap();
+        let cfg = DecoderConfig::parse(&read_json(&root.join("decoder/config.json"))?)?;
         let opts = SongOptions {
             caption: req.caption.clone(),
             lyrics: req.lyrics.clone(),
@@ -181,82 +193,45 @@ fn run_generation(
             temp_override: req.temp_override,
             top_p_override: req.top_p_override,
         };
-        let tokens = {
-            let mut lm = LmMetal::open(
-                device.clone(),
-                &root.join("lm/model.safetensors"),
-                lm_cfg.clone(),
-                &loop_cfg,
-                loop_cfg.depth,
-            )
-            .map_err(|e| e.to_string())?;
-            let bounds = lm_cfg.music_token_range();
-            let mut drafter = if opts.dspark {
-                let light = req.dspark_light;
-                use mmh3_ace::drafter_metal::DrafterMetal;
-                let open = if light { DrafterMetal::open_light } else { DrafterMetal::open };
-                Some(
-                    open(
-                        device.clone(),
-                        &root.join("drafter/model.safetensors"),
-                        &root.join("lm/model.safetensors"),
-                    )
-                    .map_err(|e| e.to_string())?,
-                )
-            } else {
-                None
-            };
-            generate_tokens(&mut lm, drafter.as_mut(), &lm_tok, bounds, &opts)
-                .map_err(|e| e.to_string())?
+        let audio = Mutex::new(WavStream::default());
+        let send = |ev| tx.send(ev).map_err(|_| "client disconnected".to_owned());
+        let flush = |wav: &mut WavStream, finish| -> Result<(), String> {
+            if (req.stream || finish)
+                && let Some(piece) = wav.take(finish)
+            {
+                send(GenEvent::Audio(piece))?;
+            }
+            Ok(())
         };
-        let codes_n = tokens.codes.len();
-        let _ = tx.send(GenEvent::Transcript {
-            plan: tokens.plan.clone(),
-            codes: codes_n,
-        });
-        // DiT render
-        let dit_cfg = DitConfig::parse(&read_json(&root.join("dit/config.json")).unwrap()).unwrap();
-        let dit_tok = load_hf_tokenizer(&root.join("dit/tokenizer/tokenizer.json")).unwrap();
-        let c: &Condition = &tokens.condition;
-        let language = dit_language(&c.language, &c.lyrics);
-        let (prompt_text, lyric_text) = format_condition_texts(
-            &c.caption,
-            &c.lyrics,
-            c.bpm.as_deref(),
-            c.timesignature.as_deref(),
-            c.keyscale.as_deref(),
-            c.duration_seconds,
-            &language,
-        );
-        let mut prompt_ids: Vec<u64> = dit_tok.encode(&prompt_text).iter().map(|&i| i as u64).collect();
-        prompt_ids.truncate(512);
-        let mut lyric_ids: Vec<u64> = dit_tok.encode(&lyric_text).iter().map(|&i| i as u64).collect();
-        lyric_ids.truncate(2048);
-        let latent = {
-            let int8 = root.join("dit/weights_int8.safetensors");
-            let dit_path = if int8.is_file() { int8 } else { root.join("dit/weights.safetensors") };
-            let dit = DitMetal::open(device.clone(), &dit_path, dit_cfg.clone()).map_err(|e| e.to_string())?;
-            let prompt_h = dit.encode_text(0, &prompt_ids).map_err(|e| e.to_string())?;
-            let lyric_h = dit.encode_text(1, &lyric_ids).map_err(|e| e.to_string())?;
-            let dw = WeightFile::open(&dit_path).map_err(|e| e.to_string())?;
-            let silence = dw.f32_tensor("silence_latents").map_err(|e| e.to_string())?;
-            render_windows(&dit, &tokens.codes, &silence, &prompt_h, &lyric_h, req.seed, 16, dit_cfg.sampler.shift as f32)
-                .map_err(|e| e.to_string())?
-        };
-        // Decode
-        let dec_cfg = DecoderConfig::parse(&read_json(&root.join("decoder/config.json")).unwrap()).unwrap();
-        let decoder = SpecDecoderMetal::open(
-            device.clone(),
-            &root.join("decoder/weights.safetensors"),
-            dec_cfg.width,
-            dec_cfg.chunk_frames,
-            dec_cfg.chunk_overlap,
-            dec_cfg.samples_per_latent,
-        )
-        .map_err(|e| e.to_string())?;
-        let wav = decoder.decode(&latent).map_err(|e| e.to_string())?;
-        let _ = tx.send(GenEvent::Audio(wav_bytes(&wav, 48000, 2)));
-        let _ = tx.send(GenEvent::Done { codes: codes_n });
+        let latent = pipeline::run(
+            root,
+            &opts,
+            req.dspark_light,
+            16,
+            |tokens| {
+                let mut wav = audio.lock().unwrap();
+                let codes = tokens.codes.len();
+                send(GenEvent::Transcript {
+                    plan: tokens.plan.clone(),
+                    codes,
+                })?;
+                wav.begin(codes * cfg.samples_per_latent * 4);
+                flush(&mut wav, false)
+            },
+            |pcm| {
+                let mut wav = audio.lock().unwrap();
+                wav.push(pcm);
+                flush(&mut wav, false)
+            },
+        )?;
+        let mut wav = audio.into_inner().unwrap();
+        if wav.expected != Some(wav.written) {
+            return Err("incomplete PCM stream".into());
+        }
+        flush(&mut wav, true)?;
+        send(GenEvent::Done {
+            codes: latent.len() / 128,
+        })?;
         Ok(())
     };
     if let Err(e) = go() {
@@ -617,5 +592,45 @@ fn main() {
             }
             Err(e) => eprintln!("accept error: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_audio_event_contains_pcm_when_length_arrives_first() {
+        let mut stream = WavStream::default();
+        stream.begin(4);
+        assert!(stream.take(false).is_none());
+        stream.push(&[0.0, 1.0]);
+        let mut expected = wav_header(4);
+        expected.extend([0, 0, 255, 127]);
+        assert_eq!(stream.take(false).unwrap(), expected);
+        assert!(stream.take(true).is_none());
+    }
+
+    #[test]
+    fn streaming_preserves_a_single_wav_even_when_pcm_arrives_first() {
+        let mut stream = WavStream::default();
+        stream.push(&[0.0, -1.0]);
+        assert!(stream.take(false).is_none());
+        stream.begin(12);
+        let mut chunks = vec![stream.take(false).unwrap()];
+        stream.push(&[1.0, 0.0, 0.25, -0.5]);
+        chunks.push(stream.take(false).unwrap());
+        if let Some(last) = stream.take(true) {
+            chunks.push(last);
+        }
+        let mut expected = wav_header(12);
+        for sample in [0i16, -32767, 32767, 0, 8192, -16384] {
+            expected.extend(sample.to_le_bytes());
+        }
+        assert_eq!(chunks.concat(), expected);
+        assert_eq!(
+            chunks.iter().map(|c| b64_encode(c)).collect::<String>(),
+            b64_encode(&expected)
+        );
     }
 }

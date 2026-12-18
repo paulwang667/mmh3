@@ -180,6 +180,47 @@ pub fn pick_greedy(
     best as u64
 }
 
+// Candidate lists are tiny (30 in Plan, 100 in Music). Walk the
+// vocabulary once, retaining earlier IDs on ties. The two vocabulary-
+// order sums and every probability division must match truncate_probs.
+fn sample_top(probs: &[f32], k: usize, p: f64, draw: f32) -> u64 {
+    let mut top: Vec<usize> = Vec::with_capacity(k);
+    let mut total = 0.0f32;
+    for (i, &v) in probs.iter().enumerate() {
+        total += v;
+        if top.len() == k && v <= probs[top[k - 1]] {
+            continue;
+        }
+        let at = top.partition_point(|&id| probs[id] >= v);
+        if top.len() == k {
+            top.pop();
+        }
+        top.insert(at, i);
+    }
+    if p < 1.0 {
+        let mut sum = 0.0f32;
+        top.retain(|&id| {
+            let keep = sum < p as f32 * total || sum == 0.0;
+            sum += probs[id];
+            keep
+        });
+    }
+    top.sort_unstable();
+    let kept: f32 = top.iter().map(|&id| probs[id]).sum();
+    let mut acc = 0.0f32;
+    let mut last = 0;
+    for id in top {
+        if probs[id] > 0.0 {
+            last = id;
+            acc += probs[id] / kept;
+            if draw < acc {
+                break;
+            }
+        }
+    }
+    last as u64
+}
+
 /// Full reference sampling draw.
 pub fn pick(
     logits: &[f32],
@@ -192,13 +233,56 @@ pub fn pick(
 ) -> u64 {
     let mut masked = logits.to_vec();
     apply_mask(&mut masked, stage, bounds, stops);
-    apply_window_penalty(&mut masked, history, cfg.penalty, cfg.window);
-    let temp = cfg.temperature.max(1e-5) as f32;
-    for v in masked.iter_mut() {
-        *v /= temp;
+    draw_masked(&mut masked, history, cfg, rng)
+}
+
+/// Metal already projected just this stage's vocabulary. Reuse the CPU
+/// readback for probabilities and mask only the reserved ID ranges.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn pick_projected(
+    scores: &mut [f32],
+    stage: Stage,
+    bounds: (u64, u64, u64, u64),
+    stops: &[u64],
+    history: &[u64],
+    cfg: &Sampling,
+    rng: &mut Rng,
+) -> u64 {
+    let len = scores.len();
+    let clamp = |id: u64| id.min(len as u64) as usize;
+    let first = clamp(bounds.0);
+    let end = clamp(bounds.1.saturating_add(1));
+    let mut hide = |range: std::ops::Range<usize>| {
+        for i in range {
+            if !stops.contains(&(i as u64)) {
+                scores[i] = f32::NEG_INFINITY;
+            }
+        }
+    };
+    match stage {
+        Stage::Plan => hide(first..end),
+        Stage::Abc => hide(clamp(bounds.2)..len),
+        Stage::Music => {
+            hide(0..first);
+            hide(end..len);
+        }
     }
-    softmax_in_place(&mut masked);
-    truncate_probs(&mut masked, cfg.top_k, cfg.top_p);
+    draw_masked(scores, history, cfg, rng)
+}
+
+fn draw_masked(masked: &mut [f32], history: &[u64], cfg: &Sampling, rng: &mut Rng) -> u64 {
+    apply_window_penalty(masked, history, cfg.penalty, cfg.window);
+    let temp = cfg.temperature.max(1e-5) as f32;
+    if temp != 1.0 {
+        for v in masked.iter_mut() {
+            *v /= temp;
+        }
+    }
+    softmax_in_place(masked);
+    if (1..=128).contains(&cfg.top_k) && cfg.top_k < masked.len() && cfg.top_p.is_finite() {
+        return sample_top(masked, cfg.top_k, cfg.top_p, rng.next_f64() as f32);
+    }
+    truncate_probs(masked, cfg.top_k, cfg.top_p);
     let draw = rng.next_f64() as f32;
     let mut acc = 0.0f32;
     for (id, p) in masked.iter().enumerate() {
@@ -291,4 +375,58 @@ impl Generator {
 /// Public mask helper for bins/tests (stops always allowed).
 pub fn apply_mask_pub(logits: &mut [f32], stage: crate::lm::Stage, bounds: (u64, u64, u64, u64)) {
     apply_mask(logits, stage, bounds, &STOP_IDS)
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn projected_draw_preserves_mask_stops_penalty_and_rng() {
+        for stage in [Stage::Plan, Stage::Abc, Stage::Music] {
+            for len in [33, 120, 181] {
+                let bounds = (33, 160, 27, 25);
+                let stops = [25, 29];
+                let mut a = Rng::new(43);
+                let mut b = a.clone();
+                let mut history = Vec::new();
+                for step in 0..96 {
+                    let scores: Vec<_> = (0..len)
+                        .map(|i| ((i * 17 + step) % 37) as f32 * 0.25 - 4.0)
+                        .collect();
+                    let mut cfg = Sampling::defaults(stage);
+                    if step % 3 == 0 { cfg.temperature = 0.87; }
+                    let expected = pick(&scores, stage, bounds, &stops, &history, &cfg, &mut a);
+                    let got = pick_projected(&mut scores.clone(), stage, bounds, &stops, &history, &cfg, &mut b);
+                    assert_eq!(expected, got);
+                    history.push(got);
+                }
+                assert_eq!(a.next_f64(), b.next_f64());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_draw_keeps_reference_order_ties_and_tail() {
+        let mut probs: Vec<_> = (0..4096).map(|i| (i % 53) as f32 * 0.03125).collect();
+        softmax_in_place(&mut probs);
+        for k in [1, 30, 100] {
+            for top_p in [0.0, 0.005, 0.9, 1.0] {
+                let mut expected = probs.clone();
+                truncate_probs(&mut expected, k, top_p);
+                for draw in [0.0, 0.125, 0.5, 0.737, 0.99999994, 1.0] {
+                    let mut sum = 0.0;
+                    let i = expected
+                        .iter()
+                        .position(|&p| {
+                            sum += p;
+                            draw < sum
+                        })
+                        .or_else(|| expected.iter().rposition(|&p| p > 0.0))
+                        .unwrap();
+                    assert_eq!(sample_top(&probs, k, top_p, draw), i as u64);
+                }
+            }
+        }
+    }
 }

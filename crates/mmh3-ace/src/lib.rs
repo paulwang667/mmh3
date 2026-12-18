@@ -21,6 +21,10 @@ pub mod drafter_metal;
 pub mod dit_metal;
 #[cfg(target_os = "macos")]
 pub mod lm_metal;
+#[cfg(target_os = "macos")]
+mod tile_cache;
+#[cfg(target_os = "macos")]
+pub mod pipeline;
 pub mod text;
 pub mod lm_weights;
 pub mod probe;

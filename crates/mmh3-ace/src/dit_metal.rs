@@ -1,8 +1,6 @@
 //! Metal DiT: causal text encoders + bidirectional tower with
 //! refiner reads (layers 18..24), assembled from mmh3-metal ops.
-//! GDN sequence scans loop the single-token kernels (`conv1d_step` +
-//! `expand_qkv` + `delta_step`) position by position — correct, not
-//! yet chunk-optimised.
+//! Window conditioning stays on device across all diffusion steps.
 
 #![cfg(target_os = "macos")]
 
@@ -40,8 +38,7 @@ struct ResidentLayer {
     k_norm: Option<Array>,
     in_ln: Array,
     post_ln: Array,
-    w_gate: DitLin,
-    w_up: DitLin,
+    mlp: GateUp,
     w_down: DitLin,
     refiner: Option<(Array, Array, Array)>, // keys, values, scale[1,hd]
 }
@@ -75,13 +72,87 @@ fn dit_lin(x: &Array, w: &DitLin, bias: Option<&Array>) -> MR<Array> {
     }
 }
 
+impl DitLin {
+    fn int8(&self) -> Option<(&Buffer, &Array, usize)> {
+        match self {
+            Self::ConvRot { buf, scales, outputs } => Some((buf, scales, *outputs)),
+            Self::F32(_) => None,
+        }
+    }
+}
+
+fn dit_pair(x: &Array, left: &DitLin, right: &DitLin) -> MR<(Array, Array)> {
+    match (left.int8(), right.int8()) {
+        (Some(a), Some(b)) => err(x.linear_convrot_pair(a, b)),
+        _ => Ok((dit_lin(x, left, None)?, dit_lin(x, right, None)?)),
+    }
+}
+
+enum GateUp {
+    Separate(DitLin, DitLin),
+    Interleaved { weights: Buffer, scales: Array },
+}
+
+impl GateUp {
+    fn load(w: &WeightFile, device: &Device, prefix: &str, rows: usize, cols: usize) -> MR<Self> {
+        let gate = format!("{prefix}mlp.gate_proj.weight");
+        let up = format!("{prefix}mlp.up_proj.weight");
+        if !w.is_i8(&gate)
+            || !w.is_i8(&up)
+            || !rows.is_multiple_of(16)
+            || !device.supports_tensor_ops()
+        {
+            return Ok(Self::Separate(
+                up_lin(w, device, &gate, rows, cols)?,
+                up_lin(w, device, &up, rows, cols)?,
+            ));
+        }
+        // Match the two adjacent matrix fragments. Interleave the scales
+        // with exactly the same permutation as the checkpoint rows.
+        let mut weights = Vec::with_capacity(2 * rows * cols);
+        let mut scales = Vec::with_capacity(2 * rows);
+        let g = w.i8_slice(&gate)?;
+        let u = w.i8_slice(&up)?;
+        let gs = w.f32_tensor(&format!("{gate}_scale"))?;
+        let us = w.f32_tensor(&format!("{up}_scale"))?;
+        if g.len() != rows * cols || u.len() != rows * cols || gs.len() != rows || us.len() != rows
+        {
+            return Err(format!("{prefix} gate/up dimensions disagree"));
+        }
+        for start in (0..rows).step_by(16) {
+            let end = start + 16;
+            weights.extend_from_slice(&g[start * cols..end * cols]);
+            weights.extend_from_slice(&u[start * cols..end * cols]);
+            scales.extend_from_slice(&gs[start..end]);
+            scales.extend_from_slice(&us[start..end]);
+        }
+        Ok(Self::Interleaved {
+            weights: err(device.buffer_from_bytes(&weights))?,
+            scales: err(Array::from_f32(device, 1, 2 * rows, &scales))?,
+        })
+    }
+
+    fn activate(&self, hidden: &Array, mixed: &Array, gain: &Array) -> MR<(Array, Array)> {
+        match self {
+            Self::Interleaved { weights, scales } => {
+                err(hidden.add_rms_convrot_swiglu(mixed, gain, 1e-6, weights, scales))
+            }
+            Self::Separate(g, u) => {
+                let (residual, input) = err(hidden.add_rms(mixed, gain, 1e-6))?;
+                let (gate, up) = dit_pair(&input, g, u)?;
+                Ok((residual, err(gate.swiglu_with(&up))?))
+            }
+        }
+    }
+}
+
 fn up_lin(w: &WeightFile, device: &Device, name: &str, rows: usize, cols: usize) -> MR<DitLin> {
     if w.is_i8(name) {
-        let bytes = w.i8_bytes(name)?;
+        let bytes = w.i8_slice(name)?;
         if bytes.len() != rows * cols {
             return Err(format!("{name}: {} int8 bytes, expected {rows}x{cols}", bytes.len()));
         }
-        let buf = err(device.buffer_from_bytes(&bytes))?;
+        let buf = err(device.buffer_from_bytes(bytes))?;
         let layer = name.strip_suffix(".weight").unwrap_or(name);
         let scale_data = w.f32_tensor(&format!("{layer}.weight_scale"))?;
         if scale_data.len() != rows {
@@ -177,10 +248,20 @@ fn load_layer(
         q_norm,
         k_norm,
         in_ln: up_folded(w, device, &format!("{lp}input_layernorm.weight"), hidden)?,
-        post_ln: up_folded(w, device, &format!("{lp}post_attention_layernorm.weight"), hidden)?,
-        w_gate: up_lin(w, device, &format!("{lp}mlp.gate_proj.weight"), inter, hidden)?,
-        w_up: up_lin(w, device, &format!("{lp}mlp.up_proj.weight"), inter, hidden)?,
-        w_down: up_lin(w, device, &format!("{lp}mlp.down_proj.weight"), hidden, inter)?,
+        post_ln: up_folded(
+            w,
+            device,
+            &format!("{lp}post_attention_layernorm.weight"),
+            hidden,
+        )?,
+        mlp: GateUp::load(w, device, &lp, inter, hidden)?,
+        w_down: up_lin(
+            w,
+            device,
+            &format!("{lp}mlp.down_proj.weight"),
+            hidden,
+            inter,
+        )?,
         refiner,
     })
 }
@@ -218,25 +299,21 @@ impl ResidentTower {
         normed: &Array,
         len: usize,
         reverse: bool,
-        device: &Device,
-    ) -> MR<(Array, Array)> {
+        query_start: usize,
+    ) -> MR<(Array, Option<Array>)> {
         let d = &self.dims;
-        let channels = d.key_heads * d.key_dim * 3;
-        let _ = channels;
         let w_qkv = layer.w_qkv.as_ref().unwrap();
         let w_z = layer.w_z.as_ref().unwrap();
         let w_a = layer.w_a.as_ref().unwrap();
         let w_b = layer.w_b.as_ref().unwrap();
         let w_out = layer.w_out.as_ref().unwrap();
-        // Batched projections, then one fused whole-sequence scan
-        // kernel (conv + L2norm + delta rule + gated norm in-kernel).
-        let qkv_all = dit_lin(normed, w_qkv, None)?;
-        let z_all = dit_lin(normed, w_z, None)?;
+        // Share the rotated activation between both projections.
+        let (qkv_all, z_all) = dit_pair(normed, w_qkv, w_z)?;
         let a_all = err(normed.linear(w_a))?;
         let b_all = err(normed.linear(w_b))?;
         let prof = std::env::var("ACE_DIT_PROFILE").is_ok();
         let t_scan = std::time::Instant::now();
-        let (gated_all, q_all) = err(qkv_all.gdn_scan_fused(
+        let (gated_all, queries) = err(qkv_all.gdn_scan_suffix(
             &a_all,
             &b_all,
             &z_all,
@@ -250,12 +327,28 @@ impl ResidentTower {
             d.key_heads,
             len,
             reverse,
+            query_start,
         ))?;
         if prof {
             eprintln!("[dit-profile] gdn fused scan ({len} rows): {:.3}s", t_scan.elapsed().as_secs_f32());
         }
         let mixed_all = dit_lin(&gated_all, w_out, None)?;
-        Ok((mixed_all, q_all))
+        Ok((mixed_all, queries))
+    }
+
+    // RoPE frequencies and positions are invariant across layers and
+    // diffusion steps. Keep one table for the entire window.
+    fn angles(&self, device: &Device, len: usize) -> MR<Array> {
+        let rot_dim = self.dims.head_dim / 4;
+        let half = rot_dim / 2;
+        let mut angles = vec![0.0; len * half];
+        for i in 0..half {
+            let freq = 1e7f32.powf(-2.0 * i as f32 / rot_dim as f32);
+            for pos in 0..len {
+                angles[pos * half + i] = pos as f32 * freq;
+            }
+        }
+        err(Array::from_f32(device, len, half, &angles))
     }
 
     fn attn_sequence(
@@ -263,33 +356,41 @@ impl ResidentTower {
         layer: &ResidentLayer,
         normed: &Array,
         len: usize,
-        device: &Device,
+        angles: &Array,
         causal: bool,
     ) -> MR<(Array, Array)> {
         let d = &self.dims;
-        let q_raw = dit_lin(normed, layer.w_q.as_ref().unwrap(), None)?;
-        let k_raw = dit_lin(normed, layer.w_k.as_ref().unwrap(), None)?;
-        let v_raw = dit_lin(normed, layer.w_v.as_ref().unwrap(), None)?;
-        let (q_split, gate) = err(q_raw.deinterleave_qg(d.heads, d.head_dim))?;
-        let q_reshaped = err(q_split.reshape(len * d.heads, d.head_dim))?;
-        let q_normed = err(q_reshaped.norm(layer.q_norm.as_ref().unwrap(), 1e-6, false))?;
-        let q_flat = err(q_normed.reshape(len, d.heads * d.head_dim))?;
-        let rot_dim = d.head_dim / 4;
-        let mut angles = vec![0.0f32; len * (rot_dim / 2)];
-        for pos in 0..len {
-            for i in 0..rot_dim / 2 {
-                let freq = 1e7f32.powf(-2.0 * i as f32 / rot_dim as f32);
-                angles[pos * (rot_dim / 2) + i] = pos as f32 * freq;
+        let q = layer.w_q.as_ref().unwrap();
+        let k = layer.w_k.as_ref().unwrap();
+        let v = layer.w_v.as_ref().unwrap();
+        let [q_raw, k_raw, v_raw] = match (q.int8(), k.int8(), v.int8()) {
+            (Some(q), Some(k), Some(v)) => err(normed.linear_convrot_group([q, k, v]))?,
+            _ => {
+                let (key, value) = dit_pair(normed, k, v)?;
+                [dit_lin(normed, q, None)?, key, value]
             }
-        }
-        let angles_t = err(Array::from_f32(device, len, rot_dim / 2, &angles))?;
-        let q = err(q_flat.rope(d.heads, &angles_t))?;
-        let k_reshaped = err(k_raw.reshape(len * d.kv_heads, d.head_dim))?;
-        let k_normed = err(k_reshaped.norm(layer.k_norm.as_ref().unwrap(), 1e-6, false))?;
-        let k_flat = err(k_normed.reshape(len, d.kv_heads * d.head_dim))?;
-        let k = err(k_flat.rope(d.kv_heads, &angles_t))?;
+        };
+        let (q, k, gate_sig) = if d.head_dim == 256 {
+            err(q_raw.decode_qk_256(
+                &k_raw,
+                layer.q_norm.as_ref().unwrap(),
+                layer.k_norm.as_ref().unwrap(),
+                angles,
+            ))?
+        } else {
+            let rotate = |x: &Array, gain: &Array, heads| {
+                let rows = err(x.reshape(len * heads, d.head_dim))?;
+                let norm = err(rows.norm(gain, 1e-6, false))?;
+                err(err(norm.reshape(len, heads * d.head_dim))?.rope(heads, angles))
+            };
+            let (q_split, gate) = err(q_raw.deinterleave_qg(d.heads, d.head_dim))?;
+            (
+                rotate(&q_split, layer.q_norm.as_ref().unwrap(), d.heads)?,
+                rotate(&k_raw, layer.k_norm.as_ref().unwrap(), d.kv_heads)?,
+                err(gate.sigmoid())?,
+            )
+        };
         let attn = err(q.attention(&k, &v_raw, d.heads, d.kv_heads, causal))?;
-        let gate_sig = err(gate.sigmoid())?;
         let gated = err(attn.mul(&gate_sig))?;
         let mixed = dit_lin(&gated, layer.w_o.as_ref().unwrap(), None)?;
         Ok((mixed, q))
@@ -302,42 +403,42 @@ impl ResidentTower {
         len: usize,
         bidirectional: bool,
         audio_start: Option<usize>,
+        angles: &Array,
     ) -> MR<Array> {
         let d = &self.dims;
+        if audio_start.is_some_and(|start| start > len) {
+            return Err("DiT audio suffix starts past the sequence".into());
+        }
+        let _encoder = device.reuse_compute_encoder();
         let mut hidden = err(seq.reshape(len, d.hidden))?;
+        let first = self.layers.first().map_or(&self.final_norm, |l| &l.in_ln);
+        let mut normed = err(hidden.norm(first, 1e-6, false))?;
         for (idx, layer) in self.layers.iter().enumerate() {
-            let normed = err(hidden.norm(&layer.in_ln, 1e-6, false))?;
+            // Only refiner layers consume a second copy of the query.
+            // Keep the full sequence in the recurrence and attention.
+            let start = audio_start.filter(|_| layer.refiner.is_some()).unwrap_or(len);
             let (mut mixed, query) = if layer.linear {
                 let reverse = bidirectional && idx % 2 == 1;
-                self.gdn_sequence(layer, &normed, len, reverse, device)?
+                self.gdn_sequence(layer, &normed, len, reverse, start)?
             } else {
-                self.attn_sequence(layer, &normed, len, device, !bidirectional)?
+                let (mixed, q) = self.attn_sequence(layer, &normed, len, angles, !bidirectional)?;
+                let audio = (start < len)
+                    .then(|| err(q.slice(start, len - start, 0, d.heads * d.head_dim)))
+                    .transpose()?;
+                (mixed, audio)
             };
-            if let (Some(start), Some((keys, values, scale))) = (audio_start, &layer.refiner) {
-                let (q_heads, q_dim) = if layer.linear {
-                    (d.key_heads, d.key_dim)
-                } else {
-                    (d.heads, d.head_dim)
-                };
-                let q_audio = err(query.slice(start, len - start, 0, q_heads * q_dim))?;
+            if let (Some(q_audio), Some((keys, values, scale))) = (query, &layer.refiner) {
+                let q_heads = if layer.linear { d.key_heads } else { d.heads };
                 let update = err(q_audio.attention(keys, values, q_heads, q_heads, false))?;
-                let update_scaled = err(update.mul(scale))?;
-                let zeros = err(Array::zeros(device, start, q_heads * q_dim))?;
-                let full = err(Array::concat(&[zeros, update_scaled], false))?;
-                // full has heads*q_dim cols; mixed rows are hidden wide
-                // (equal for both tower kinds in this checkpoint).
-                mixed = err(mixed.add(&full))?;
+                mixed = err(mixed.add_scaled_suffix(&update, scale))?;
             }
-            hidden = err(hidden.add(&mixed))?;
-            let normed2 = err(hidden.norm(&layer.post_ln, 1e-6, false))?;
-            let gate = dit_lin(&normed2, &layer.w_gate, None)?;
-            let up = dit_lin(&normed2, &layer.w_up, None)?;
-            let both = err(Array::concat(&[gate, up], true))?;
-            let act = err(both.swiglu())?;
+            let (residual, act) = layer.mlp.activate(&hidden, &mixed, &layer.post_ln)?;
             let mlp_out = dit_lin(&act, &layer.w_down, None)?;
-            hidden = err(hidden.add(&mlp_out))?;
+            // Fold the next layer's input RMS into this residual write.
+            let gain = self.layers.get(idx + 1).map_or(&self.final_norm, |l| &l.in_ln);
+            (hidden, normed) = err(residual.add_rms(&mlp_out, gain, 1e-6))?;
         }
-        err(hidden.norm(&self.final_norm, 1e-6, false))
+        Ok(normed)
     }
 }
 
@@ -363,16 +464,28 @@ struct CondWeights {
     proj_out_b: Array,
     flow_w: DitLin,
     flow_b: Array,
+    time_in: Vec<f32>,
+    time_bias: Vec<f32>,
+    time_out: Vec<f32>,
+    time_out_bias: Vec<f32>,
+}
+
+pub(crate) struct WindowCondition {
+    source: Array,
+    mask: Array,
+    position: Array,
+    music: Array,
+    prefix: Array,
+    angles: Array,
 }
 
 pub struct DitMetal {
     device: Device,
     cfg: DitConfig,
-    w: WeightFile,
-    prompt_tower: ResidentTower,
-    lyric_tower: ResidentTower,
+    text: Option<(WeightFile, ResidentTower, ResidentTower)>,
     tower: ResidentTower,
     cond: CondWeights,
+    timesteps: std::sync::Mutex<std::collections::HashMap<u32, Array>>,
 }
 
 impl DitMetal {
@@ -458,16 +571,23 @@ impl DitMetal {
             proj_out_b: up_vec(&w, &device, "model.proj_out.bias")?,
             flow_w: up_lin(&w, &device, "model.flow_head.weight", 128, hidden)?,
             flow_b: up_vec(&w, &device, "model.flow_head.bias")?,
+            time_in: w.f32_tensor("model.t_embed.mlp.0.weight")?,
+            time_bias: w.f32_tensor("model.t_embed.mlp.0.bias")?,
+            time_out: w.f32_tensor("model.t_embed.mlp.2.weight")?,
+            time_out_bias: w.f32_tensor("model.t_embed.mlp.2.bias")?,
         };
         Ok(Self {
             device,
             cfg,
-            w,
-            prompt_tower,
-            lyric_tower,
+            text: Some((w, prompt_tower, lyric_tower)),
             tower,
             cond,
+            timesteps: Default::default(),
         })
+    }
+
+    pub(crate) fn release_text_towers(&mut self) {
+        self.text.take();
     }
 
     pub fn encode_text(
@@ -475,20 +595,22 @@ impl DitMetal {
         which: u8, // 0=prompt, 1=lyric
         token_ids: &[u64],
     ) -> MR<Vec<f32>> {
+        let (w, prompt_tower, lyric_tower) = self.text.as_ref().ok_or("text towers released")?;
         let dims = TowerDims::text(&self.cfg);
         let prefix = if which == 0 { "prompt_encoder." } else { "lyrics_encoder." };
         let table = format!("{prefix}embed_tokens.weight");
         let mut host = Vec::with_capacity(token_ids.len() * dims.hidden);
         for &id in token_ids {
-            host.extend(self.w.bf16_row(&table, id as usize, dims.hidden)?);
+            host.extend(w.bf16_row(&table, id as usize, dims.hidden)?);
         }
         let seq = err(Array::from_f32(&self.device, token_ids.len(), dims.hidden, &host))?;
         let tower = if which == 0 {
-            &self.prompt_tower
+            prompt_tower
         } else {
-            &self.lyric_tower
+            lyric_tower
         };
-        let out = tower.forward(&self.device, &seq, token_ids.len(), false, None)?;
+        let angles = tower.angles(&self.device, token_ids.len())?;
+        let out = tower.forward(&self.device, &seq, token_ids.len(), false, None, &angles)?;
         err(out.to_f32())
     }
 
@@ -507,15 +629,24 @@ impl DitMetal {
         prompt: &[f32],
         lyric: &[f32],
     ) -> MR<Vec<f32>> {
-        let w = &self.w;
+        let window = self.prepare_window(source, chunk_mask, music_codes, prompt, lyric)?;
+        self.predict(&window, value, time)
+    }
+
+    pub(crate) fn prepare_window(
+        &self,
+        source: &[f32],
+        chunk_mask: &[u64],
+        music_codes: &[u64],
+        prompt: &[f32],
+        lyric: &[f32],
+    ) -> MR<WindowCondition> {
         let cond = &self.cond;
         let hidden = self.cfg.tower_hidden_size;
         let frames = music_codes.len();
         let prompt_len = prompt.len() / self.cfg.text_hidden_size;
         let lyric_len = lyric.len() / self.cfg.text_hidden_size;
 
-        let value_t = err(Array::from_f32(&self.device, frames, 128, value))?;
-        let target_emb = Self::lin(&value_t, &cond.target_w, &cond.target_b)?;
         let source_t = err(Array::from_f32(&self.device, frames, 128, source))?;
         let src_emb = Self::lin(&source_t, &cond.src_w, &cond.src_b)?;
 
@@ -536,44 +667,87 @@ impl DitMetal {
         }
         let mask_t = err(Array::from_f32(&self.device, frames, hidden, &mask_host))?;
         let time_emb_t = err(Array::from_f32(&self.device, frames, hidden, &time_host))?;
-        let audio4 = err(Array::concat(&[target_emb, src_emb, mask_t, time_emb_t], true))?;
-        let mut audio_h = dit_lin(&audio4, &cond.proj_in_w, Some(&cond.proj_in_b))?;
-
         // Music token embedding (GPU gather) + projection.
         let code_idx: Vec<u32> = music_codes.iter().map(|&c| c as u32).collect();
         let music_t = err(cond.music_embed.gather_rows(&code_idx))?;
         let music_h = err(music_t.linear(&cond.music_proj_w))?;
-        audio_h = err(audio_h.add(&music_h))?;
 
         let prompt_t = err(Array::from_f32(&self.device, prompt_len, self.cfg.text_hidden_size, prompt))?;
         let prompt_h = dit_lin(&prompt_t, &cond.prompt_w, Some(&cond.prompt_b))?;
         let lyric_t = err(Array::from_f32(&self.device, lyric_len, self.cfg.text_hidden_size, lyric))?;
         let lyric_h = dit_lin(&lyric_t, &cond.lyric_w, Some(&cond.lyric_b))?;
-        // t_embed on host (tiny).
+        let total = prompt_len + lyric_len + 2 + frames;
+        Ok(WindowCondition {
+            angles: self.tower.angles(&self.device, total)?,
+            source: src_emb,
+            mask: mask_t,
+            position: time_emb_t,
+            music: music_h,
+            prefix: err(Array::concat(&[prompt_h, lyric_h, cond.vocal.clone()], false))?,
+        })
+    }
+
+    // The schedule repeats across windows. Cache only exact timestep bits
+    // for this model, with a fixed bound even for custom schedules.
+    fn time_embedding(&self, time: f32) -> MR<Array> {
+        let key = time.to_bits();
+        let cache = || self.timesteps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = cache().get(&key) {
+            return Ok(t.clone());
+        }
+        let cond = &self.cond;
         let t_freq = timestep_embedding(time, 256);
-        let t0 = matvec(&w.f32_tensor("model.t_embed.mlp.0.weight")?, &t_freq);
-        let t_b0 = w.f32_tensor("model.t_embed.mlp.0.bias")?;
+        let t0 = matvec(&cond.time_in, &t_freq);
         let t_act: Vec<f32> = t0
             .iter()
-            .zip(&t_b0)
+            .zip(&cond.time_bias)
             .map(|(v, b)| crate::cpu_ops::silu(v + b))
             .collect();
-        let mut t_h = matvec(&w.f32_tensor("model.t_embed.mlp.2.weight")?, &t_act);
-        let t_b2 = w.f32_tensor("model.t_embed.mlp.2.bias")?;
-        for (v, b) in t_h.iter_mut().zip(&t_b2) {
+        let mut t_h = matvec(&cond.time_out, &t_act);
+        for (v, b) in t_h.iter_mut().zip(&cond.time_out_bias) {
             *v += b;
         }
-        let time_t = err(Array::from_f32(&self.device, 1, hidden, &t_h))?;
+        let t = err(Array::from_f32(&self.device, 1, self.cfg.tower_hidden_size, &t_h))?;
+        let mut entries = cache();
+        if entries.len() < 64 {
+            entries.insert(key, t.clone());
+        }
+        Ok(t)
+    }
 
-        let audio_start = prompt_len + lyric_len + 2;
-        let packed = err(Array::concat(
-            &[prompt_h, lyric_h, cond.vocal.clone(), time_t, audio_h],
-            false,
+    pub(crate) fn predict(
+        &self,
+        window: &WindowCondition,
+        value: &[f32],
+        time: f32,
+    ) -> MR<Vec<f32>> {
+        let cond = &self.cond;
+        let hidden = self.cfg.tower_hidden_size;
+        let frames = window.music.shape()[0];
+        let value_t = err(Array::from_f32(&self.device, frames, 128, value))?;
+        let target_emb = Self::lin(&value_t, &cond.target_w, &cond.target_b)?;
+        let audio4 = err(Array::concat(
+            &[
+                target_emb,
+                window.source.clone(),
+                window.mask.clone(),
+                window.position.clone(),
+            ],
+            true,
         ))?;
+        let input = dit_lin(&audio4, &cond.proj_in_w, Some(&cond.proj_in_b))?;
+        let time_t = self.time_embedding(time)?;
+        let audio_start = window.prefix.shape()[0] + 1;
+        let packed = err(input.dit_pack(&window.prefix, &time_t, &window.music))?;
         let total = audio_start + frames;
-        let out = self
-            .tower
-            .forward(&self.device, &packed, total, true, Some(audio_start))?;
+        let out = self.tower.forward(
+            &self.device,
+            &packed,
+            total,
+            true,
+            Some(audio_start),
+            &window.angles,
+        )?;
         let audio_rows = err(out.slice(audio_start, frames, 0, hidden))?;
         let depatch = dit_lin(&audio_rows, &cond.proj_out_t, Some(&cond.proj_out_b))?;
         let flow = dit_lin(&depatch, &cond.flow_w, Some(&cond.flow_b))?;

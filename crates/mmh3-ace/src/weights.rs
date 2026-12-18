@@ -34,6 +34,10 @@ impl WeightFile {
 
     /// Raw bytes of an I8 tensor (row-major).
     pub fn i8_bytes(&self, name: &str) -> Result<Vec<u8>, String> {
+        Ok(self.i8_slice(name)?.to_vec())
+    }
+
+    pub(crate) fn i8_slice(&self, name: &str) -> Result<&[u8], String> {
         let tensor = self
             .file
             .get(name)
@@ -41,7 +45,7 @@ impl WeightFile {
         if tensor.dtype != DType::I8 {
             return Err(format!("tensor {name}: expected I8, got {}", tensor.dtype));
         }
-        Ok(self.file.data(tensor).to_vec())
+        Ok(self.file.data(tensor))
     }
 
     pub fn f32_tensor(&self, name: &str) -> Result<Vec<f32>, String> {

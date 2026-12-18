@@ -635,6 +635,23 @@ pub fn flow_sample(
     steps: usize,
     shift: f32,
 ) -> Vec<f32> {
+    try_flow_sample(
+        sampler,
+        &mut |a, b, t| Ok(predict(a, b, t)),
+        noise,
+        steps,
+        shift,
+    )
+    .expect("infallible predictor")
+}
+
+pub(crate) fn try_flow_sample(
+    sampler: &str,
+    predict: &mut dyn FnMut(&[f32], &[f32], f32) -> Result<Vec<f32>, String>,
+    noise: &[f32],
+    steps: usize,
+    shift: f32,
+) -> Result<Vec<f32>, String> {
     let n = noise.len();
     let mut x0 = vec![0.0f32; n];
     let mut eps = noise.to_vec();
@@ -643,7 +660,7 @@ pub fn flow_sample(
             let times = euler_times(steps, shift);
             for w in times.windows(2) {
                 let t = w[0];
-                let velocity = predict(&x0, &eps, t);
+                let velocity = predict(&x0, &eps, t)?;
                 let state: Vec<f32> = (0..n).map(|i| (1.0 - t) * x0[i] + t * eps[i]).collect();
                 x0 = state.iter().zip(&velocity).map(|(s, v)| s - t * v).collect();
                 eps = state
@@ -652,7 +669,7 @@ pub fn flow_sample(
                     .map(|(s, v)| s + (1.0 - t) * v)
                     .collect();
             }
-            x0
+            Ok(x0)
         }
         "ab3" => {
             let times = euler_times(steps - 1, shift);
@@ -662,7 +679,7 @@ pub fn flow_sample(
                 let step = t - pair[1];
                 let state: Vec<f32> =
                     (0..n).map(|i| (1.0 - t) * x0[i] + t * eps[i]).collect();
-                let velocity = predict(&x0, &eps, t);
+                let velocity = predict(&x0, &eps, t)?;
                 history.insert(0, (t, velocity));
                 history.truncate(3);
                 let increment: Vec<f32> = if index == 0 {
@@ -672,7 +689,7 @@ pub fn flow_sample(
                         .zip(&history[0].1)
                         .map(|(s, v)| s + (1.0 - t) * v)
                         .collect();
-                    predict(&half_x0, &half_eps, t - step / 2.0)
+                    predict(&half_x0, &half_eps, t - step / 2.0)?
                 } else {
                     let nodes: Vec<f64> = history.iter().map(|(tt, _)| *tt as f64).collect();
                     let weights = ab_weights(&nodes, t as f64, (t - step) as f64);
@@ -691,7 +708,7 @@ pub fn flow_sample(
                     .map(|(s, v)| s + (1.0 - t) * v)
                     .collect();
             }
-            x0
+            Ok(x0)
         }
         other => panic!("unknown sampler {other}"),
     }

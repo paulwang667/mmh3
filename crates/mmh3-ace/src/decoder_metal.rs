@@ -7,8 +7,10 @@
 
 use crate::decoder_cpu::istft_channel_flat;
 use crate::weights::WeightFile;
-use mmh3_metal::ops::Array;
 use mmh3_metal::Device;
+use mmh3_metal::ops::Array;
+use mmh3_metal::spectral::{SpectralUpsample, SpectralWeight};
+use std::ops::Range;
 
 type MR<T> = Result<T, String>;
 
@@ -16,17 +18,12 @@ fn err<T>(r: mmh3_metal::Result<T>) -> MR<T> {
     r.map_err(|e| e.to_string())
 }
 
-// NOTE: 3x3 convs use the im2col path (MPS GEMM), whose summation
-// order differs from the CPU reference; the per-slice sync in
-// conv2d_im2col keeps it deterministic and matching (cos vs CPU
-// reference > 0.99999 at 128-frame chunks).
-
 struct BlockWeights {
     alpha: Array,
     inv_beta: Array,
-    conv1_w: Array,
+    conv1_w: SpectralWeight,
     conv1_b: Array,
-    trans_w: Array,
+    trans_w: SpectralUpsample,
     trans_b: Array,
     proj_w: Option<Array>,
     proj_b: Option<Array>,
@@ -35,7 +32,10 @@ struct BlockWeights {
 fn up(w: &WeightFile, device: &Device, name: &str, rows: usize, cols: usize) -> MR<Array> {
     let data = w.f32_tensor(name)?;
     if data.len() != rows * cols {
-        return Err(format!("{name}: {} elements, expected {rows}x{cols}", data.len()));
+        return Err(format!(
+            "{name}: {} elements, expected {rows}x{cols}",
+            data.len()
+        ));
     }
     err(Array::from_f32(device, rows, cols, &data))
 }
@@ -54,37 +54,28 @@ fn load_block(
     cout: usize,
     stride: (usize, usize),
 ) -> MR<BlockWeights> {
-    let kt = (2 * stride.0).max(3);
-    let kf = (2 * stride.1).max(3);
     let has_proj = w.has(&format!("{prefix}projection.weight"));
+    let trans_w = err(SpectralUpsample::new(
+        device,
+        &w.f32_tensor(&format!("{prefix}transposed_conv.weight"))?,
+        cout,
+        stride,
+    ))?;
     Ok(BlockWeights {
         alpha: up_vec(w, device, &format!("{prefix}act.alpha"))?,
         inv_beta: up_vec(w, device, &format!("{prefix}act.inverse_beta"))?,
-        conv1_w: up(w, device, &format!("{prefix}conv1.weight"), cout, 9 * cin)?,
+        conv1_w: SpectralWeight::new(up(w, device, &format!("{prefix}conv1.weight"), cout, 9 * cin)?),
         conv1_b: up_vec(w, device, &format!("{prefix}conv1.bias"))?,
-        trans_w: {
-            // Flip kernel taps so the transposed conv runs as a
-            // regular conv on the zero-upsampled input (im2col path).
-            let raw = w.f32_tensor(&format!("{prefix}transposed_conv.weight"))?;
-            if raw.len() != cout * kt * kf * cout {
-                return Err(format!("{prefix}transposed_conv.weight: bad size"));
-            }
-            let mut flipped = vec![0.0f32; raw.len()];
-            for o in 0..cout {
-                for dy in 0..kt {
-                    for dx in 0..kf {
-                        for ic in 0..cout {
-                            flipped[((o * kt + (kt - 1 - dy)) * kf + (kf - 1 - dx)) * cout + ic] =
-                                raw[((o * kt + dy) * kf + dx) * cout + ic];
-                        }
-                    }
-                }
-            }
-            err(Array::from_f32(device, cout, kt * kf * cout, &flipped))?
-        },
+        trans_w,
         trans_b: up_vec(w, device, &format!("{prefix}transposed_conv.bias"))?,
         proj_w: if has_proj {
-            Some(up(w, device, &format!("{prefix}projection.weight"), cout, cin)?)
+            Some(up(
+                w,
+                device,
+                &format!("{prefix}projection.weight"),
+                cout,
+                cin,
+            )?)
         } else {
             None
         },
@@ -136,6 +127,9 @@ impl SpecDecoderMetal {
         overlap: usize,
         samples_per_latent: usize,
     ) -> MR<Self> {
+        if chunk == 0 || overlap >= chunk || samples_per_latent == 0 {
+            return Err("invalid decoder chunk, overlap or sample count".into());
+        }
         let w = WeightFile::open(weights_path)?;
         let bn_out = 64 * c0;
         let pre_split = load_block(&w, &device, "pre_split_block.", 8 * c0, 16 * c0, (1, 1))?;
@@ -179,7 +173,15 @@ impl SpecDecoderMetal {
 
     /// 1x1 conv over a [C][T] activation via the plane conv kernel
     /// (viewed as [C][T][1]).
-    fn conv1x1(&self, x: &Array, cin: usize, t: usize, cout: usize, wgt: &Array, bias: &Array) -> MR<Array> {
+    fn conv1x1(
+        &self,
+        x: &Array,
+        cin: usize,
+        t: usize,
+        cout: usize,
+        wgt: &Array,
+        bias: &Array,
+    ) -> MR<Array> {
         let plane = err(x.reshape(cin * t, 1))?;
         let y = err(plane.conv2d_im2col(wgt, bias, cin, t, 1, cout, 1, 1, 0, 0))?;
         err(y.reshape(cout, t))
@@ -189,59 +191,35 @@ impl SpecDecoderMetal {
         &self,
         bw: &BlockWeights,
         x: &Array,
-        cin: usize,
-        h: usize,
-        freq: usize,
-        cout: usize,
         stride: (usize, usize),
+        time: Range<usize>,
+        project: bool,
     ) -> MR<Array> {
-        // Shortcut: 1x1 projection (when present) + nearest upsample.
-        let mut shortcut = match (&bw.proj_w, &bw.proj_b) {
-            (Some(pw), Some(pb)) => err(x.conv2d_im2col(pw, pb, cin, h, freq, cout, 1, 1, 0, 0))?,
-            _ => {
-                if cin != cout || stride != (1, 1) {
-                    return Err("decoder_block missing projection weight".into());
-                }
-                err(x.reshape(cin * h, freq))?
-            }
+        let projection = match (&bw.proj_w, &bw.proj_b) {
+            (Some(w), Some(b)) => Some((err(x.linear(w))?, b)),
+            (None, None) if stride == (1, 1) && !project => None,
+            _ => return Err("decoder_block missing projection weight".into()),
         };
-        if stride != (1, 1) {
-            shortcut = err(shortcut.upsample_nearest(cout, h, freq, stride.0, stride.1))?;
+        let inner = time.start.saturating_sub(1)..(time.end + 1).min(x.shape()[0] / bw.alpha.len());
+        let activated =
+            err(x.spectral_conv_snake(&bw.alpha, &bw.inv_beta, &bw.conv1_w, &bw.conv1_b, inner))?;
+        if let Some((skip, bias)) = projection {
+            err(activated.spectral_upsample_projected(
+                bw.alpha.len(),
+                &bw.trans_w,
+                &bw.trans_b,
+                (&skip, bias),
+                time,
+                project.then_some((&self.out_w, &self.out_b)),
+            ))
+        } else {
+            err(activated.spectral_upsample(bw.alpha.len(), &bw.trans_w, &bw.trans_b, x, time))
         }
-        let a = err(x.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
-        let y = err(a.conv2d_im2col(&bw.conv1_w, &bw.conv1_b, cin, h, freq, cout, 3, 3, 1, 1))?;
-        let y2 = err(y.snake_beta(&bw.alpha, &bw.inv_beta, 0))?;
-        let kt = (2 * stride.0).max(3);
-        let kf = (2 * stride.1).max(3);
-        let pt = (kt - stride.0) / 2;
-        let pf = (kf - stride.1) / 2;
-        let out = err(y2.conv_transpose2d_im2col(
-            &bw.trans_w,
-            &bw.trans_b,
-            cout,
-            h,
-            freq,
-            cout,
-            kt,
-            kf,
-            stride.0,
-            stride.1,
-            pt,
-            pf,
-        ))?;
-        if out.shape() != shortcut.shape() {
-            return Err(format!(
-                "decoder_block output {:?} != shortcut {:?}",
-                out.shape(),
-                shortcut.shape()
-            ));
-        }
-        err(out.add(&shortcut))
     }
 
-    fn branch(&self, z: &Array, t_latent: usize) -> MR<Array> {
+    fn branch(&self, z: &Array, t_latent: usize, keep: Range<usize>) -> MR<Array> {
         let c0 = self.c0;
-        let mut cur = err(z.reshape(8 * c0 * t_latent, 8))?;
+        let mut cur = z.clone();
         let mut h = t_latent;
         let mut freq = 8usize;
         let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
@@ -249,9 +227,17 @@ impl SpecDecoderMetal {
             let cin = im * c0;
             let cout = om * c0;
             let t_stage = std::time::Instant::now();
-            cur = self.decoder_block(bw, &cur, cin, h, freq, cout, *st)?;
+            // After the two time upsamplers each remaining block expands
+            // the time dependency by two rows (3x3 and transposed 3xK).
+            let halo = 2 * (self.stream.len() - 1 - si);
+            let time = if si < 2 {
+                0..h
+            } else {
+                keep.start.saturating_sub(halo)..(keep.end + halo).min(h)
+            };
+            cur = self.decoder_block(bw, &cur, *st, time, si + 1 == self.stream.len())?;
             if prof {
-                let _ = self.device.synchronize();
+                err(self.device.synchronize())?;
                 eprintln!(
                     "[dec-profile] stage{si} cin={cin} h={h} f={freq} cout={cout}: {:.3}s",
                     t_stage.elapsed().as_secs_f32()
@@ -260,10 +246,11 @@ impl SpecDecoderMetal {
             h *= st.0;
             freq *= st.1;
         }
-        err(cur.conv2d(&self.out_w, &self.out_b, c0, h, freq, 2, 7, 7, 3, 3))
+        Ok(cur)
     }
 
-    fn network(&self, latent: &[f32]) -> MR<(Vec<f32>, Vec<f32>, usize)> {
+    fn network(&self, latent: &[f32], keep: Range<usize>) -> MR<(Vec<f32>, Vec<f32>, usize)> {
+        let _encoder = self.device.reuse_compute_encoder();
         let frames = latent.len() / 128;
         let c0 = self.c0;
         let mut z_host = vec![0.0f32; 128 * frames];
@@ -273,81 +260,192 @@ impl SpecDecoderMetal {
             }
         }
         let z0 = err(Array::from_f32(&self.device, 128, frames, &z_host))?;
-        let shortcut = self.conv1x1(&z0, 128, frames, 64 * c0, &self.bn_short_w, &self.bn_short_b)?;
+        let shortcut = self.conv1x1(
+            &z0,
+            128,
+            frames,
+            64 * c0,
+            &self.bn_short_w,
+            &self.bn_short_b,
+        )?;
         let z1 = err(z0.snake_beta(&self.bn_act.0, &self.bn_act.1, 1))?;
-        let z2 = self.conv1x1(&z1, 128, frames, 64 * c0, &self.bn_conv1_w, &self.bn_conv1_b)?;
+        let z2 = self.conv1x1(
+            &z1,
+            128,
+            frames,
+            64 * c0,
+            &self.bn_conv1_w,
+            &self.bn_conv1_b,
+        )?;
         let z3 = err(z2.snake_beta(&self.bn_act2.0, &self.bn_act2.1, 1))?;
-        let z4 = self.conv1x1(&z3, 64 * c0, frames, 64 * c0, &self.bn_conv2_w, &self.bn_conv2_b)?;
+        let z4 = self.conv1x1(
+            &z3,
+            64 * c0,
+            frames,
+            64 * c0,
+            &self.bn_conv2_w,
+            &self.bn_conv2_b,
+        )?;
         let z5 = err(z4.add(&shortcut))?;
         let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
         let t_bn = std::time::Instant::now();
-        let _ = self.device.synchronize();
-        let t3 = err(z5.split_freq(8 * c0, frames))?;
-        let z = self.decoder_block(&self.pre_split, &t3, 8 * c0, frames, 8, 16 * c0, (1, 1))?;
-        let half_rows = 8 * c0 * frames;
-        let left = err(z.slice(0, half_rows, 0, 8))?;
-        let right = err(z.slice(half_rows, half_rows, 0, 8))?;
+        err(self.device.synchronize())?;
+        let split = err(z5.split_freq(8 * c0, frames))?;
+        let planes = err(split.reshape(8 * c0, frames * 8))?;
+        let t3 = err(planes.transpose())?;
+        let z = self.decoder_block(&self.pre_split, &t3, (1, 1), 0..frames, false)?;
+        let left = err(z.slice(0, frames * 8, 0, 8 * c0))?;
+        let right = err(z.slice(0, frames * 8, 8 * c0, 8 * c0))?;
         if prof {
-            eprintln!("[dec-profile] bottleneck+pre_split: {:.2}s", t_bn.elapsed().as_secs_f32());
+            eprintln!(
+                "[dec-profile] bottleneck+pre_split: {:.2}s",
+                t_bn.elapsed().as_secs_f32()
+            );
         }
         let t_br = std::time::Instant::now();
-        let ls = err(self.branch(&left, frames)?.to_f32())?;
+        let ls = err(self.branch(&left, frames, keep.clone())?.to_f32())?;
         if prof {
-            eprintln!("[dec-profile] branch_left(+sync): {:.2}s", t_br.elapsed().as_secs_f32());
+            eprintln!(
+                "[dec-profile] branch_left(+sync): {:.2}s",
+                t_br.elapsed().as_secs_f32()
+            );
         }
         let t_br2 = std::time::Instant::now();
-        let rs = err(self.branch(&right, frames)?.to_f32())?;
+        let rs = err(self.branch(&right, frames, keep)?.to_f32())?;
         if prof {
-            eprintln!("[dec-profile] branch_right(+sync): {:.2}s", t_br2.elapsed().as_secs_f32());
+            eprintln!(
+                "[dec-profile] branch_right(+sync): {:.2}s",
+                t_br2.elapsed().as_secs_f32()
+            );
         }
         let t_out = ls.len() / (2 * 2048);
         Ok((ls, rs, t_out))
     }
 
-    fn decode_chunk(&self, latent: &[f32]) -> MR<Vec<f32>> {
-        let frames = latent.len() / 128;
-        let (ls, rs, t_out) = self.network(latent)?;
-        let original = frames * self.samples_per_latent;
-        let lw = istft_channel_flat(&ls, t_out, 2048, original);
-        let rw = istft_channel_flat(&rs, t_out, 2048, original);
-        let mut out = Vec::with_capacity(original * 2);
-        for i in 0..original {
-            out.push(lw[i]);
-            out.push(rw[i]);
-        }
-        Ok(out)
-    }
-
     pub fn decode(&self, latent: &[f32]) -> MR<Vec<f32>> {
+        if !latent.len().is_multiple_of(128) {
+            return Err("incomplete decoder latent frame".into());
+        }
         let total = latent.len() / 128;
         let spl = self.samples_per_latent;
         if total == 0 {
             return Ok(Vec::new());
         }
-        let last = total.saturating_sub(self.chunk);
-        let mut starts: Vec<usize> = (0..last).step_by((self.chunk - self.overlap).max(1)).collect();
-        if starts.last() != Some(&last) {
-            starts.push(last);
-        }
-        let mut out: Vec<f32> = Vec::new();
-        let mut position = 0usize;
-        for &start in &starts {
-            let end = (start + self.chunk).min(total);
-            let stable_end = if start == last {
-                end
-            } else {
-                end - self.overlap / 2
-            };
-            if stable_end * spl <= position {
-                continue;
-            }
-            let chunk_latent = &latent[start * 128..end * 128];
-            let audio = self.decode_chunk(chunk_latent)?;
-            let from = position - start * spl;
-            let to = (stable_end - start) * spl;
-            out.extend_from_slice(&audio[from * 2..to * 2]);
-            position = stable_end * spl;
-        }
+        let mut out = Vec::with_capacity(total * spl * 2);
+        self.decode_ready(latent, true, &mut DecodeCursor::default(), &mut |pcm| {
+            out.extend_from_slice(pcm);
+            Ok(())
+        })?;
         Ok(out)
+    }
+
+    /// Decode only complete, owned chunks. Until EOF a window ending
+    /// exactly at the current boundary might still be the last window.
+    pub(crate) fn decode_ready(
+        &self,
+        latent: &[f32],
+        eof: bool,
+        cursor: &mut DecodeCursor,
+        on_pcm: &mut dyn FnMut(&[f32]) -> MR<()>,
+    ) -> MR<()> {
+        let total = latent.len() / 128;
+        let spl = self.samples_per_latent;
+        while let Some((start, end, owned)) = cursor.next(total, self.chunk, self.overlap, eof) {
+            let chunk_latent = &latent[start * 128..end * 128];
+            let from = (owned.start - start) * spl;
+            let to = (owned.end - start) * spl;
+            // Centered ISTFT needs ceil(2048 / 480) neighboring rows.
+            // Keep three more on both sides for the final 7x7 convolution.
+            let halo = 2048usize.div_ceil(480) + 3;
+            let first = (from / 480).saturating_sub(halo).min((end - start) * 4 - 1);
+            let limit = (to.div_ceil(480) + halo).min((end - start) * 4);
+            let (ls, rs, t_out) = self.network(chunk_latent, first..limit)?;
+            let offset = first * 480;
+            let (lw, rw) = std::thread::scope(|scope| -> MR<_> {
+                let left = scope.spawn(|| istft_channel_flat(&ls, t_out, 2048, to - offset));
+                let right = istft_channel_flat(&rs, t_out, 2048, to - offset);
+                Ok((left.join().map_err(|_| "left ISTFT worker panicked")?, right))
+            })?;
+            let mut out = Vec::with_capacity((to - from) * 2);
+            for i in from - offset..to - offset {
+                out.extend_from_slice(&[lw[i], rw[i]]);
+            }
+            on_pcm(&out)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DecodeCursor {
+    start: usize,
+    written: usize,
+}
+
+impl DecodeCursor {
+    fn next(
+        &mut self,
+        total: usize,
+        chunk: usize,
+        overlap: usize,
+        eof: bool,
+    ) -> Option<(usize, usize, Range<usize>)> {
+        if self.written >= total {
+            return None;
+        }
+        let last = total.saturating_sub(chunk);
+        let (start, end, stable_end) = if self.start < last {
+            let end = self.start + chunk;
+            (self.start, end, end - overlap / 2)
+        } else if eof {
+            // The very last window is right-aligned, even for an uneven hop.
+            (last, total, total)
+        } else {
+            return None;
+        };
+        let owned = self.written..stable_end;
+        self.written = stable_end;
+        self.start = start + chunk - overlap;
+        Some((start, end, owned))
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn arbitrary_arrivals_preserve_offline_chunk_ownership() {
+        for (chunk, overlap) in [(128, 32), (48, 13), (12, 0), (9, 8)] {
+            for total in 1usize..=800 {
+                let last = total.saturating_sub(chunk);
+                let mut written = 0;
+                let expected: Vec<_> = (0..last)
+                    .step_by(chunk - overlap)
+                    .chain(std::iter::once(last))
+                    .map(|start| {
+                        let end = (start + chunk).min(total);
+                        let stable = if start == last {
+                            end
+                        } else {
+                            end - overlap / 2
+                        };
+                        let from = std::mem::replace(&mut written, stable);
+                        (start, end, from..stable)
+                    })
+                    .collect();
+                let mut cursor = DecodeCursor::default();
+                let mut actual = Vec::new();
+                for n in (1..=total).step_by(11).chain(std::iter::once(total)) {
+                    while let Some(window) = cursor.next(n, chunk, overlap, false) {
+                        actual.push(window);
+                    }
+                }
+                while let Some(window) = cursor.next(total, chunk, overlap, true) {
+                    actual.push(window);
+                }
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }

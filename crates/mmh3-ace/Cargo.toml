@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 mmh3-core = { path = "../mmh3-core" }
 mmh3-metal = { path = "../mmh3-metal" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+crc32fast = "1.5"

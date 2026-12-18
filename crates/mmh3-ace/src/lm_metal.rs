@@ -9,7 +9,9 @@
 
 use crate::config::LmTextConfig;
 use crate::lm_weights::LmWeights;
-use crate::generate::{pick, Rng, Sampling, STOP_IDS};
+#[cfg(test)]
+use crate::generate::pick;
+use crate::generate::{pick_projected, Rng, Sampling, STOP_IDS};
 use crate::lm::Stage;
 use crate::quant::encode_q8_0;
 use mmh3_metal::ops::Array;
@@ -73,8 +75,16 @@ pub(crate) fn mlp(
     down: &LinAlg,
 ) -> MR<Array> {
     let (stream, y) = err(x.add_rms(attn, gain, 1e-6))?;
-    let (gate, up) = lin_pair(&y, gate, up)?;
-    let act = err(gate.swiglu_with(&up))?;
+    let act = match (gate, up) {
+        (
+            LinAlg::TiledQ8 { buf: g, rows, .. },
+            LinAlg::TiledQ8 { buf: u, rows: other, .. },
+        ) if x.shape()[0] == 1 && rows == other => err(y.tiled_swiglu(g, u, *rows))?,
+        _ => {
+            let (g, u) = lin_pair(&y, gate, up)?;
+            err(g.swiglu_with(&u))?
+        }
+    };
     if let LinAlg::TiledQ8 { buf, rows, .. } = down {
         if x.shape()[0] == 1 {
             return err(act.tiled_add(buf, *rows, &stream));
@@ -144,14 +154,36 @@ fn compress_scales(tiles: &[u8]) -> Option<Vec<u8>> {
     Some(packed)
 }
 
-fn upload_tiles(device: &Device, mut bytes: Vec<u8>, cols: usize) -> MR<Buffer> {
+fn prepare_tiles(mut bytes: Vec<u8>, cols: usize, raw: bool) -> Vec<u8> {
     pack_q8_tiles(&mut bytes, cols);
-    if std::env::var_os("MMH3_ACE_RAW_SCALES").is_none() {
-        if let Some(compact) = compress_scales(&bytes) {
-            bytes = compact;
-        }
+    tile_scales(bytes, raw)
+}
+
+fn tile_scales(bytes: Vec<u8>, raw: bool) -> Vec<u8> {
+    if !raw && let Some(compact) = compress_scales(&bytes) {
+        return compact;
     }
-    err(device.buffer_from_bytes(&bytes))
+    bytes
+}
+
+// Prefill reads the BF16 backbone anyway. Caching those projections too
+// increases the disk working set and delays the first music token on M5.
+fn cached_head(
+    weights: &LmWeights,
+    device: &Device,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    encode: impl FnOnce() -> MR<Vec<u8>>,
+) -> MR<LinAlg> {
+    let raw = std::env::var_os("MMH3_ACE_RAW_SCALES").is_some();
+    let build = || Ok(prepare_tiles(encode()?, cols, raw));
+    let upload = |bytes: &[u8]| err(device.buffer_from_bytes(bytes));
+    let buf = match &weights.tiles {
+        Some(cache) => cache.get(name, rows, cols, raw, build, upload)?,
+        None => upload(&build()?)?,
+    };
+    Ok(LinAlg::TiledQ8 { buf, rows, cols })
 }
 
 fn up_quant(
@@ -161,8 +193,17 @@ fn up_quant(
     rows: usize,
     cols: usize,
 ) -> MR<LinAlg> {
-    let data = weights.f32_tensor(name)?;
-    upload_q8(device, name, &data, rows, cols)
+    let (bytes, dtype) = weights.projection(name, rows, cols)?;
+    if dtype == mmh3_core::safetensors::DType::BF16 && cols.is_multiple_of(32) {
+        if cfg!(target_arch = "aarch64") && rows.is_multiple_of(32) && cols.is_multiple_of(1024) {
+            let raw = std::env::var_os("MMH3_ACE_RAW_SCALES").is_some();
+            let tiles = tile_scales(crate::quant::encode_bf16_tiles(bytes, cols), raw);
+            let buf = err(device.buffer_from_bytes(&tiles))?;
+            return Ok(LinAlg::TiledQ8 { buf, rows, cols });
+        }
+        return upload_encoded(device, crate::quant::encode_bf16_q8(bytes), rows, cols);
+    }
+    upload_q8(device, name, &weights.f32_tensor(name)?, rows, cols)
 }
 
 pub(crate) fn upload_q8(
@@ -178,9 +219,13 @@ pub(crate) fn upload_q8(
             data.len()
         ));
     }
-    let bytes = encode_q8_0(data, rows, cols);
+    upload_encoded(device, encode_q8_0(data, rows, cols), rows, cols)
+}
+
+fn upload_encoded(device: &Device, bytes: Vec<u8>, rows: usize, cols: usize) -> MR<LinAlg> {
     if cfg!(target_arch = "aarch64") && rows.is_multiple_of(32) && cols.is_multiple_of(1024) {
-        let buf = upload_tiles(device, bytes, cols)?;
+        let raw = std::env::var_os("MMH3_ACE_RAW_SCALES").is_some();
+        let buf = err(device.buffer_from_bytes(&prepare_tiles(bytes, cols, raw)))?;
         return Ok(LinAlg::TiledQ8 { buf, rows, cols });
     }
     let buf = err(device.buffer_from_bytes(&bytes))?;
@@ -231,11 +276,25 @@ impl ResidentLinearState {
     }
 }
 
+// Preserve checkpoint BF16 bits, interleaving the two 16-head projections
+// in input order so each step of a SIMD group reads one contiguous 256 B.
+fn pack_gdn_gates(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut packed = vec![0; 32 * 2048 * 2];
+    for (lane, row) in a.chunks_exact(4096).chain(b.chunks_exact(4096)).enumerate() {
+        for (j, group) in row.chunks_exact(8).enumerate() {
+            let at = (j * 32 + lane) * 8;
+            packed[at..at + 8].copy_from_slice(group);
+        }
+    }
+    packed
+}
+
 pub struct ResidentLinearLayer {
     w_qkv: LinAlg,
     w_z: LinAlg,
     w_a: Array,
     w_b: Array,
+    decode_gates: Option<Buffer>,
     w_out: LinAlg,
     conv_w: Array,
     dt_bias: Array,
@@ -279,13 +338,25 @@ impl ResidentLinearLayer {
         let kd = cfg.linear_key_head_dim;
         let vd = cfg.linear_value_head_dim;
         let inter = cfg.intermediate_size;
+        let gate_a = format!("{p}linear_attn.in_proj_a.weight");
+        let gate_b = format!("{p}linear_attn.in_proj_b.weight");
+        let decode_gates = if cfg!(target_arch = "aarch64") && (vh, hidden) == (16, 2048) {
+            use mmh3_core::safetensors::DType::BF16;
+            match (weights.projection(&gate_a, vh, hidden)?, weights.projection(&gate_b, vh, hidden)?) {
+                ((a, BF16), (b, BF16)) => Some(err(device.buffer_from_bytes(&pack_gdn_gates(a, b)))?),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let a_log = weights.f32_tensor(&format!("{p}linear_attn.A_log"))?;
         let neg_exp_a: Vec<f32> = a_log.iter().map(|a| -a.exp()).collect();
         Ok(Self {
             w_qkv: up_quant(weights, device, &format!("{p}linear_attn.in_proj_qkv.weight"), 3 * vh * vd, hidden)?,
             w_z: up_quant(weights, device, &format!("{p}linear_attn.in_proj_z.weight"), vh * vd, hidden)?,
-            w_a: up(&format!("{p}linear_attn.in_proj_a.weight"), vh, hidden)?,
-            w_b: up(&format!("{p}linear_attn.in_proj_b.weight"), vh, hidden)?,
+            w_a: up(&gate_a, vh, hidden)?,
+            w_b: up(&gate_b, vh, hidden)?,
+            decode_gates,
             w_out: up_quant(weights, device, &format!("{p}linear_attn.out_proj.weight"), hidden, vh * vd)?,
             conv_w: up(
                 &format!("{p}linear_attn.conv1d.weight"),
@@ -310,8 +381,25 @@ impl ResidentLinearLayer {
     /// Returns (attn_out, layer_out).
     pub fn forward(&self, x: &Array, st: &mut ResidentLinearState) -> MR<(Array, Array)> {
         let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
-        let (qkv, z) = lin_pair(&normed, &self.w_qkv, &self.w_z)?;
-        let (a, b) = err(normed.gdn_gates(&self.w_a, &self.w_b))?;
+        let (qkv, z, a, b) = match (&self.w_qkv, &self.w_z) {
+            (
+                LinAlg::TiledQ8 { buf: q, rows: nq, .. },
+                LinAlg::TiledQ8 { buf: z, rows: nz, .. },
+            ) if normed.shape() == [1, 2048]
+                && self.w_a.shape() == [16, 2048]
+                && self.w_b.shape() == self.w_a.shape() =>
+            {
+                match &self.decode_gates {
+                    Some(gates) => err(normed.tiled_gdn_bf16((q, *nq), (z, *nz), gates))?,
+                    None => err(normed.tiled_gdn((q, *nq), (z, *nz), &self.w_a, &self.w_b))?,
+                }
+            }
+            _ => {
+                let (qkv, z) = lin_pair(&normed, &self.w_qkv, &self.w_z)?;
+                let (a, b) = err(normed.gdn_gates(&self.w_a, &self.w_b))?;
+                (qkv, z, a, b)
+            }
+        };
         let (s_in, c_in) = st.active();
         let (s_out, c_out) = st.spare();
         let gated_flat = err(qkv.gdn_step_fused(
@@ -425,14 +513,12 @@ impl ResidentFullLayer {
         st: &mut ResidentKv,
         position: usize,
     ) -> MR<(Array, Array)> {
-        let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
-        let q_raw = lin(&normed, &self.w_q)?;
-        let (k_raw, v_raw) = lin_pair(&normed, &self.w_k, &self.w_v)?;
-        let (q_split, gate) = err(q_raw.deinterleave_qg(self.heads, self.dim))?;
-        // Per-head q/k RMSNorm (rows = heads after reshape), then RoPE
-        // on the [tokens, heads*dim] layout.
-        let n = x.shape()[0];
-        let rot_dim = self.dim / 4;
+        let angles = Self::angles(device, position, x.shape()[0], self.dim)?;
+        self.forward_with_angles(x, st, &angles)
+    }
+
+    fn angles(device: &Device, position: usize, n: usize, dim: usize) -> MR<Array> {
+        let rot_dim = dim / 4;
         let angles: Vec<f32> = (position..position + n)
             .flat_map(|pos| {
                 (0..rot_dim / 2).map(move |i| {
@@ -441,18 +527,37 @@ impl ResidentFullLayer {
                 })
             })
             .collect();
-        let angles_t = err(Array::from_f32(device, n, rot_dim / 2, &angles))?;
-        let q_reshaped = err(q_split.reshape(n * self.heads, self.dim))?;
-        let q_normed = err(q_reshaped.norm(&self.q_norm, 1e-6, false))?;
-        let q_flat = err(q_normed.reshape(n, self.heads * self.dim))?;
-        let q = err(q_flat.rope(self.heads, &angles_t))?;
-        let k_reshaped = err(k_raw.reshape(n * self.kv_heads, self.dim))?;
-        let k_normed = err(k_reshaped.norm(&self.k_norm, 1e-6, false))?;
-        let k_flat = err(k_normed.reshape(n, self.kv_heads * self.dim))?;
-        let k_new = err(k_flat.rope(self.kv_heads, &angles_t))?;
+        err(Array::from_f32(device, n, rot_dim / 2, &angles))
+    }
+
+    fn forward_with_angles(
+        &self,
+        x: &Array,
+        st: &mut ResidentKv,
+        angles: &Array,
+    ) -> MR<(Array, Array)> {
+        let normed = err(x.norm(&self.in_ln, 1e-6, false))?;
+        let q_raw = lin(&normed, &self.w_q)?;
+        let (k_raw, v_raw) = lin_pair(&normed, &self.w_k, &self.w_v)?;
+        let n = x.shape()[0];
+        let (q, k_new, gate) = if self.dim == 256 && n <= 2 {
+            err(q_raw.decode_qk_256(&k_raw, &self.q_norm, &self.k_norm, angles))?
+        } else {
+            let (q_split, gate) = err(q_raw.deinterleave_qg(self.heads, self.dim))?;
+            let rotate = |x: &Array, gain: &Array, heads| {
+                let rows = err(x.reshape(n * heads, self.dim))?;
+                let norm = err(rows.norm(gain, 1e-6, false))?;
+                err(err(norm.reshape(n, heads * self.dim))?.rope(heads, angles))
+            };
+            (
+                rotate(&q_split, &self.q_norm, self.heads)?,
+                rotate(&k_raw, &self.k_norm, self.kv_heads)?,
+                err(gate.sigmoid())?,
+            )
+        };
         let (k_all, v_all) = st.append(k_new, v_raw)?;
         let attn = err(q.attention(k_all, v_all, self.heads, self.kv_heads, n > 1))?;
-        let gated = err(attn.mul(&err(gate.sigmoid())?))?;
+        let gated = err(attn.mul(&gate))?;
         let attn_out = lin(&gated, &self.w_o)?;
         let out = mlp(
             x,
@@ -545,25 +650,66 @@ impl LmMetal {
         loop_cfg: &crate::config::LoopConfig,
         depth: usize,
     ) -> MR<Self> {
+        Self::open_with_plan(device, weights_path, cfg, loop_cfg, depth, false)
+    }
+
+    pub(crate) fn open_with_plan(
+        device: Device,
+        weights_path: &std::path::Path,
+        cfg: LmTextConfig,
+        loop_cfg: &crate::config::LoopConfig,
+        depth: usize,
+        plan: bool,
+    ) -> MR<Self> {
         use crate::lm::{canonical_first, logical_layout};
         let weights = LmWeights::open(weights_path)?;
         let layout = logical_layout(loop_cfg, depth);
         let _ = canonical_first(&layout, cfg.num_layers);
-        let mut linear_layers = std::collections::HashMap::new();
-        let mut full_layers = std::collections::HashMap::new();
-        for physical in 0..cfg.num_layers {
-            if cfg.layer_types[physical] == "linear_attention" {
-                linear_layers.insert(
-                    physical,
-                    ResidentLinearLayer::from_weights(&device, &weights, &cfg, physical)?,
-                );
-            } else {
-                full_layers.insert(
-                    physical,
-                    ResidentFullLayer::from_weights(&device, &weights, &cfg, physical)?,
-                );
+        // Independent physical layers have disjoint buffers. Bound this to
+        // two ranges since each large projection already has four workers.
+        let load_layers = |range: std::ops::Range<usize>| -> MR<_> {
+            let mut linear_layers = std::collections::HashMap::new();
+            let mut full_layers = std::collections::HashMap::new();
+            for physical in range {
+                if cfg.layer_types[physical] == "linear_attention" {
+                    linear_layers.insert(
+                        physical,
+                        ResidentLinearLayer::from_weights(&device, &weights, &cfg, physical)?,
+                    );
+                } else {
+                    full_layers.insert(
+                        physical,
+                        ResidentFullLayer::from_weights(&device, &weights, &cfg, physical)?,
+                    );
+                }
             }
-        }
+            Ok((linear_layers, full_layers))
+        };
+        let (linear_layers, full_layers, text_gpu) = std::thread::scope(|scope| -> MR<_> {
+            // Text head conversion, cache validation and upload can overlap the backbone.
+            let text = plan.then(|| scope.spawn(|| {
+                Self::build_head(&device, &weights, &cfg, 0..cfg.music_token_range().0 as usize)
+            }));
+            let split = plan
+                && cfg!(target_arch = "aarch64")
+                && cfg.num_layers >= 2
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
+            let mid = if split { cfg.num_layers / 2 } else { cfg.num_layers };
+            let back = split.then(|| scope.spawn(move || load_layers(mid..cfg.num_layers)));
+            let (mut linear_layers, mut full_layers) = load_layers(0..mid)?;
+            if let Some(job) = back {
+                let (linear, full) = job.join().map_err(|_| "LM layer worker panicked")??;
+                linear_layers.extend(linear);
+                full_layers.extend(full);
+            }
+            let text_gpu = match text {
+                Some(job) => std::cell::OnceCell::from(
+                    job.join().map_err(|_| "LM text head worker panicked")??,
+                ),
+                None => std::cell::OnceCell::new(),
+            };
+            Ok((linear_layers, full_layers, text_gpu))
+        })?;
         let final_data: Vec<f32> = weights
             .f32_tensor(LmWeights::FINAL_NORM)?
             .iter()
@@ -601,7 +747,7 @@ impl LmMetal {
             table: crate::lm::InitialStateTable::new(table_hidden, 24576, 42),
             embed_gpu: std::cell::OnceCell::new(),
             music_gpu: std::cell::OnceCell::new(),
-            text_gpu: std::cell::OnceCell::new(),
+            text_gpu,
             block_cache: std::cell::OnceCell::new(),
             capture_layers: false,
             layer_outputs: Vec::new(),
@@ -652,8 +798,9 @@ impl LmMetal {
         if self.capture_layers {
             self.layer_outputs.push(embed);
         }
-        let layout = self.layout.clone();
-        for (logical_index, &physical) in layout.iter().enumerate() {
+        // All full-attention layers and loop visits use the same positions.
+        let angles = ResidentFullLayer::angles(&self.device, position, n, self.cfg.head_dim)?;
+        for (logical_index, &physical) in self.layout.iter().enumerate() {
             if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
                 let visit = (logical_index - 8) / 8;
                 if visit == 0 {
@@ -708,7 +855,7 @@ impl LmMetal {
             } else {
                 let layer = self.full_layers.get(&physical).unwrap();
                 let st = self.kv_states.entry(logical_index).or_default();
-                layer.forward(&self.device, &stream, st, position)?.1
+                layer.forward_with_angles(&stream, st, &angles)?.1
             };
             stream = out;
             if taps.contains(&logical_index) {
@@ -750,6 +897,34 @@ impl LmMetal {
         err(lin(&x, self.embed_lin())?.to_f32())
     }
 
+    fn build_head(
+        device: &Device,
+        weights: &LmWeights,
+        cfg: &LmTextConfig,
+        range: std::ops::Range<usize>,
+    ) -> MR<LinAlg> {
+        let vocab = cfg.vocab_size;
+        let cols = cfg.hidden_size;
+        let rows = range.len();
+        let head = if cfg!(target_arch = "aarch64") && cols.is_multiple_of(1024) {
+            let padded = rows.next_multiple_of(32);
+            let name = format!("head-{}-{}-{vocab}", range.start, range.end);
+            cached_head(weights, device, &name, padded, cols, || {
+                let mut bytes = weights.q8_embedding(vocab, cols, range)?;
+                bytes.resize(padded * (cols / 32) * 34, 0);
+                Ok(bytes)
+            })?
+        } else {
+            let bytes = weights.q8_embedding(vocab, cols, range)?;
+            LinAlg::Q8 {
+                buf: err(device.buffer_from_bytes(&bytes))?,
+                rows,
+                cols,
+            }
+        };
+        Ok(head)
+    }
+
     /// Text stages mask every music code. Music needs the two earlier stop IDs.
     /// The two lazy projections overlap by only 33 rows, and diagnostic callers
     /// that have already loaded the complete table can reuse it directly.
@@ -765,23 +940,7 @@ impl LmMetal {
         }
         let rows = range.len();
         if cache.get().is_none() {
-            let cols = self.cfg.hidden_size;
-            let mut bytes = self.weights.q8_embedding(vocab, cols, range)?;
-            let head = if cfg!(target_arch = "aarch64") && cols.is_multiple_of(1024) {
-                let padded = rows.next_multiple_of(32);
-                bytes.resize(padded * (cols / 32) * 34, 0);
-                LinAlg::TiledQ8 {
-                    buf: upload_tiles(&self.device, bytes, cols)?,
-                    rows: padded,
-                    cols,
-                }
-            } else {
-                LinAlg::Q8 {
-                    buf: err(self.device.buffer_from_bytes(&bytes))?,
-                    rows,
-                    cols,
-                }
-            };
+            let head = Self::build_head(&self.device, &self.weights, &self.cfg, range)?;
             let _ = cache.set(head);
         }
         let mut logits = err(lin(x, cache.get().unwrap())?.to_f32())?;
@@ -827,11 +986,16 @@ impl LmMetal {
             &sampling,
             marker.map(|m| (tok, m)),
             None,
+            None,
         )?;
         if marker.is_none() {
             text = tok.decode(&ids.iter().map(|&i| i as u32).collect::<Vec<u32>>());
         }
         Ok((ids, text))
+    }
+
+    pub(crate) fn music_range(&self) -> (u64, u64) {
+        self.cfg.music_token_range()
     }
 
     pub(crate) fn speculate(
@@ -854,6 +1018,7 @@ impl LmMetal {
             sampling,
             None,
             Some(drafter),
+            None,
         )?;
         Ok((ids, stats))
     }
@@ -873,7 +1038,7 @@ impl LmMetal {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_ids(
+    pub(crate) fn generate_ids(
         &mut self,
         prefix_ids: &[u64],
         cap: usize,
@@ -882,6 +1047,7 @@ impl LmMetal {
         sampling: &Sampling,
         marker: Option<(&mmh3_core::tokenizer::Tokenizer, &str)>,
         mut drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
+        mut on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
     ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
         const TAPS: &[usize] = &[1, 6, 23, 26, 29];
         let mut stats = crate::engine::SpecStats::default();
@@ -903,7 +1069,7 @@ impl LmMetal {
         let offset = StageWindow::new(stage, bounds).offset as usize;
         // Do not sample or advance the seed until prefill has produced finite
         // scores. A retry starts a fresh session with per-layer GPU fences.
-        let (mut hidden, first_scores) = checked_prefill(|isolated| {
+        let (mut hidden, mut first_scores) = checked_prefill(|isolated| {
             self.reset();
             if let Some(d) = drafter.as_deref_mut() {
                 d.reset_context();
@@ -928,19 +1094,25 @@ impl LmMetal {
             };
             Ok((hidden, scores))
         })?;
+        // Streaming music is the last stage of this session. Release the
+        // BF16 prefill projections and text head before loading the DiT.
+        if on_music.is_some() {
+            self.block_cache.take();
+            self.text_gpu.take();
+        }
         let mut position = prefix_ids.len();
         // History stays in local score order. The model and tokenizer see global IDs.
         let window = StageWindow::new(stage, bounds);
         let mut ids: Vec<u64> = Vec::new();
         let mut text = String::new();
-        let sample = |scores: &[f32], history: &[u64], rng: &mut Rng| -> MR<u64> {
+        let sample = |scores: &mut [f32], history: &[u64], rng: &mut Rng| -> MR<u64> {
             if !scores.iter().all(|v| v.is_finite()) {
                 return Err(format!(
                     "non-finite {stage:?} logits at position {}",
                     prefix_ids.len() + history.len()
                 ));
             }
-            Ok(pick(
+            Ok(pick_projected(
                 scores,
                 stage,
                 window.bounds,
@@ -951,7 +1123,7 @@ impl LmMetal {
             ))
         };
         let mut pending = if cap > 0 {
-            Some(sample(&first_scores, &ids, &mut rng)?)
+            Some(sample(&mut first_scores, &ids, &mut rng)?)
         } else {
             None
         };
@@ -962,12 +1134,15 @@ impl LmMetal {
         while ids.len() < cap {
             let local = match pending.take() {
                 Some(verified) => verified,
-                None => sample(&self.stage_logits(&hidden, offset)?, &ids, &mut rng)?,
+                None => sample(&mut self.stage_logits(&hidden, offset)?, &ids, &mut rng)?,
             };
             ids.push(local);
             let token = local + window.offset;
             if STOP_IDS.contains(&token) {
                 break;
+            }
+            if let Some(emit) = on_music.as_mut() {
+                emit(token)?;
             }
             if let Some((tok, m)) = marker {
                 text.push_str(&tok.decode(&[token as u32]));
@@ -1003,7 +1178,7 @@ impl LmMetal {
                         / (stats.proposed + stats.accepted_drafts) as u32;
                 }
                 let (one, taps) = self.decode_rows(position, &[token], TAPS)?;
-                pending = Some(sample(&self.stage_logits(&one, offset)?, &ids, &mut rng)?);
+                pending = Some(sample(&mut self.stage_logits(&one, offset)?, &ids, &mut rng)?);
                 serial.push(now.elapsed());
                 let best = *serial.iter().min().unwrap();
                 if serial.len() == 2 && trial_per_token >= best {
@@ -1032,14 +1207,17 @@ impl LmMetal {
             for (score, bias) in scores.iter_mut().zip(err(bias.to_f32())?) {
                 *score += bias;
             }
-            let draft = sample(&scores, &ids, &mut rng.clone())?;
+            let draft = sample(&mut scores, &ids, &mut rng.clone())?;
             stats.proposed += 1;
             let (pair, taps) = self.decode_rows(position, &[token, draft + window.offset], TAPS)?;
-            let actual = sample(&self.stage_logits(&row(&pair, 0)?, offset)?, &ids, &mut rng)?;
+            let actual = sample(&mut self.stage_logits(&row(&pair, 0)?, offset)?, &ids, &mut rng)?;
             let accepted = actual == draft && !window.stops.contains(&draft);
             let committed = if accepted {
                 stats.accepted_drafts += 1;
                 ids.push(actual);
+                if let Some(emit) = on_music.as_mut() {
+                    emit(actual + window.offset)?;
+                }
                 hidden = row(&pair, 1)?;
                 2
             } else {
@@ -1059,10 +1237,11 @@ impl LmMetal {
         if let (Some(start), Some(decode)) = (profile, decode_start) {
             let elapsed = decode.elapsed().as_secs_f64();
             eprintln!(
-                "{stage:?} first={:.4}s decode={} in {elapsed:.4}s ({:.3} tok/s)",
+                "{stage:?} first={:.4}s decode={} in {elapsed:.4}s ({:.3} tok/s) prefix={}",
                 decode.duration_since(start).as_secs_f64(),
                 ids.len() - 1,
                 (ids.len() - 1) as f64 / elapsed,
+                prefix_ids.len(),
             );
         }
         for id in &mut ids {
@@ -1406,6 +1585,23 @@ pub struct BlockSnapshot {
 mod tests {
     use super::*;
 
+    #[test]
+    fn direct_bf16_tiles_match_staged_encoding() {
+        for (rows, cols) in [(32, 1024), (64, 2048), (384, 6144)] {
+            let mut bytes: Vec<u8> = (0..rows * cols)
+                .flat_map(|i| {
+                    let magnitude = 0x3800u16 + ((i * 53) % 2047) as u16;
+                    (magnitude | if i % 3 == 0 { 0x8000 } else { 0 }).to_le_bytes()
+                })
+                .collect();
+            bytes[..64].fill(0);
+            let mut reference = crate::quant::encode_bf16_q8(&bytes);
+            pack_q8_tiles(&mut reference, cols);
+            let actual = crate::quant::encode_bf16_tiles(&bytes, cols);
+            assert!(actual == reference, "mismatch at {rows} × {cols}");
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn tiled_lm_weights_preserve_q8_scores() {
@@ -1444,6 +1640,9 @@ mod tests {
             let (left, right) = x.tiled_parallel((&tiled, rows), (&packed, rows)).unwrap();
             assert_eq!(left.to_f32().unwrap(), first);
             assert_eq!(right.to_f32().unwrap(), first);
+            let fused = x.tiled_swiglu(&packed, &tiled, rows).unwrap();
+            let split = left.swiglu_with(&right).unwrap();
+            assert_eq!(fused.to_f32().unwrap(), split.to_f32().unwrap());
             let sum = x.tiled_add(&packed, rows, &next).unwrap();
             assert_eq!(
                 sum.to_f32().unwrap(),
@@ -1479,6 +1678,36 @@ mod tests {
             checked_prefill::<()>(|_| Err("device error".into())).unwrap_err(),
             "device error"
         );
+    }
+
+    #[test]
+    fn joint_gdn_dispatch_matches_separate_projections() {
+        let device = Device::new().unwrap();
+        let data: Vec<_> = (0..64 * 2048).map(|i| ((i * 37 % 511) as f32 - 255.0) / 512.0).collect();
+        let x = Array::from_f32(&device, 1, 2048, &data[..2048]).unwrap();
+        let a = Array::from_f32(&device, 16, 2048, &data[..16 * 2048]).unwrap();
+        let b = Array::from_f32(&device, 16, 2048, &data[16 * 2048..32 * 2048]).unwrap();
+        let weight = |rows, raw| {
+            let bytes = encode_q8_0(&data[..rows * 2048], rows, 2048);
+            device.buffer_from_bytes(&prepare_tiles(bytes, 2048, raw)).unwrap()
+        };
+        let q = weight(64, false);
+        let z = weight(32, true);
+        let (q0, z0) = x.tiled_parallel((&q, 64), (&z, 32)).unwrap();
+        let (a0, b0) = x.gdn_gates(&a, &b).unwrap();
+        let (q1, z1, a1, b1) = x.tiled_gdn((&q, 64), (&z, 32), &a, &b).unwrap();
+        // All fixture weights are exact multiples of 1/512 in [-0.5, 0.5].
+        let bits: Vec<_> = data[..32 * 2048].iter()
+            .flat_map(|w| ((w.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let (wa, wb) = bits.split_at(16 * 2048 * 2);
+        let gates = device.buffer_from_bytes(&pack_gdn_gates(wa, wb)).unwrap();
+        let (q2, z2, a2, b2) = x.tiled_gdn_bf16((&q, 64), (&z, 32), &gates).unwrap();
+        assert!(x.tiled_gdn_bf16((&q, 64), (&z, 32), &z).is_err());
+        for (one, two, three) in [(q0, q1, q2), (z0, z1, z2), (a0, a1, a2), (b0, b1, b2)] {
+            assert_eq!(one.to_f32().unwrap(), two.to_f32().unwrap());
+            assert_eq!(one.to_f32().unwrap(), three.to_f32().unwrap());
+        }
     }
 
     #[test]

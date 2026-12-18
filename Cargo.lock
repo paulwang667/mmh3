@@ -541,6 +541,7 @@ dependencies = [
 name = "mmh3-ace"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "mmh3-core",
  "mmh3-metal",
 ]

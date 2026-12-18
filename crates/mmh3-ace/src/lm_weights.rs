@@ -10,12 +10,20 @@ use std::path::Path;
 
 pub struct LmWeights {
     file: SafeTensors,
+    #[cfg(target_os = "macos")]
+    pub(crate) tiles: Option<crate::tile_cache::TileCache>,
 }
 
 impl LmWeights {
     pub fn open(path: &Path) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let tiles = crate::tile_cache::TileCache::open(path);
         let file = SafeTensors::open(path).map_err(|e| format!("{path:?}: {e}"))?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            #[cfg(target_os = "macos")]
+            tiles: tiles.filter(|cache| cache.unchanged(path)),
+        })
     }
 
     pub fn tensor_count(&self) -> usize {
@@ -108,7 +116,7 @@ impl LmWeights {
         cols: usize,
         range: std::ops::Range<usize>,
     ) -> Result<Vec<u8>, String> {
-        use crate::quant::{Q8_0_BLOCK, Q8_0_BYTES, encode_q8_0};
+        use crate::quant::encode_bf16_q8;
         let tensor = self
             .file
             .get("model.language_model.embed_tokens.weight")
@@ -120,17 +128,12 @@ impl LmWeights {
         {
             return Err("expected BF16 embedding table matching LM config".into());
         }
-        let mut packed = Vec::with_capacity(range.len() * (cols / Q8_0_BLOCK) * Q8_0_BYTES);
-        for chunk in self.file.data(tensor)[range.start * cols * 2..range.end * cols * 2]
-            .chunks(512 * cols * 2)
-        {
-            let values: Vec<_> = chunk
-                .chunks_exact(2)
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect();
-            packed.extend(encode_q8_0(&values, values.len() / cols, cols));
+        if !cols.is_multiple_of(32) {
+            return Err("Q8 embedding width must be a multiple of 32".into());
         }
-        Ok(packed)
+        Ok(encode_bf16_q8(
+            &self.file.data(tensor)[range.start * cols * 2..range.end * cols * 2],
+        ))
     }
 
     /// Final-norm weight name.

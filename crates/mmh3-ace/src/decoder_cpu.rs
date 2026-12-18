@@ -529,47 +529,43 @@ impl SpecDecoder {
 
 // ---- Centered ISTFT (4096-point, hop 480, Hann periodic) ----
 
-fn fft4096(input: &[(f64, f64)], inverse: bool) -> Vec<(f64, f64)> {
-    // Iterative radix-2 FFT, n=4096.
-    let n = input.len();
-    let mut a: Vec<(f64, f64)> = input.to_vec();
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            a.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= n {
-        let ang = 2.0 * std::f64::consts::PI / len as f64 * if inverse { 1.0 } else { -1.0 };
-        let wlen = (ang.cos(), ang.sin());
-        for i in (0..n).step_by(len) {
-            let mut w = (1.0f64, 0.0f64);
-            for k in 0..len / 2 {
-                let u = a[i + k];
-                let v = a[i + k + len / 2];
-                let t = (v.0 * w.0 - v.1 * w.1, v.0 * w.1 + v.1 * w.0);
-                a[i + k] = (u.0 + t.0, u.1 + t.1);
-                a[i + k + len / 2] = (u.0 - t.0, u.1 - t.1);
-                w = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
-            }
+const FFT_SIZE: usize = 4096;
+type Complex = (f64, f64);
+
+// Generate twiddles by the same FP64 recurrence as the original FFT.
+// Evaluating sin/cos independently for every entry changes rounding.
+static TWIDDLES: std::sync::LazyLock<Vec<Complex>> = std::sync::LazyLock::new(|| {
+    let mut table = Vec::with_capacity(FFT_SIZE - 1);
+    let mut len = 2;
+    while len <= FFT_SIZE {
+        let angle = 2.0 * std::f64::consts::PI / len as f64;
+        let step = (angle.cos(), angle.sin());
+        let mut w = (1.0, 0.0);
+        for _ in 0..len / 2 {
+            table.push(w);
+            w = (w.0 * step.0 - w.1 * step.1, w.0 * step.1 + w.1 * step.0);
         }
         len *= 2;
     }
-    if inverse {
-        for v in a.iter_mut() {
-            v.0 /= n as f64;
-            v.1 /= n as f64;
+    table
+});
+
+// Input is already bit reversed. Only the real inverse is consumed.
+fn inverse_fft(frame: &mut [Complex]) {
+    let mut half = 1;
+    let table = &*TWIDDLES;
+    while half < FFT_SIZE {
+        let twiddles = &table[half - 1..2 * half - 1];
+        for chunk in frame.chunks_exact_mut(2 * half) {
+            let (left, right) = chunk.split_at_mut(half);
+            for ((u, v), w) in left.iter_mut().zip(right).zip(twiddles) {
+                let t = (v.0 * w.0 - v.1 * w.1, v.0 * w.1 + v.1 * w.0);
+                *v = (u.0 - t.0, u.1 - t.1);
+                *u = (u.0 + t.0, u.1 + t.1);
+            }
         }
+        half *= 2;
     }
-    a
 }
 
 /// One ear spectrum [2][time][freq=2048] (real plane, then imag
@@ -580,7 +576,7 @@ pub(crate) fn istft_channel_flat(
     bins: usize,
     original_length: usize,
 ) -> Vec<f32> {
-    let n_fft = 4096usize;
+    let n_fft = FFT_SIZE;
     let hop = 480usize;
     let window: Vec<f64> = (0..n_fft)
         .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / n_fft as f64).cos())
@@ -588,22 +584,27 @@ pub(crate) fn istft_channel_flat(
     let buf_len = (frames - 1) * hop + n_fft;
     let mut buf = vec![0.0f64; buf_len];
     let mut env = vec![0.0f64; buf_len];
+    let mut frame = vec![(0.0, 0.0); n_fft];
+    let reversed = |i: usize| i.reverse_bits() >> (usize::BITS - FFT_SIZE.ilog2());
     for t in 0..frames {
-        let mut spectrum = vec![(0.0f64, 0.0f64); n_fft];
+        // The output overwrites the entire scratch buffer. Rebuild both
+        // halves and reset the padded Nyquist bin on every iteration.
+        if bins != n_fft / 2 {
+            frame.fill((0.0, 0.0));
+        }
+        frame[reversed(n_fft / 2)] = (0.0, 0.0);
         for f in 0..bins {
-            spectrum[f] = (
-                data[t * bins + f] as f64,
-                data[frames * bins + t * bins + f] as f64,
-            );
+            let re = data[t * bins + f] as f64;
+            let im = data[frames * bins + t * bins + f] as f64;
+            frame[reversed(f)] = (re, im);
+            if f != 0 {
+                frame[reversed(n_fft - f)] = (re, -im);
+            }
         }
-        for f in 1..n_fft / 2 {
-            spectrum[n_fft - f] = (spectrum[f].0, -spectrum[f].1);
-        }
-        // spectrum[n_fft/2] stays zero (Nyquist padding done by caller).
-        let frame = fft4096(&spectrum, true);
+        inverse_fft(&mut frame);
         let base = t * hop;
         for n in 0..n_fft {
-            buf[base + n] += frame[n].0 * window[n];
+            buf[base + n] += (frame[n].0 / n_fft as f64) * window[n];
             env[base + n] += window[n] * window[n];
         }
     }

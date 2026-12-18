@@ -1,6 +1,6 @@
 //! Apple GPU inference with MPS dense products and MPP packed low-precision products.
-//! One device serves the whole process, one thread at a time, and a buffer belongs to it rather
-//! than to a thread. Bounded batches complete at host reads or explicit waits.
+//! Each context owns a serial queue and its buffers. Independent contexts
+//! may overlap. Bounded batches complete at host reads or explicit waits.
 #![cfg(target_os = "macos")]
 
 pub mod audio_encoder;
@@ -12,6 +12,7 @@ mod model;
 pub mod ops;
 pub mod shard;
 pub mod sparse;
+pub mod spectral;
 mod streaming;
 pub mod text_encoder;
 pub mod vae;
@@ -125,7 +126,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 unsafe extern "C" {
     fn mmh3_metal_error() -> *const c_char;
     fn mmh3_metal_out_of_memory() -> bool;
-    fn mmh3_metal_create(source: *const c_char, tensor_source: *const c_char) -> *mut c_void;
+    fn mmh3_metal_create_bounded(
+        source: *const c_char,
+        tensor_source: *const c_char,
+        max_pool_bytes: isize,
+    ) -> *mut c_void;
     fn mmh3_metal_supports_tensor_ops(context: *mut c_void) -> bool;
     fn mmh3_metal_destroy(context: *mut c_void);
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
@@ -382,19 +387,29 @@ impl Device {
     }
 
     pub fn new() -> Result<Self> {
+        Self::with_pool_limit(usize::MAX)
+    }
+
+    /// Limit bytes retained for reuse by this context. Active buffers
+    /// and the device-wide memory budget are unaffected.
+    pub fn with_pool_limit(max_pool_bytes: usize) -> Result<Self> {
+        let limit = isize::try_from(max_pool_bytes).unwrap_or(isize::MAX);
         #[cfg(target_arch = "aarch64")]
         let source = CString::new(concat!(
             include_str!("../kernels/ops.metal"),
             "\n",
-            include_str!("../kernels/lm_prefill.metal")
+            include_str!("../kernels/lm_prefill.metal"),
+            "\n",
+            include_str!("../kernels/spectral.metal")
         )).unwrap();
         #[cfg(not(target_arch = "aarch64"))]
         let source = CString::new(include_str!("../kernels/ops.metal")).unwrap();
         let tensor_source = CString::new(include_str!("../kernels/matmul.metal")).unwrap();
         // SAFETY: source is a valid string and is copied by the native runtime.
-        let pointer =
-            NonNull::new(unsafe { mmh3_metal_create(source.as_ptr(), tensor_source.as_ptr()) })
-                .ok_or_else(native_error)?;
+        let pointer = NonNull::new(unsafe {
+            mmh3_metal_create_bounded(source.as_ptr(), tensor_source.as_ptr(), limit)
+        })
+        .ok_or_else(native_error)?;
         Ok(Self(Arc::new(Context(pointer))))
     }
 
@@ -508,6 +523,7 @@ impl Device {
 
         // The tensor kernels run on the number of SIMD groups their products share.
         let group_size = match name {
+            "spec_scan_recur" => 32,
             "mpp_lora"
             | "mpp_attention_64"
             | "mpp_attention_96"
@@ -627,6 +643,20 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::{Device, PAGE, Region};
+
+    #[test]
+    fn scratch_pool_limit_is_local_to_each_queue() {
+        let no_pool = Device::with_pool_limit(0).unwrap();
+        let small_pool = Device::with_pool_limit(PAGE).unwrap();
+        for dev in [&no_pool, &small_pool] {
+            for _ in 0..2 {
+                drop(dev.alloc(PAGE, None).unwrap());
+                dev.synchronize().unwrap();
+            }
+        }
+        assert_eq!(no_pool.stats().buffer_reuses, 0);
+        assert_eq!(small_pool.stats().buffer_reuses, 1);
+    }
 
     /// Memory no device has is the one failure a caller can answer by letting go of something.
     #[test]

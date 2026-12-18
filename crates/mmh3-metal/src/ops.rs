@@ -375,6 +375,81 @@ impl Array {
         Ok((left, right))
     }
 
+    /// Single-token Q8 projections and two narrow FP32 GDN gates.
+    pub fn tiled_gdn(
+        &self,
+        qkv: (&Buffer, usize),
+        z: (&Buffer, usize),
+        a: &Self,
+        b: &Self,
+    ) -> Result<(Self, Self, Self, Self)> {
+        if self.shape() != [1, 2048] || a.shape() != [16, 2048] || b.shape() != a.shape() {
+            return Err(Error::new("invalid GDN projection dimensions".into()));
+        }
+        self.tiled_gdn_impl(qkv, z, &a.buffer, &b.buffer, false)
+    }
+
+    /// Single-token GDN gates from interleaved BF16 [512, 32, 4] weights.
+    /// The 32 lanes read four consecutive input weights per gate and head.
+    pub fn tiled_gdn_bf16(
+        &self,
+        qkv: (&Buffer, usize),
+        z: (&Buffer, usize),
+        gates: &Buffer,
+    ) -> Result<(Self, Self, Self, Self)> {
+        if self.shape() != [1, 2048] || gates.0.bytes != 32 * 2048 * 2
+            || !std::sync::Arc::ptr_eq(&self.device().0, &gates.0.device.0)
+        {
+            return Err(Error::new("invalid BF16 GDN gates".into()));
+        }
+        self.tiled_gdn_impl(qkv, z, gates, gates, true)
+    }
+
+    fn tiled_gdn_impl(
+        &self,
+        qkv: (&Buffer, usize),
+        z: (&Buffer, usize),
+        a: &Buffer,
+        b: &Buffer,
+        packed: bool,
+    ) -> Result<(Self, Self, Self, Self)> {
+        let q_offset = self.check_tiled(qkv.0, qkv.1, self.cols)?;
+        let z_offset = self.check_tiled(z.0, z.1, self.cols)?;
+        let q = Self::empty(self.device(), 1, qkv.1)?;
+        let gate = Self::empty(self.device(), 1, z.1)?;
+        let av = Self::empty(self.device(), 1, 16)?;
+        let bv = Self::empty(self.device(), 1, 16)?;
+        self.device().run(
+            "q8_0_gdn",
+            &[
+                qkv.0, &self.buffer, &q.buffer, z.0, &gate.buffer,
+                a, b, &av.buffer, &bv.buffer,
+            ],
+            &[qkv.1 as u32, q_offset, z_offset, packed as u32],
+            1 + (qkv.1 + z.1) / 32,
+            true,
+        )?;
+        Ok((q, gate, av, bv))
+    }
+
+    /// Single-row Q8 gate and up projections with a shared SwiGLU epilogue.
+    pub fn tiled_swiglu(&self, gate: &Buffer, up: &Buffer, rows: usize) -> Result<Self> {
+        if self.rows != 1 {
+            return Err(Error::new("tiled SwiGLU expects one row".into()));
+        }
+        let g = self.check_tiled(gate, rows, self.cols)?;
+        let u = self.check_tiled(up, rows, self.cols)?;
+        let out = Self::empty(self.device(), 1, rows)?;
+        self.device().run(
+            "q8_0_swiglu",
+            &[gate, up, &self.buffer, &out.buffer],
+            &[(self.cols / 32) as u32, g, u],
+            rows / 32,
+            true,
+        )?;
+        Ok(out)
+    }
+
     /// Fold the residual addition into the last projection of the MLP.
     pub fn tiled_add(&self, weights: &Buffer, rows: usize, residual: &Self) -> Result<Self> {
         let offset = self.check_tiled(weights, rows, self.cols)?;
@@ -421,6 +496,23 @@ impl Array {
             true,
         )?;
         Ok((stream, y))
+    }
+
+    /// Add a scaled attention update only to the audio suffix. Keep the
+    /// original product rounding and avoid constructing a padded matrix.
+    pub fn add_scaled_suffix(&self, update: &Self, scale: &Self) -> Result<Self> {
+        if update.rows > self.rows || update.cols != self.cols || scale.shape() != [1, self.cols] {
+            return Err(Error::new("invalid scaled suffix shape".into()));
+        }
+        let out = Self::empty(self.device(), self.rows, self.cols)?;
+        self.device().run(
+            "add_scaled_suffix",
+            &[&self.buffer, &update.buffer, &scale.buffer, &out.buffer],
+            &[(self.len() - update.len()) as u32, self.cols as u32],
+            self.len(),
+            false,
+        )?;
+        Ok(out)
     }
 
     /// Project a contiguous range of output rows without slicing or copying
@@ -666,6 +758,108 @@ impl Array {
                 swiglu: false,
             },
         )
+    }
+
+    /// DiT MLP with alternating groups of 16 gate and 16 up rows.
+    /// Finish SwiGLU in the INT8 matrix kernel before writing activations.
+    pub fn linear_convrot_swiglu(&self, weight: &Buffer, scales: &Self) -> Result<Self> {
+        self.rotate_linear_int8(
+            weight,
+            scales.len(),
+            LinearPrecision::Int8,
+            Finish {
+                scales: Some(scales),
+                swiglu: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn add_rms_pack_2048(&self, delta: &Self, gain: &Self, epsilon: f32) -> Result<(Self, PackedRows)> {
+        if self.cols != 2048 || self.shape() != delta.shape() || gain.len() != self.cols {
+            return Err(Error::new("invalid packed residual normalization shape".into()));
+        }
+        let device = self.device();
+        let stream = Self::empty(device, self.rows, self.cols)?;
+        let packed = PackedRows {
+            buffer: device.alloc(self.len(), None)?,
+            scales: Self::empty(device, self.rows, 1)?,
+            rows: self.rows,
+            cols: self.cols,
+            precision: LinearPrecision::Int8,
+        };
+        device.run(
+            "add_rms_pack_2048",
+            &[
+                &self.buffer, &delta.buffer, &gain.buffer, &stream.buffer,
+                &packed.buffer, &packed.scales.buffer,
+            ],
+            &[epsilon.to_bits()],
+            self.rows,
+            true,
+        )?;
+        Ok((stream, packed))
+    }
+
+    /// Residual, RMS and ConvRot packing for an interleaved DiT SwiGLU.
+    /// Avoid a full FP32 intermediate between the residual and the product.
+    pub fn add_rms_convrot_swiglu(
+        &self,
+        delta: &Self,
+        gain: &Self,
+        epsilon: f32,
+        weight: &Buffer,
+        scales: &Self,
+    ) -> Result<(Self, Self)> {
+        if self.cols != 2048 {
+            let (stream, normed) = self.add_rms(delta, gain, epsilon)?;
+            return Ok((stream, normed.linear_convrot_swiglu(weight, scales)?));
+        }
+        let (stream, packed) = self.add_rms_pack_2048(delta, gain, epsilon)?;
+        let act = packed.product(weight, scales.len(), Finish {
+            scales: Some(scales),
+            swiglu: true,
+            ..Default::default()
+        })?;
+        Ok((stream, act))
+    }
+
+    /// Two bias-free INT8 projections of the same input. Pack the rotated
+    /// rows once, retaining the exact MPP product and scale application.
+    pub fn linear_convrot_pair(
+        &self,
+        left: (&Buffer, &Self, usize),
+        right: (&Buffer, &Self, usize),
+    ) -> Result<(Self, Self)> {
+        let [a, b] = self.linear_convrot_group([left, right])?;
+        Ok((a, b))
+    }
+
+    /// Share a single rotation and activation quantization across a group
+    /// of bias-free INT8 products (e.g. all three DiT Q/K/V matrices).
+    pub fn linear_convrot_group<const N: usize>(
+        &self,
+        projections: [(&Buffer, &Self, usize); N],
+    ) -> Result<[Self; N]> {
+        let precision = LinearPrecision::Int8;
+        let separate = self.cols > i32::MAX as usize / (127 * 128)
+            || self.len() > i32::MAX as usize
+            || projections.iter().any(|&(_, _, n)| {
+                n.checked_mul(self.cols.max(self.rows))
+                    .is_none_or(|v| v > i32::MAX as usize)
+            });
+        let packed = if separate { None } else { Some(self.pack(Packing::Rotate, precision)?) };
+        let mut result = Vec::with_capacity(N);
+        for (weight, scales, outputs) in projections {
+            result.push(match &packed {
+                Some(p) => p.product(weight, outputs, Finish {
+                    scales: Some(scales),
+                    ..Default::default()
+                })?,
+                None => self.linear_convrot(weight, scales, None, outputs, precision)?,
+            });
+        }
+        Ok(result.try_into().unwrap_or_else(|_| unreachable!()))
     }
 
     /// `rotate_linear_int8` of SwiGLU of these rows, an MLP's gate and up halves side by side.
@@ -1524,8 +1718,8 @@ impl Array {
         Ok(gated)
     }
 
-    /// Fused whole-sequence GDN scan (DiT tower): one dispatch per
-    /// layer. `self` is qkv_all [len, channels]; a/b are [len, vh],
+    /// Sequence GDN scan. Long windows on Apple silicon
+    /// run convolution and normalization outside the recurrent loop. `self` is qkv_all [len, channels]; a/b are [len, vh],
     /// z is [len, vh*dv]. Returns (gated [len, vh*dv], post-conv q
     /// [len, kh*dk]). Requires dk=dv=128.
     #[allow(clippy::too_many_arguments)]
@@ -1545,22 +1739,145 @@ impl Array {
         len: usize,
         reverse: bool,
     ) -> Result<(Self, Self)> {
+        let (gated, queries) = self.gdn_scan_suffix(
+            a, b, z, conv_w, dt_bias, neg_exp_a, norm_w, vh, dk, dv, kh, len, reverse, 0,
+        )?;
+        Ok((gated, queries.ok_or_else(|| Error::new("empty GDN scan".into()))?))
+    }
+
+    /// Scan the entire sequence, emitting only the unnormalized query rows
+    /// used by a refiner. A start equal to len omits the query buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_scan_suffix(
+        &self,
+        a: &Self,
+        b: &Self,
+        z: &Self,
+        conv_w: &Self,
+        dt_bias: &Self,
+        neg_exp_a: &Self,
+        norm_w: &Self,
+        vh: usize,
+        dk: usize,
+        dv: usize,
+        kh: usize,
+        len: usize,
+        reverse: bool,
+        query_start: usize,
+    ) -> Result<(Self, Option<Self>)> {
+        self.gdn_scan_impl(
+            a,
+            b,
+            z,
+            conv_w,
+            dt_bias,
+            neg_exp_a,
+            norm_w,
+            vh,
+            dk,
+            dv,
+            kh,
+            len,
+            reverse,
+            query_start,
+            len >= 64 && cfg!(target_arch = "aarch64"),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_scan_impl(
+        &self,
+        a: &Self,
+        b: &Self,
+        z: &Self,
+        conv_w: &Self,
+        dt_bias: &Self,
+        neg_exp_a: &Self,
+        norm_w: &Self,
+        vh: usize,
+        dk: usize,
+        dv: usize,
+        kh: usize,
+        len: usize,
+        reverse: bool,
+        query_start: usize,
+        parallel: bool,
+    ) -> Result<(Self, Option<Self>)> {
         let channels = self.cols;
-        if dk != 128 || dv != 128 || self.rows != len || channels != kh * dk * 3 {
+        if query_start > len
+            || dk != 128
+            || dv != 128
+            || self.rows != len
+            || channels != kh * dk * 3
+            || vh != kh
+            || conv_w.len() != 4 * channels
+            || dt_bias.len() != vh
+            || neg_exp_a.len() != vh
+            || norm_w.len() != dv
+            || z.shape() != [len, vh * dv]
+            || a.shape() != [len, vh]
+            || b.shape() != [len, vh]
+        {
             return Err(Error::new("gdn_scan_fused shape mismatch".into()));
         }
         let gated = Self::empty(self.device(), len, vh * dv)?;
-        let q_out = Self::empty(self.device(), len, kh * dk)?;
+        let q_out = (query_start < len)
+            .then(|| Self::empty(self.device(), len - query_start, kh * dk))
+            .transpose()?;
+        // Bind an existing output when the kernel skips every query store.
+        let queries = q_out.as_ref().map_or(&gated.buffer, |q| &q.buffer);
+        let params = [vh as u32, len as u32, reverse as u32, dk as u32, query_start as u32];
+        if parallel {
+            let mixed = Self::empty(self.device(), len, channels)?;
+            let constants = Self::empty(self.device(), len * vh, 2)?;
+            let values = Self::empty(self.device(), len, vh * dv)?;
+            self.device().run(
+                "spec_scan_conv",
+                &[&self.buffer, &conv_w.buffer, &mixed.buffer, queries],
+                &params,
+                self.len(),
+                false,
+            )?;
+            self.device().run(
+                "spec_scan_params",
+                &[
+                    &mixed.buffer,
+                    &a.buffer,
+                    &b.buffer,
+                    &dt_bias.buffer,
+                    &neg_exp_a.buffer,
+                    &constants.buffer,
+                ],
+                &params,
+                len * vh,
+                false,
+            )?;
+            self.device().run(
+                "spec_scan_recur",
+                &[&mixed.buffer, &constants.buffer, &values.buffer],
+                &params,
+                vh * 8,
+                true,
+            )?;
+            self.device().run(
+                "spec_scan_gate",
+                &[&values.buffer, &z.buffer, &norm_w.buffer, &gated.buffer],
+                &params,
+                len * vh,
+                false,
+            )?;
+            return Ok((gated, q_out));
+        }
         self.device().run(
             "spec_gdn_scan_fused",
             &[
                 &self.buffer, &a.buffer, &b.buffer, &z.buffer,
                 &conv_w.buffer, &dt_bias.buffer, &neg_exp_a.buffer,
-                &norm_w.buffer, &gated.buffer, &q_out.buffer,
+                &norm_w.buffer, &gated.buffer, queries,
             ],
             &[
                 vh as u32, dk as u32, dv as u32, kh as u32,
-                channels as u32, len as u32, reverse as u32,
+                channels as u32, len as u32, reverse as u32, query_start as u32,
             ],
             vh,
             true,
@@ -1855,6 +2172,58 @@ impl Array {
         }
 
         Ok(out)
+    }
+
+    /// Pack [text and vocal prefix, timestep, input + music] in one pass.
+    pub fn dit_pack(&self, prefix: &Self, time: &Self, music: &Self) -> Result<Self> {
+        if prefix.cols != self.cols || time.shape() != [1, self.cols] || music.shape() != self.shape() {
+            return Err(Error::new("dit_pack shape mismatch".into()));
+        }
+        let out = Self::empty(self.device(), prefix.rows + 1 + self.rows, self.cols)?;
+        self.device().run(
+            "dit_pack",
+            &[&prefix.buffer, &time.buffer, &self.buffer, &music.buffer, &out.buffer],
+            &[prefix.len() as u32, (prefix.len() + self.cols) as u32, out.len() as u32],
+            out.len(),
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// ACE attention with 256-channel heads and quarter-width RoPE.
+    /// Returns rotated Q/K and the sigmoid of the query gate.
+    pub fn decode_qk_256(
+        &self,
+        key: &Self,
+        q_gain: &Self,
+        k_gain: &Self,
+        angles: &Self,
+    ) -> Result<(Self, Self, Self)> {
+        if key.rows != self.rows
+            || !self.cols.is_multiple_of(512)
+            || !key.cols.is_multiple_of(256)
+            || q_gain.len() != 256
+            || k_gain.len() != 256
+            || angles.shape() != [self.rows, 32]
+        {
+            return Err(Error::new("invalid ACE QK decode shape".into()));
+        }
+        let heads = self.cols / 512;
+        let kv = key.cols / 256;
+        let q = Self::empty(self.device(), self.rows, self.cols / 2)?;
+        let k = Self::empty(self.device(), self.rows, key.cols)?;
+        let gate = Self::empty(self.device(), q.rows, q.cols)?;
+        self.device().run(
+            "ace_decode_qk",
+            &[
+                &self.buffer, &key.buffer, &q_gain.buffer, &k_gain.buffer,
+                &angles.buffer, &q.buffer, &k.buffer, &gate.buffer,
+            ],
+            &[heads as u32, kv as u32],
+            self.rows * (heads + kv),
+            true,
+        )?;
+        Ok((q, k, gate))
     }
 
     /// Split per-head `[q | gate]` rows: `self` is `[tokens, heads * 2 * dim]`,
@@ -4081,5 +4450,217 @@ mod tests {
                 assert_eq!(actual, expected, "{dtype:?}, slab={slab}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ace_scan_tests {
+    use super::*;
+
+    #[test]
+    fn decode_qk_matches_separate_ops() -> Result<()> {
+        let device = Device::new()?;
+        let make = |rows, cols, seed| {
+            let host: Vec<_> = (0..rows * cols)
+                .map(|i| ((i * seed % 1979usize) as f32 - 859.0) / 129.0)
+                .collect();
+            Array::from_f32(&device, rows, cols, &host)
+        };
+        let q_gain = make(1, 256, 7usize)?;
+        let k_gain = make(1, 256, 31)?;
+        for rows in [1, 2, 447, 941] {
+            let qg = make(rows, 8 * 512, 89)?;
+            let key = make(rows, 2 * 256, 127)?;
+            let angles = make(rows, 32, 91)?;
+            let (q, k, gate) = qg.decode_qk_256(&key, &q_gain, &k_gain, &angles)?;
+            let (raw, g) = qg.deinterleave_qg(8, 256)?;
+            assert_eq!(gate.to_f32()?, g.sigmoid()?.to_f32()?);
+            for (a, b, gain, heads) in [(q, raw, &q_gain, 8), (k, key, &k_gain, 2)] {
+                let expected = b.reshape(rows * heads, 256)?.norm(gain, 1e-6, false)?
+                    .reshape(rows, heads * 256)?.rope(heads, &angles)?;
+                for (x, y) in a.to_f32()?.iter().zip(expected.to_f32()?) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_rotation_matches_separate_tensor_products() -> Result<()> {
+        let device = Device::new()?;
+        if !device.supports_tensor_ops() {
+            return Ok(());
+        }
+        let input = Array::from_f32(
+            &device,
+            131,
+            256,
+            &(0..131 * 256)
+                .map(|i| (i % 17) as f32 - 8.0)
+                .collect::<Vec<_>>(),
+        )?;
+        let weights = |rows| {
+            device.buffer_from_bytes(&(0..rows * 256).map(|i| (i * 47) as u8).collect::<Vec<_>>())
+        };
+        let w1 = weights(128)?;
+        let w2 = weights(64)?;
+        let s1 = Array::from_f32(&device, 1, 128, &[0.07; 128])?;
+        let s2 = Array::from_f32(&device, 1, 64, &[0.08; 64])?;
+        let (a, b) = input.linear_convrot_pair((&w1, &s1, 128), (&w2, &s2, 64))?;
+        let [q, k, v] = input.linear_convrot_group([
+            (&w1, &s1, 128), (&w2, &s2, 64), (&w1, &s1, 128)
+        ])?;
+        assert_eq!(q.to_f32()?, a.to_f32()?);
+        assert_eq!(k.to_f32()?, b.to_f32()?);
+        assert_eq!(v.to_f32()?, a.to_f32()?);
+        for (out, w, scale) in [(a, &w1, &s1), (b, &w2, &s2)] {
+            let expected =
+                input.linear_convrot(w, scale, None, scale.len(), LinearPrecision::Int8)?;
+            for (x, y) in out.to_f32()?.into_iter().zip(expected.to_f32()?) {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_suffix_preserves_refiner_rounding() -> Result<()> {
+        let device = Device::new()?;
+        let array = |n, seed: usize| Array::from_f32(&device, n, 2048, &(0..n * 2048)
+            .map(|i| ((i * seed % 1979) as f32 - 859.0) / 129.0).collect::<Vec<_>>());
+        let x = array(447, 89)?;
+        let scale = array(1, 7)?;
+        let update = array(256, 31)?;
+        let expected = x.add(&Array::concat(&[
+            Array::zeros(&device, 191, 2048)?, update.mul(&scale)?
+        ], false)?)?;
+        let actual = x.add_scaled_suffix(&update, &scale)?;
+        for (a, b) in actual.to_f32()?.iter().zip(expected.to_f32()?) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn residual_pack_matches_separate_passes() -> Result<()> {
+        let device = Device::new()?;
+        let input = |rows: usize, seed: usize| {
+            let host: Vec<_> = (0..rows * 2048)
+                .map(|i| ((i * seed % 2003) as f32 - 991.0) / 127.0)
+                .collect();
+            Array::from_f32(&device, rows, 2048, &host)
+        };
+        let gain = input(1, 31)?;
+        for rows in [1, 127, 447] {
+            let (x, delta) = if rows == 1 {
+                (Array::zeros(&device, 1, 2048)?, Array::zeros(&device, 1, 2048)?)
+            } else {
+                (input(rows, 67)?, input(rows, 73)?)
+            };
+            let (stream, normed) = x.add_rms(&delta, &gain, 1e-6)?;
+            let reference = normed.pack(Packing::Rotate, LinearPrecision::Int8)?;
+            let (actual, packed) = x.add_rms_pack_2048(&delta, &gain, 1e-6)?;
+            assert_eq!(actual.to_f32()?, stream.to_f32()?);
+            assert_eq!(packed.scales.to_f32()?, reference.scales.to_f32()?);
+            assert_eq!(packed.buffer.to_bytes()?, reference.buffer.to_bytes()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_matches_separate_add_and_concat() {
+        let device = Device::new().unwrap();
+        let make = |rows, cols, offset| {
+            let data: Vec<_> = (0..rows * cols).map(|i| (i as f32 - offset) / 17.0).collect();
+            Array::from_f32(&device, rows, cols, &data).unwrap()
+        };
+        let prefix = make(5, 37, 20.0);
+        let time = make(1, 37, 9.0);
+        let input = make(11, 37, 87.0);
+        let music = make(11, 37, 66.0);
+        let packed = input.dit_pack(&prefix, &time, &music).unwrap();
+        assert!(input.dit_pack(&prefix, &prefix, &music).is_err());
+        assert!(input.dit_pack(&prefix, &time, &time).is_err());
+        let reference = Array::concat(&[prefix, time, input.add(&music).unwrap()], false).unwrap();
+        assert_eq!(packed.shape(), reference.shape());
+        assert_eq!(packed.to_f32().unwrap(), reference.to_f32().unwrap());
+    }
+
+    #[test]
+    fn scan_matches_serial_order_both_directions() -> Result<()> {
+        let device = Device::new()?;
+        let mut rng = 1234u32;
+        let mut make = |rows, cols| {
+            let host: Vec<_> = (0..rows * cols)
+                .map(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng as i32) as f32 * 4.0e-10
+                })
+                .collect();
+            Array::from_f32(&device, rows, cols, &host)
+        };
+        let heads = 16;
+        let width = heads * 128;
+        let conv = make(3 * width, 4)?;
+        let bias = make(1, heads)?;
+        let decay = Array::from_f32(&device, 1, heads, &vec![-0.25; heads])?;
+        let norm = make(1, 128)?;
+        for len in [3, 127, 945] {
+            let qkv = make(len, 3 * width)?;
+            let a = make(len, heads)?;
+            let b = make(len, heads)?;
+            let z = make(len, width)?;
+            for reverse in [false, true] {
+                let run = |parallel| {
+                    qkv.gdn_scan_impl(
+                        &a, &b, &z, &conv, &bias, &decay, &norm, heads, 128, 128, heads, len,
+                        reverse, 0, parallel,
+                    )
+                    .map(|(y, q)| (y, q.unwrap()))
+                };
+                let (old, old_q) = run(false)?;
+                device.synchronize()?;
+                let now = std::time::Instant::now();
+                let _ = run(false)?;
+                device.synchronize()?;
+                let serial = now.elapsed();
+                let (new, new_q) = run(true)?;
+                device.synchronize()?;
+                let now = std::time::Instant::now();
+                let _ = run(true)?;
+                device.synchronize()?;
+                eprintln!(
+                    "len={len} reverse={reverse} serial={serial:?} parallel={:?}",
+                    now.elapsed()
+                );
+                if len < 200 {
+                    for parallel in [false, true] {
+                        for start in [1, len] {
+                            let (y, q) = qkv.gdn_scan_impl(
+                                &a, &b, &z, &conv, &bias, &decay, &norm, heads, 128, 128, heads,
+                                len, reverse, start, parallel,
+                            )?;
+                            assert_eq!(old.to_f32()?, y.to_f32()?);
+                            if start == len {
+                                assert!(q.is_none());
+                            } else {
+                                assert_eq!(q.unwrap().to_f32()?, &old_q.to_f32()?[start * width..]);
+                            }
+                        }
+                    }
+                }
+                for (label, left, right) in [("q", old_q, new_q), ("gated", old, new)] {
+                    for (i, (x, y)) in left.to_f32()?.iter().zip(right.to_f32()?).enumerate() {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "{label} i={i} len={len} reverse={reverse} {x} != {y}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

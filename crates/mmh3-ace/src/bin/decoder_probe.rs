@@ -1,5 +1,5 @@
 //! Decode a latent slice with configurable chunking for artifact tests.
-//! Usage: decoder_probe --latent file.bin --start F --frames N --chunk C --overlap O --out file.wav
+//! Usage: decoder_probe --latent file.bin --start F --frames N --chunk C --overlap O --out file.wav [--raw file.f32] [--pool-mib N]
 use mmh3_ace::config::{read_json, DecoderConfig};
 use mmh3_ace::decoder_metal::SpecDecoderMetal;
 use mmh3_metal::Device;
@@ -52,9 +52,16 @@ fn main() {
     let slice = &latent[start * 128..(start + frames) * 128];
     let dec_cfg =
         DecoderConfig::parse(&read_json(&root.join("decoder/config.json")).unwrap()).unwrap();
-    let device = Device::shared().unwrap();
+    let device = match arg_value(&args, "--pool-mib") {
+        Some(mib) => {
+            let bytes = mib.parse::<usize>().unwrap().checked_mul(1 << 20).unwrap();
+            Device::with_pool_limit(bytes)
+        }
+        None => Device::shared(),
+    }
+    .unwrap();
     let decoder = SpecDecoderMetal::open(
-        device,
+        device.clone(),
         &root.join("decoder/weights.safetensors"),
         dec_cfg.width,
         chunk,
@@ -62,7 +69,16 @@ fn main() {
         dec_cfg.samples_per_latent,
     )
     .unwrap();
+    let start_time = std::time::Instant::now();
     let wav = decoder.decode(slice).unwrap();
-    eprintln!("decoded {} frames chunk={chunk} overlap={overlap}: {} samples", frames, wav.len() / 2);
+    let elapsed = start_time.elapsed().as_secs_f64();
+    eprintln!("decoded {frames} frames chunk={chunk} overlap={overlap}: {} samples in {elapsed:.4}s", wav.len() / 2);
+    if std::env::var_os("MMH3_ACE_PROFILE").is_some() {
+        eprintln!("Decoder Metal stats {:?}", device.stats());
+    }
+    if let Some(path) = arg_value(&args, "--raw") {
+        let bytes: Vec<_> = wav.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
     write_wav_pcm16(&out_path, &wav, 48000, 2);
 }

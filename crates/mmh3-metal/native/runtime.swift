@@ -52,7 +52,8 @@ private final class Context {
         didSet { pooled(pooledBytes - oldValue) }
     }
 
-    // The pool holds buffers up to half of what the device recommends one process fill, up to 8 GB.
+    // Each context can lower its own reuse budget, capped at half of the recommended
+    // working set and 8 GiB. Live allocations do not count against this limit.
     // A DiT block allocates the same few outputs of gigabytes each, and a fresh one costs its pages
     // on first touch, so the pool gains most when it holds all of them.
     let poolLimit: Int
@@ -63,7 +64,7 @@ private final class Context {
     var executionError: Error?
     let name: UnsafeMutablePointer<CChar>
 
-    init(source: String, tensorSource: String) throws {
+    init(source: String, tensorSource: String, maxPoolBytes: Int) throws {
         self.tensorSource = tensorSource
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw BridgeError.message("No Metal GPU is available")
@@ -71,7 +72,7 @@ private final class Context {
 
         self.device = device
         self.queue = queue
-        poolLimit = min(Int(device.recommendedMaxWorkingSetSize) / 2, 8 << 30)
+        poolLimit = min(Int(device.recommendedMaxWorkingSetSize) / 2, 8 << 30, maxPoolBytes)
         let options = MTLCompileOptions()
         options.mathMode = .safe
         library = try device.makeLibrary(source: source, options: options)
@@ -393,10 +394,22 @@ func metalOutOfMemory() -> Bool {
 func metalCreate(_ source: UnsafePointer<CChar>, _ tensorSource: UnsafePointer<CChar>)
     -> UnsafeMutableRawPointer?
 {
+    metalCreateBounded(source, tensorSource, Int.max)
+}
+
+@_cdecl("mmh3_metal_create_bounded")
+func metalCreateBounded(
+    _ source: UnsafePointer<CChar>, _ tensorSource: UnsafePointer<CChar>, _ maxPoolBytes: Int
+)
+    -> UnsafeMutableRawPointer?
+{
     autoreleasepool {
         do {
             return try Unmanaged.passRetained(
-                Context(source: String(cString: source), tensorSource: String(cString: tensorSource))
+                Context(
+                    source: String(cString: source), tensorSource: String(cString: tensorSource),
+                    maxPoolBytes: maxPoolBytes
+                )
             )
             .toOpaque()
         } catch {

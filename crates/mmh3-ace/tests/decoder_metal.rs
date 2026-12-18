@@ -61,3 +61,30 @@ fn metal_decoder_matches_official_wav() {
         .fold(0.0f32, f32::max);
     assert!(maxdiff < 5e-3, "maxdiff={maxdiff}");
 }
+
+// Decode the same windows independently, without trimming the network.
+// The last window moves back from the regular hop, making its overlap
+// substantially larger than the configured odd overlap.
+#[test]
+fn trimmed_chunks_match_independently_decoded_windows() {
+    let ace = ace_dir();
+    let path = ace.join("decoder_latent.bin");
+    let weights = ace.join("models/decoder/weights.safetensors");
+    if !path.is_file() || !weights.is_file() {
+        return;
+    }
+    let source = read_f32(&path);
+    let latent: Vec<_> = source.iter().copied().cycle().take(21 * 128).collect();
+    let decoder = SpecDecoderMetal::open(Device::shared().unwrap(), &weights, 128, 12, 5, 1920).unwrap();
+    let combined = decoder.decode(&latent).unwrap();
+    let mut expected = Vec::new();
+    for (start, from, to) in [(0, 0, 10), (7, 3, 10), (9, 8, 12)] {
+        let whole = decoder.decode(&latent[start * 128..(start + 12) * 128]).unwrap();
+        expected.extend_from_slice(&whole[from * 3840..to * 3840]);
+    }
+    assert_eq!(combined.len(), 21 * 3840);
+    assert_eq!(combined.len(), expected.len());
+    for (i, (a, b)) in combined.iter().zip(expected).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "interleaved sample {i}");
+    }
+}

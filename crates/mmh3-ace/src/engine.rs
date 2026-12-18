@@ -5,7 +5,7 @@
 //! applied as a prefix rewrite + resample, as upstream; metadata
 //! parsing is a small YAML-subset reader).
 
-use crate::dit_cpu::{flow_sample, seeded_noise};
+use crate::dit_cpu::{seeded_noise, try_flow_sample};
 use crate::dit_metal::DitMetal;
 use crate::lm::Stage;
 use crate::lm_metal::LmMetal;
@@ -18,10 +18,10 @@ pub const MAX_DURATION_SECONDS: f64 = 600.0;
 pub const MIN_AUTOMATIC_DURATION_SECONDS: f64 = 30.0;
 pub const MUSIC_TOKEN_RATE_HZ: f64 = 25.0;
 const COT_RETRY_SEED_STRIDE: u64 = 1_000_003;
-const CONTEXT: usize = 256;
-const HOP: usize = 512;
-const WINDOW_FRAMES: usize = 768;
-const REDO: usize = 16;
+pub(crate) const CONTEXT: usize = 256;
+pub(crate) const HOP: usize = 512;
+pub(crate) const WINDOW_FRAMES: usize = 768;
+pub(crate) const REDO: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct SongOptions {
@@ -279,6 +279,19 @@ pub fn generate_tokens(
     bounds: (u64, u64),
     opts: &SongOptions,
 ) -> MR<SongTokens> {
+    generate_tokens_inner(lm, drafter, tok, bounds, opts, None)
+}
+
+/// The first committed code carries the completed conditioning. Each
+/// subsequent notification is another irrevocable music code.
+pub(crate) fn generate_tokens_inner(
+    lm: &mut LmMetal,
+    drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
+    tok: &Tokenizer,
+    bounds: (u64, u64),
+    opts: &SongOptions,
+    mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
+) -> MR<SongTokens> {
     let seed = opts.seed;
     let user = prepare_user_prompt(&opts.caption, &opts.lyrics);
     let chat_for = |abc: bool| {
@@ -303,9 +316,10 @@ pub fn generate_tokens(
 
     // ---- plan (with retries and given-field forcing) ----
     let chat = chat_for(opts.abc);
+    let chat_ids: Vec<u64> = tok.encode(&chat).into_iter().map(u64::from).collect();
     let mut attempt = 0u64;
     let (plan, meta, duration, music_limit) = loop {
-        let mut prefix_ids: Vec<u64> = tok.encode(&chat).iter().map(|&i| i as u64).collect();
+        let mut prefix_ids = chat_ids.clone();
         let mut seeded_text = String::new();
         if let Some((_, bpm)) = given.iter().find(|(k, _)| *k == "bpm") {
             seeded_text = format!("<think>\nbpm: {bpm}\n");
@@ -327,7 +341,7 @@ pub fn generate_tokens(
                     break;
                 }
                 Some(cut) => {
-                    let mut cont: Vec<u64> = tok.encode(&chat).iter().map(|&i| i as u64).collect();
+                    let mut cont = chat_ids.clone();
                     cont.extend(tok.encode(&cut).iter().map(|&i| i as u64));
                     let (_i2, text2) = lm.generate_stage(&cont, 1024, Stage::Plan, plan_seed, tok, Some("</think>"), opts.greedy, opts.temp_override, opts.top_p_override)?;
                     full_text = format!("{cut}{text2}");
@@ -407,50 +421,50 @@ pub fn generate_tokens(
 
     // ---- music tokens ----
     let prefix_ids: Vec<u64> = tok.encode(&music_prefix_text).iter().map(|&i| i as u64).collect();
-    let mut drafter = drafter;
-    let (ids, _text) = if opts.dspark {
-        match drafter.as_deref_mut() {
-            Some(d) => {
-                let mut sampling = if opts.greedy {
-                    crate::generate::Sampling::greedy()
-                } else {
-                    crate::generate::Sampling::defaults(Stage::Music)
-                };
-                if let Some(t) = opts.temp_override {
-                    sampling.temperature = t.clamp(0.05, 2.0);
-                }
-                if let Some(p) = opts.top_p_override {
-                    sampling.top_p = p.clamp(0.0, 1.0);
-                }
-                let (ids, stats) = generate_music_speculative(
-                    lm,
-                    d,
-                    &prefix_ids,
-                    music_limit,
-                    seed + 1,
-                    &sampling,
-                    opts.greedy,
-                    bounds,
-                )?;
-                eprintln!(
-                    "DSpark: {} rounds, {}/{} draft tokens accepted ({:.1}%)",
-                    stats.rounds,
-                    stats.accepted_drafts,
-                    stats.proposed,
-                    if stats.proposed > 0 {
-                        100.0 * stats.accepted_drafts as f32 / stats.proposed as f32
-                    } else {
-                        0.0
-                    }
-                );
-                (ids, String::new())
-            }
-            None => lm.generate_stage(&prefix_ids, music_limit, Stage::Music, seed + 1, tok, None, opts.greedy, opts.temp_override, opts.top_p_override)?,
-        }
-    } else {
-        lm.generate_stage(&prefix_ids, music_limit, Stage::Music, seed + 1, tok, None, opts.greedy, opts.temp_override, opts.top_p_override)?
-    };
+    let drafter = if opts.dspark { drafter } else { None };
+    if drafter.is_some() && bounds != lm.music_range() {
+        return Err("drafter and target music ranges differ".into());
+    }
+    let mut sampling = crate::generate::Sampling::defaults(Stage::Music);
+    if let Some(t) = opts.temp_override {
+        sampling.temperature = t.clamp(0.05, 2.0);
+    }
+    if let Some(p) = opts.top_p_override {
+        sampling.top_p = p.clamp(0.0, 1.0);
+    }
+    if opts.greedy {
+        sampling = crate::generate::Sampling::greedy();
+    }
     let (first, last) = bounds;
+    let streaming = emit.is_some();
+    let mut notify = |token| {
+        if (first..=last).contains(&token) {
+            if let Some(send) = &mut emit {
+                send(&condition, token - first)?;
+            }
+        }
+        Ok(())
+    };
+    let report = drafter.is_some();
+    let (ids, _, stats) = lm.generate_ids(
+        &prefix_ids,
+        music_limit,
+        Stage::Music,
+        seed + 1,
+        &sampling,
+        None,
+        drafter,
+        if streaming { Some(&mut notify) } else { None },
+    )?;
+    if report {
+        eprintln!(
+            "DSpark: {} rounds, {}/{} draft tokens accepted ({:.1}%)",
+            stats.rounds,
+            stats.accepted_drafts,
+            stats.proposed,
+            100.0 * stats.accepted_drafts as f32 / stats.proposed.max(1) as f32
+        );
+    }
     let codes: Vec<u64> = ids
         .iter()
         .filter(|&&id| (first..=last).contains(&id))
@@ -483,8 +497,39 @@ pub fn render_windows(
     shift: f32,
 ) -> MR<Vec<f32>> {
     let mut latent: Vec<f32> = Vec::new();
-    let mut previous = 0usize;
-    let noise768 = seeded_noise(WINDOW_FRAMES, seed);
+    let noise = seeded_noise(WINDOW_FRAMES, seed);
+    append_windows(
+        dit,
+        codes,
+        silence,
+        prompt_h,
+        lyric_h,
+        &noise,
+        nfe,
+        shift,
+        &mut latent,
+    )?;
+    Ok(latent)
+}
+
+/// Each call ends at a full window boundary or the true end of the song.
+/// The final REDO rows remain private until a successor locks them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_windows(
+    dit: &DitMetal,
+    codes: &[u64],
+    silence: &[f32],
+    prompt_h: &[f32],
+    lyric_h: &[f32],
+    noise768: &[f32],
+    nfe: usize,
+    shift: f32,
+    latent: &mut Vec<f32>,
+) -> MR<()> {
+    if nfe < 2 {
+        return Err("AB3 requires at least two evaluations".into());
+    }
+    let mut previous = latent.len() / 128;
     loop {
         let available = codes.len();
         if available <= previous {
@@ -508,7 +553,8 @@ pub fn render_windows(
         let mask = vec![1u64; frames];
         let reference_ref = &reference;
         let noise_ref = &noise[..locked * 128];
-        let mut predict = |x0: &[f32], eps: &[f32], t: f32| -> Vec<f32> {
+        let window = dit.prepare_window(&source, &mask, window_codes, prompt_h, lyric_h)?;
+        let mut predict = |x0: &[f32], eps: &[f32], t: f32| -> MR<Vec<f32>> {
             let mut state: Vec<f32> = x0
                 .iter()
                 .zip(eps)
@@ -519,10 +565,9 @@ pub fn render_windows(
                     state[i] = (1.0 - t) * reference_ref[i] + t * noise_ref[i];
                 }
             }
-            dit.forward(&state, &source, &mask, window_codes, t, prompt_h, lyric_h)
-                .unwrap()
+            dit.predict(&window, &state, t)
         };
-        let mut result = flow_sample("ab3", &mut predict, &noise[..frames * 128], nfe, shift);
+        let mut result = try_flow_sample("ab3", &mut predict, noise, nfe, shift)?;
         if locked > 0 {
             result[..locked * 128].copy_from_slice(&reference[..locked * 128]);
         }
@@ -543,7 +588,7 @@ pub fn render_windows(
             break;
         }
     }
-    Ok(latent)
+    Ok(())
 }
 
 /// Verify one DSpark proposal alongside each unfed target token. Only the
