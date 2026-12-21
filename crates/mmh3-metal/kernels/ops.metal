@@ -2603,6 +2603,12 @@ kernel void spec_patch(device const float4 *x, device float4 *cols,
 kernel void spec_activate(device const float4 *x, device const float4 *bias,
                           device const float *alpha, device const float *inv_beta,
                           device float4 *out, constant uint *p, uint i [[thread_position_in_grid]]) {
+    // The first SnakeBeta only feeds a 3x3 filter. Leave unused rows
+    // zero for the MPS boundary slices and the edge packing pass.
+    if (!p[3] && (i < p[4] || i >= p[5])) {
+        out[i] = 0;
+        return;
+    }
     const uint c4 = p[0], f = (i / c4 + p[2]) % p[1];
     float4 v = x[i];
     if (p[3]) v += bias[i % c4];

@@ -13,12 +13,13 @@ kernel void spec_edges(device const float4 *x, device float4 *out, constant uint
     out[i] = bin < w ? x[((row / 16) * w + bin) * c + i % c] : float4(0);
 }
 
-// Pack each 8x8 matrix fragment contiguously in the order consumed
-// by the inner loop. Original weights remain available for MPS tails.
+// Store the 16 fragments consumed by all eight SIMD groups at the same
+// depth next to each other. Keep the original MPS matrix for short tails.
 kernel void spec_weight_tiles(device const float *w, device float *tiles,
                               constant uint *p, uint i [[thread_position_in_grid]]) {
     const uint k = p[0], c = i / k, d = i % k;
-    tiles[(c / 8) * 8 * k + (d / 8) * 64 + (d % 8) * 8 + c % 8] = w[i];
+    const uint block = (c / 128) * 128 * k + (d / 8) * 1024;
+    tiles[block + (c % 128 / 8) * 64 + (d % 8) * 8 + c % 8] = w[i];
 }
 
 // A 32x128 output tile per group. The eight SIMD groups each accumulate
@@ -41,6 +42,7 @@ kernel void spec_direct(device const float *x, device const float *edges,
     const uint src = pixel + p[5];
     const uint height = p[6], stride = p[7], phase = p[8];
     const uint k = 3 * kw * cin;
+    device const float *base = w + (col / N) * N * k + simd * 128;
     simdgroup_float8x8 z[R][C];
     #pragma unroll
     for (uint r = 0; r < R; r++)
@@ -55,12 +57,12 @@ kernel void spec_direct(device const float *x, device const float *edges,
             rows[r] = f < width - 7 ? x + (t * width + f) * cin
                 : edges + (t * 16 + (f == uint(-1) ? 0 : 8)) * cin;
         }
-        #pragma unroll 4
+        #pragma unroll 2
         for (uint d = 0; d < cin; d += 8) {
             simdgroup_float8x8 weights[C];
             #pragma unroll
             for (uint c = 0; c < C; ++c)
-                simdgroup_load(weights[c], w + (col + c * 8) * k + (tap * cin + d) * 8, 8);
+                simdgroup_load(weights[c], base + (tap * cin + d) * N + c * 64, 8);
             #pragma unroll
             for (uint r = 0; r < R; ++r) {
                 simdgroup_float8x8 ax;

@@ -1,4 +1,4 @@
-//! Run the production Music stage on a fixed prompt. Redirect stdout to compare token IDs.
+//! Run Music or the first Plan pass on a fixed prompt. Redirect stdout to compare token IDs.
 use mmh3_ace::config::{LmTextConfig, LoopConfig, read_json};
 use mmh3_ace::lm::Stage;
 use mmh3_ace::lm_metal::LmMetal;
@@ -9,8 +9,12 @@ use std::{path::Path, time::Instant};
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
     let value = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1].as_str());
+    let plan = args.iter().any(|a| a == "--plan");
+    if plan && args.iter().any(|a| a == "--dspark" || a == "--dspark-light") {
+        return Err("DSpark only supports the Music stage".into());
+    }
     let seed = value("--seed")
-        .unwrap_or("43")
+        .unwrap_or(if plan { "42" } else { "43" })
         .parse::<u64>()
         .map_err(|e| e.to_string())?;
     let root = Path::new("ace-music/models/lm");
@@ -22,10 +26,20 @@ fn main() -> Result<(), String> {
         "[Instrumental]",
     );
     let chat = build_chat_prompt_user(&format!("{user}\n\n# Reference\nnone\nuse_abc: false"));
-    let prompt = format!(
-        "{chat}<think>\nbpm: 96\nduration: 30\nkeyscale: C major\ntimesignature: 4\n</think>\n\n"
-    );
-    let prefix: Vec<_> = tok.encode(&prompt).into_iter().map(u64::from).collect();
+    let prefix: Vec<_> = if plan {
+        // Match generate_tokens_inner, including its tokenizer boundary
+        // between the chat and the supplied BPM. Exclude forced-field retries.
+        tok.encode(&chat)
+            .into_iter()
+            .chain(tok.encode("<think>\nbpm: 96\n"))
+            .map(u64::from)
+            .collect()
+    } else {
+        let prompt = format!(
+            "{chat}<think>\nbpm: 96\nduration: 30\nkeyscale: C major\ntimesignature: 4\n</think>\n\n"
+        );
+        tok.encode(&prompt).into_iter().map(u64::from).collect()
+    };
     let dev = Device::shared().unwrap();
     let bounds = cfg.music_token_range();
     let mut drafter = if args.iter().any(|a| a == "--dspark-light") {
@@ -94,10 +108,10 @@ fn main() -> Result<(), String> {
             lm.generate_stage(
                 &prefix,
                 cap,
-                Stage::Music,
+                if plan { Stage::Plan } else { Stage::Music },
                 seed,
                 &tok,
-                None,
+                plan.then_some("</think>"),
                 greedy,
                 None,
                 None,

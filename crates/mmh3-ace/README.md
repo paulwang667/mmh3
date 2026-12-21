@@ -125,6 +125,9 @@ reduction order. Use `--raw path.f32` to compare interleaved floating-point
 samples before PCM16 conversion.
 
 Wide decoder filters are packed lazily into contiguous 8×8 fragments.
+At each depth the 16 fragments used by a threadgroup sit together. The
+first SnakeBeta reads just the requested time span plus the 3×3 filter's
+one-row halo on each side. Other rows are zeroed for boundary reads.
 Both stereo branches and later chunks reuse these GPU buffers. On the
 direct path each threadgroup covers 32 frequency bins and 128 output
 channels. All eight SIMD groups read the same input stripe. This also
@@ -186,6 +189,22 @@ Set `MMH3_ACE_PROFILE=1` and compare the pipeline's `LM loaded` and
 prefix length, time to first token and subsequent decode throughput.
 A request can include multiple planning passes. Compare identical
 prompts and check the output head cache hits for each run.
+
+To time the first planning pass in isolation, load the model once and
+run three seeded draws after a four-token warmup. The example uses the
+same chat and BPM tokenization boundary as generation. It stops at
+`</think>` and excludes follow-up passes that enforce supplied fields.
+Compare the redirected files with `cmp` and compare the `Plan` lines on
+stderr for throughput excluding prefill.
+
+```sh
+MMH3_ACE_PROFILE=1 cargo run --release -p mmh3-ace --example bench_music_lm -- \
+  --plan --seed 42 --tokens 1024 --runs 3 > target/plan.ids
+```
+
+On Apple silicon, large vocabularies use four workers for the independent
+softmax exponentials. Both FP32 sums retain vocabulary order. Small music
+vocabularies keep the serial softmax.
 
 ### Persistent LM weight cache on Apple Silicon
 

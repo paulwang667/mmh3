@@ -311,6 +311,10 @@ impl Array {
         {
             return Err(Error::new("spectral_conv_snake shape mismatch".into()));
         }
+        // One additional time row on each side covers every 3x3 tap.
+        let row_vectors = width * (self.cols / 4);
+        let begin = time.start.saturating_sub(1) * row_vectors;
+        let end = (time.end + 1).min(self.rows / width) * row_vectors;
         let activate = |x: &Self, out: &Self, first: usize, add: bool| {
             self.device().run(
                 "spec_activate",
@@ -321,7 +325,14 @@ impl Array {
                     &inv_beta.buffer,
                     &out.buffer,
                 ],
-                &[(x.cols / 4) as u32, width as u32, first as u32, add as u32],
+                &[
+                    (x.cols / 4) as u32,
+                    width as u32,
+                    first as u32,
+                    add as u32,
+                    begin as u32,
+                    end as u32,
+                ],
                 x.len() / 4,
                 false,
             )
@@ -910,6 +921,15 @@ mod tests {
             .conv2d_im2col(&kernel, &bias, cin, h, w, cout, 3, 3, 1, 1)?
             .snake_beta(&alpha, &beta, 0)?;
         exact(&actual, &reference.reshape(cout, h * w)?.transpose()?);
+
+        // Both ends of each crop need the adjacent input row, even for
+        // a single retained row inside a larger MPS product.
+        let filter = SpectralWeight::new(kernel);
+        for span in [0..2, 4..5, 3..10, h - 2..h] {
+            let clipped = input.spectral_conv_snake(&alpha, &beta, &filter, &bias, span.clone())?;
+            let owned = |x: &Array| x.slice(span.start * w, span.len() * w, 0, cout);
+            exact(&owned(&clipped)?, &owned(&actual)?);
+        }
 
         let out = Array::from_f32(&device, 2, 49 * cout, &values(98 * cout, 15))?;
         let offset = Array::from_f32(&device, 1, 2, &values(2, 16))?;

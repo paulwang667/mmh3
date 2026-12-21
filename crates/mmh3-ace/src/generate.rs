@@ -186,9 +186,10 @@ pub fn pick_greedy(
 fn sample_top(probs: &[f32], k: usize, p: f64, draw: f32) -> u64 {
     let mut top: Vec<usize> = Vec::with_capacity(k);
     let mut total = 0.0f32;
+    let mut cutoff = f32::NEG_INFINITY;
     for (i, &v) in probs.iter().enumerate() {
         total += v;
-        if top.len() == k && v <= probs[top[k - 1]] {
+        if v <= cutoff {
             continue;
         }
         let at = top.partition_point(|&id| probs[id] >= v);
@@ -196,6 +197,9 @@ fn sample_top(probs: &[f32], k: usize, p: f64, draw: f32) -> u64 {
             top.pop();
         }
         top.insert(at, i);
+        if top.len() == k {
+            cutoff = probs[top[k - 1]];
+        }
     }
     if p < 1.0 {
         let mut sum = 0.0f32;
@@ -270,6 +274,43 @@ pub(crate) fn pick_projected(
     draw_masked(scores, history, cfg, rng)
 }
 
+// The text head has about 250k entries. Only the elementwise exponentials
+// are independent. Keep both the normalization sum and the later sampling
+// sum in vocabulary order, including the FP32 divisions between them.
+fn text_softmax(scores: &mut [f32]) {
+    const LANES: usize = 8;
+    let mut maxima = [f32::NEG_INFINITY; LANES];
+    let mut chunks = scores.chunks_exact(LANES);
+    for chunk in &mut chunks {
+        for i in 0..LANES {
+            maxima[i] = maxima[i].max(chunk[i]);
+        }
+    }
+    let max = maxima
+        .into_iter()
+        .chain(chunks.remainder().iter().copied())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let exp = |slice: &mut [f32]| {
+        for x in slice {
+            *x = (*x - max).exp();
+        }
+    };
+    let size = scores.len().div_ceil(4).max(1);
+    std::thread::scope(|scope| {
+        let (first, rest) = scores.split_at_mut(size);
+        for chunk in rest.chunks_mut(size) {
+            scope.spawn(move || exp(chunk));
+        }
+        exp(first);
+    });
+    let sum: f32 = scores.iter().copied().sum();
+    if sum > 0.0 {
+        for x in scores {
+            *x /= sum;
+        }
+    }
+}
+
 fn draw_masked(masked: &mut [f32], history: &[u64], cfg: &Sampling, rng: &mut Rng) -> u64 {
     apply_window_penalty(masked, history, cfg.penalty, cfg.window);
     let temp = cfg.temperature.max(1e-5) as f32;
@@ -278,7 +319,11 @@ fn draw_masked(masked: &mut [f32], history: &[u64], cfg: &Sampling, rng: &mut Rn
             *v /= temp;
         }
     }
-    softmax_in_place(masked);
+    if masked.len() >= 131_072 && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        text_softmax(masked);
+    } else {
+        softmax_in_place(masked);
+    }
     if (1..=128).contains(&cfg.top_k) && cfg.top_k < masked.len() && cfg.top_p.is_finite() {
         return sample_top(masked, cfg.top_k, cfg.top_p, rng.next_f64() as f32);
     }
@@ -380,6 +425,24 @@ pub fn apply_mask_pub(logits: &mut [f32], stage: crate::lm::Stage, bounds: (u64,
 #[cfg(test)]
 mod sampling_tests {
     use super::*;
+
+    #[test]
+    fn text_softmax_matches_scalar_probabilities() {
+        for n in [131072, 248077, 248080] {
+            let mut logits: Vec<_> = (0..n)
+                .map(|i| match i % 103 {
+                    0 => f32::NEG_INFINITY,
+                    1 => -200.0,
+                    _ => ((i * 23) % 997) as f32 / 37.0 - 11.0,
+                })
+                .collect();
+            logits[n - 1] = 17.0;
+            let mut reference = logits.clone();
+            softmax_in_place(&mut reference);
+            text_softmax(&mut logits);
+            assert!(logits.iter().zip(reference).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
 
     #[test]
     fn projected_draw_preserves_mask_stops_penalty_and_rng() {

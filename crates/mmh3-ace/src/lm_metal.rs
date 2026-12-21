@@ -1106,7 +1106,9 @@ impl LmMetal {
         let mut ids: Vec<u64> = Vec::new();
         let mut text = String::new();
         let sample = |scores: &mut [f32], history: &[u64], rng: &mut Rng| -> MR<u64> {
-            if !scores.iter().all(|v| v.is_finite()) {
+            // Each candidate must be finite. Avoid a short-circuit branch per
+            // vocabulary entry so LLVM can vectorize the full check.
+            if !scores.iter().fold(true, |ok, v| ok & v.is_finite()) {
                 return Err(format!(
                     "non-finite {stage:?} logits at position {}",
                     prefix_ids.len() + history.len()
