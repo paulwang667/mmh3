@@ -53,6 +53,123 @@ English arrangement description (genre, vocal types, per-section
 instrumentation arc, mood); lyrics use section tags with vocal cues,
 e.g. `[Verse 1 - Male Lead, Intimate Piano]`, `[Chorus - Duet, Lush Strings]`.
 
+## Resident generation and early listening
+
+Build the Rust server and preview client on macOS. Start the server in
+one terminal and leave it running between takes.
+
+```sh
+cargo build --release -p mmh3-ace --bin serve --example preview
+target/release/serve --resident --models-root ace-music/models --port 8000
+```
+
+In another terminal, stream stereo PCM16 to a player. This example uses
+ffplay. The Rust example also works without a player by redirecting its
+stdout to a raw file. Its timing and request ID go to stderr.
+
+```sh
+echo '{"caption":"Solo piano, gentle flowing arpeggios","lyrics":"[Instrumental]","duration":30,"abc":false,"seed":42,"music_seed":43,"request_id":"piano-1","stream":true,"audio":{"format":"pcm16"}}' |
+  target/release/examples/preview 127.0.0.1:8000 |
+  ffplay -nodisp -autoexit -loglevel error -f s16le -sample_rate 48000 -ch_layout stereo -i pipe:0
+```
+
+Run the same prompt with `"music_seed":123` for another take. The default
+music seed is the request seed plus one. The original seed still controls
+planning, ABC and diffusion noise. The client prints the arrival time of
+the first PCM and the earliest estimated start for uninterrupted playback.
+They can differ by several seconds. The player may buffer additional audio.
+
+* `--resident` lazily keeps one LM, DiT, decoder and their tokenizers on
+  the server's three Metal queues. A single request runs at a time.
+  When a different plan is needed, the server keeps the LM, releases
+  DiT and the decoder to make room for planning, then reloads them
+  while the LM generates music codes.
+  The last successful plan and exact music prefix can remain in memory,
+  including prompt and lyric data. Run this mode on a trusted local
+  instance and restart to clear the cache or replace model files.
+  Without this flag each request releases its models.
+* An identical planning request may reuse its completed plan. The music
+  prefix must match token for token to reuse unsampled logits and model
+  state. Each take gets its own recurrent buffers, RNG, decoder cursor
+  and latent sequence. DSpark bypasses the music prefill snapshot.
+* With `stream: true` and `audio.format: "pcm16"`, decode each SSE
+  `choices[0].delta.audio.data` as base64. Concatenate in order as
+  48 kHz interleaved stereo signed little-endian 16-bit samples without
+  a header. Audio may precede the transcript. By default the LM yields at the first
+  complete 256-code window until the first PCM callback. Only stable
+  frames are decoded. A short song may need EOF before it can be heard.
+  For a complete WAV and the paced schedule, omit the format or use
+  `"wav"`.
+* Cancel an active or queued request from a second connection, using its
+  SSE ID or the optional caller-supplied `request_id` (1–128 ASCII
+  letters, digits, underscores or hyphens). Active IDs must be unique.
+
+```sh
+curl -X POST http://127.0.0.1:8000/v1/chat/completions/piano-1/cancel
+```
+
+A successful cancellation acknowledges the signal. The stream ends with
+`finish_reason: "cancelled"` and `[DONE]`. Stop the local player to discard
+audio it has already buffered. A failed SSE write, including a heartbeat,
+also signals cancellation. Non-streaming callers can supply a request ID
+to cancel before the response arrives. Workers check at model load, token,
+layer and decoder boundaries. GPU commands already submitted may finish.
+No partial WAV is returned as a successful non-streaming response.
+
+### Startup and continuous PCM
+
+For a dedicated local server, add `--preload` to `--resident`. The server
+loads the LM, tokenizer, text head and BF16 planning projections before
+listening. This increases startup time and idle memory. No prompt has
+been seen yet. Without the flag the service still loads lazily.
+
+Once a user has settled on the arrangement, the application can prepare
+it before they choose a take. Send a non-streaming request to the same
+resident instance. Keep the planning fields identical when listening.
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"caption":"Bright brass quartet and walking bass","lyrics":"[Instrumental]","seed":19,"duration":12,"abc":false,"prepare_only":true}'
+
+echo '{"caption":"Bright brass quartet and walking bass","lyrics":"[Instrumental]","seed":19,"duration":12,"abc":false,"stream":true,"audio":{"format":"pcm16","playback":"continuous"}}' |
+  target/release/examples/preview 127.0.0.1:8000 |
+  ffplay -nodisp -autoexit -loglevel error -f s16le -sample_rate 48000 -ch_layout stereo -i pipe:0
+```
+
+Preparation returns `id`, `prepared: true` and `plan`. It runs planning
+(including ABC when enabled) and saves the unsampled music prefix, except
+that DSpark prepares only the plan. It neither chooses music codes nor
+renders audio. A different plan may evict the prepared one. Supply a
+request ID to cancel preparation like any other non-streaming request.
+A non-resident instance rejects preparation with HTTP 400. A cancelled
+non-streaming request returns HTTP 409. Once the request has ended, a
+later cancellation of that ID returns HTTP 404. Account for preparation
+time when measuring a new idea from submission.
+
+The optional `audio.playback` field applies only to streaming PCM16.
+
+* `immediate` (default) prioritizes hearing the first chunk. The LM yields
+  while DiT and the decoder finish that chunk. A later chunk can be late.
+* `continuous` schedules the first decode closer to the second diffusion
+  window. This trades some first-chunk latency for playback headroom.
+  Paced takes buffer the first two stable chunks together (8.32 s of
+  audio). Short takes with enough headroom keep the immediate schedule. The
+  estimate targets the M5 with 16 diffusion steps and the standard decoder.
+  When decoding the first chunk takes at least 75% of its audio duration,
+  the server also holds initial PCM until the final latent window makes
+  it possible to estimate the remaining decode work, or until it has at
+  least 30 seconds queued. Slow devices may wait until the last chunk.
+  Duration guides scheduling only. EOS determines the actual end.
+  Playback can still stall on slow hardware, under load or on longer
+  songs. Neither mode changes sampling, step count, overlap or PCM.
+
+The example reports seconds to first PCM, earliest estimated continuous
+start, and `stall` (the extra startup buffer needed for that trace).
+`playout_margin` is the minimum time left before a subsequent packet
+would miss its deadline at 48 kHz. A negative value indicates a gap.
+Redirect stdout to a file for arrival measurements without a slow player.
+
 ## Full-song scheduling
 
 Full generation uses three Metal queues. Each worker owns its buffers.
@@ -65,7 +182,7 @@ The LM sends confirmed codes after 256 tokens, then every 512 tokens and
 at the actual end of the song. Each channel holds one pending batch.
 DiT keeps 16 revisable frames private until the next window or EOF. The
 decoder waits for sufficient right context before emitting stereo PCM.
-The HTTP service waits for both the actual WAV length and the first PCM
+The WAV endpoint waits for both the actual WAV length and the first PCM
 samples before sending audio. Concatenating the SSE audio payloads produces
 one WAV file.
 

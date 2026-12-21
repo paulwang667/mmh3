@@ -638,6 +638,8 @@ pub struct LmMetal {
     music_gpu: std::cell::OnceCell<LinAlg>,
     text_gpu: std::cell::OnceCell<LinAlg>,
     block_cache: std::cell::OnceCell<std::collections::HashMap<usize, FpBlockLayer>>,
+    pub(crate) reuse_music_prefill: bool,
+    music_prefill: Option<MusicPrefill>,
     pub capture_layers: bool,
     pub layer_outputs: Vec<Vec<f32>>,
 }
@@ -671,6 +673,7 @@ impl LmMetal {
             let mut linear_layers = std::collections::HashMap::new();
             let mut full_layers = std::collections::HashMap::new();
             for physical in range {
+                crate::pipeline::check_cancelled()?;
                 if cfg.layer_types[physical] == "linear_attention" {
                     linear_layers.insert(
                         physical,
@@ -695,7 +698,10 @@ impl LmMetal {
                 && cfg.num_layers >= 2
                 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
             let mid = if split { cfg.num_layers / 2 } else { cfg.num_layers };
-            let back = split.then(|| scope.spawn(move || load_layers(mid..cfg.num_layers)));
+            let back = split.then(|| {
+                let cancel = crate::pipeline::Cancellation::current();
+                scope.spawn(move || cancel.enter(|| load_layers(mid..cfg.num_layers)))
+            });
             let (mut linear_layers, mut full_layers) = load_layers(0..mid)?;
             if let Some(job) = back {
                 let (linear, full) = job.join().map_err(|_| "LM layer worker panicked")??;
@@ -749,9 +755,24 @@ impl LmMetal {
             music_gpu: std::cell::OnceCell::new(),
             text_gpu,
             block_cache: std::cell::OnceCell::new(),
+            reuse_music_prefill: false,
+            music_prefill: None,
             capture_layers: false,
             layer_outputs: Vec::new(),
         })
+    }
+
+    // Populate the planning projections before accepting a request. No
+    // prompt, recurrent state, sampling or music generation is involved.
+    pub(crate) fn preload_planning(&self) -> MR<()> {
+        self.block_layer(0)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_request(&mut self) {
+        self.reset();
+        self.block_cache.take();
+        self.text_gpu.take();
     }
 
     pub fn reset(&mut self) {
@@ -1037,6 +1058,13 @@ impl LmMetal {
         Ok(())
     }
 
+    pub(crate) fn prepare_music_prefix(&mut self, prefix: &[u64]) -> MR<()> {
+        self.reuse_music_prefill = true;
+        self.generate_inner(prefix, 1, Stage::Music, 0, &Sampling::defaults(Stage::Music),
+            None, None, None, true)?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_ids(
         &mut self,
@@ -1046,8 +1074,24 @@ impl LmMetal {
         seed: u64,
         sampling: &Sampling,
         marker: Option<(&mmh3_core::tokenizer::Tokenizer, &str)>,
+        drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
+        on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
+    ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
+        self.generate_inner(prefix_ids, cap, stage, seed, sampling, marker, drafter, on_music, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_inner(
+        &mut self,
+        prefix_ids: &[u64],
+        cap: usize,
+        stage: Stage,
+        seed: u64,
+        sampling: &Sampling,
+        marker: Option<(&mmh3_core::tokenizer::Tokenizer, &str)>,
         mut drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
         mut on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
+        prepare_only: bool,
     ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
         const TAPS: &[usize] = &[1, 6, 23, 26, 29];
         let mut stats = crate::engine::SpecStats::default();
@@ -1069,31 +1113,61 @@ impl LmMetal {
         let offset = StageWindow::new(stage, bounds).offset as usize;
         // Do not sample or advance the seed until prefill has produced finite
         // scores. A retry starts a fresh session with per-layer GPU fences.
-        let (mut hidden, mut first_scores) = checked_prefill(|isolated| {
+        // A take changes the RNG, never the unsampled prefill. Cache a
+        // single exact prefix only. DSpark needs its own taps and context.
+        let cacheable = self.reuse_music_prefill && stage == Stage::Music
+            && drafter.is_none() && cap > 0 && !self.capture_layers;
+        let (mut hidden, mut first_scores) = if cacheable
+            && let Some(saved) = &self.music_prefill
+            && saved.ids == prefix_ids
+        {
+            let result = (saved.hidden.clone(), saved.logits.clone());
+            let state = saved.fork()?;
             self.reset();
-            if let Some(d) = drafter.as_deref_mut() {
-                d.reset_context();
-            }
-            let mut position = 0usize;
-            let mut hidden = None;
-            for chunk in prefix_ids.chunks(256) {
-                let layers = if drafter.is_some() { TAPS } else { &[] };
-                let (hs, taps) = self.prefill_gpu(position, chunk, layers, isolated)?;
+            self.restore(state);
+            if profile.is_some() { eprintln!("LM music prefill reused"); }
+            result
+        } else {
+            if cacheable { self.music_prefill = None; }
+            let result = checked_prefill(|isolated| {
+                self.reset();
                 if let Some(d) = drafter.as_deref_mut() {
-                    let context = err(Array::concat(&taps, true))?;
-                    d.append_gpu(&context, position)?;
+                    d.reset_context();
                 }
-                hidden = Some(row(&hs, chunk.len() - 1)?);
-                position += chunk.len();
+                let mut position = 0usize;
+                let mut hidden = None;
+                for chunk in prefix_ids.chunks(256) {
+                    let layers = if drafter.is_some() { TAPS } else { &[] };
+                    let (hs, taps) = self.prefill_gpu(position, chunk, layers, isolated)?;
+                    if let Some(d) = drafter.as_deref_mut() {
+                        let context = err(Array::concat(&taps, true))?;
+                        d.append_gpu(&context, position)?;
+                    }
+                    hidden = Some(row(&hs, chunk.len() - 1)?);
+                    position += chunk.len();
+                }
+                let hidden = hidden.ok_or("generate_stage: empty prefix")?;
+                let scores = if cap > 0 {
+                    self.stage_logits(&hidden, offset)?
+                } else {
+                    Vec::new()
+                };
+                Ok((hidden, scores))
+            })?;
+            if cacheable {
+                self.music_prefill = Some(MusicPrefill {
+                    ids: prefix_ids.to_vec(),
+                    hidden: result.0.clone(),
+                    logits: result.1.clone(),
+                    state: self.snapshot()?,
+                });
             }
-            let hidden = hidden.ok_or("generate_stage: empty prefix")?;
-            let scores = if cap > 0 {
-                self.stage_logits(&hidden, offset)?
-            } else {
-                Vec::new()
-            };
-            Ok((hidden, scores))
-        })?;
+            result
+        };
+        if prepare_only {
+            debug_assert!(cacheable);
+            return Ok((Vec::new(), String::new(), stats));
+        }
         // Streaming music is the last stage of this session. Release the
         // BF16 prefill projections and text head before loading the DiT.
         if on_music.is_some() {
@@ -1134,6 +1208,7 @@ impl LmMetal {
         let mut trial_per_token = std::time::Duration::ZERO;
         let mut serial = Vec::with_capacity(2);
         while ids.len() < cap {
+            crate::pipeline::check_cancelled()?;
             let local = match pending.take() {
                 Some(verified) => verified,
                 None => sample(&mut self.stage_logits(&hidden, offset)?, &ids, &mut rng)?,
@@ -1268,6 +1343,7 @@ impl LmMetal {
             };
             let mut map = std::collections::HashMap::new();
             for p in 0..self.cfg.num_layers {
+                crate::pipeline::check_cancelled()?;
                 if self.cfg.layer_types[p] == "linear_attention" {
                     let r = self.linear_layers.get(&p).expect("linear layer");
                     let lp = LmWeights::layer_prefix(p);
@@ -1418,6 +1494,7 @@ impl LmMetal {
                     stream = self.inject_rows(&stream, write)?;
                 }
             }
+            crate::pipeline::check_cancelled()?;
             let layer = self.block_layer(physical)?;
             stream = match &layer {
                 FpBlockLayer::Lin {
@@ -1575,6 +1652,29 @@ enum FpBlockLayer {
 fn copy_state(x: &Array) -> MR<Array> {
     let [rows, cols] = x.shape();
     err(x.slice(0, rows, 0, cols))
+}
+
+struct MusicPrefill {
+    ids: Vec<u64>,
+    hidden: Array,
+    logits: Vec<f32>,
+    state: BlockSnapshot,
+}
+
+impl MusicPrefill {
+    fn fork(&self) -> MR<BlockSnapshot> {
+        // KV append is copy-on-write. GDN writes into alternating banks,
+        // so every take needs independent live recurrent and convolution data.
+        let mut linear = std::collections::HashMap::new();
+        for (&id, (s, conv)) in &self.state.linear {
+            linear.insert(id, (copy_state(s)?, copy_state(conv)?));
+        }
+        Ok(BlockSnapshot {
+            linear,
+            kv: self.state.kv.clone(),
+            inj_write: self.state.inj_write.clone(),
+        })
+    }
 }
 
 pub struct BlockSnapshot {

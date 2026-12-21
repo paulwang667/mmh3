@@ -283,6 +283,7 @@ impl ResidentTower {
     ) -> MR<Self> {
         let mut layers = Vec::with_capacity(layer_types.len());
         for idx in 0..layer_types.len() {
+            crate::pipeline::check_cancelled()?;
             layers.push(load_layer(w, device, prefix, idx, &dims)?);
         }
         let final_norm = up_folded(w, device, final_norm_name, dims.hidden)?;
@@ -414,6 +415,7 @@ impl ResidentTower {
         let first = self.layers.first().map_or(&self.final_norm, |l| &l.in_ln);
         let mut normed = err(hidden.norm(first, 1e-6, false))?;
         for (idx, layer) in self.layers.iter().enumerate() {
+            crate::pipeline::check_cancelled()?;
             // Only refiner layers consume a second copy of the query.
             // Keep the full sequence in the recurrence and attention.
             let start = audio_start.filter(|_| layer.refiner.is_some()).unwrap_or(len);
@@ -489,6 +491,8 @@ pub struct DitMetal {
 }
 
 impl DitMetal {
+    pub(crate) fn supports_tensor_ops(&self) -> bool { self.device.supports_tensor_ops() }
+
     pub fn open(device: Device, weights_path: &std::path::Path, cfg: DitConfig) -> MR<Self> {
         let w = WeightFile::open(weights_path)?;
         let text_dims = TowerDims::text(&cfg);

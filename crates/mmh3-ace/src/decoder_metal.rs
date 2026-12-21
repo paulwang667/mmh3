@@ -224,6 +224,7 @@ impl SpecDecoderMetal {
         let mut freq = 8usize;
         let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
         for (si, (bw, (im, om, st))) in self.stream.iter().zip(STREAM_SPECS.iter()).enumerate() {
+            crate::pipeline::check_cancelled()?;
             let cin = im * c0;
             let cout = om * c0;
             let t_stage = std::time::Instant::now();
@@ -351,6 +352,7 @@ impl SpecDecoderMetal {
         let total = latent.len() / 128;
         let spl = self.samples_per_latent;
         while let Some((start, end, owned)) = cursor.next(total, self.chunk, self.overlap, eof) {
+            crate::pipeline::check_cancelled()?;
             let chunk_latent = &latent[start * 128..end * 128];
             let from = (owned.start - start) * spl;
             let to = (owned.end - start) * spl;

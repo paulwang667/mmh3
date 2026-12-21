@@ -23,7 +23,7 @@ pub(crate) const HOP: usize = 512;
 pub(crate) const WINDOW_FRAMES: usize = 768;
 pub(crate) const REDO: usize = 16;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SongOptions {
     pub caption: String,
     pub lyrics: String,
@@ -46,7 +46,7 @@ pub struct SpecStats {
     pub accepted_drafts: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Condition {
     pub caption: String,
     pub lyrics: String,
@@ -279,19 +279,25 @@ pub fn generate_tokens(
     bounds: (u64, u64),
     opts: &SongOptions,
 ) -> MR<SongTokens> {
-    generate_tokens_inner(lm, drafter, tok, bounds, opts, None)
+    let plan = prepare_plan(lm, tok, opts)?;
+    sample_music(lm, drafter, bounds, opts, &plan, None, None)
 }
 
-/// The first committed code carries the completed conditioning. Each
-/// subsequent notification is another irrevocable music code.
-pub(crate) fn generate_tokens_inner(
+// A completed plan contains no mutable inference state or sampled music.
+// It can be reused for another take with the same planning inputs.
+pub(crate) struct PreparedPlan {
+    pub(crate) prefix_ids: Vec<u64>,
+    music_limit: usize,
+    pub(crate) plan: String,
+    abc: Option<String>,
+    condition: Condition,
+}
+
+pub(crate) fn prepare_plan(
     lm: &mut LmMetal,
-    drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
     tok: &Tokenizer,
-    bounds: (u64, u64),
     opts: &SongOptions,
-    mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
-) -> MR<SongTokens> {
+) -> MR<PreparedPlan> {
     let seed = opts.seed;
     let user = prepare_user_prompt(&opts.caption, &opts.lyrics);
     let chat_for = |abc: bool| {
@@ -421,6 +427,18 @@ pub(crate) fn generate_tokens_inner(
 
     // ---- music tokens ----
     let prefix_ids: Vec<u64> = tok.encode(&music_prefix_text).iter().map(|&i| i as u64).collect();
+    Ok(PreparedPlan { prefix_ids, music_limit, plan, abc: abc_text, condition })
+}
+
+pub(crate) fn sample_music(
+    lm: &mut LmMetal,
+    drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
+    bounds: (u64, u64),
+    opts: &SongOptions,
+    prepared: &PreparedPlan,
+    music_seed: Option<u64>,
+    mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
+) -> MR<SongTokens> {
     let drafter = if opts.dspark { drafter } else { None };
     if drafter.is_some() && bounds != lm.music_range() {
         return Err("drafter and target music ranges differ".into());
@@ -440,17 +458,17 @@ pub(crate) fn generate_tokens_inner(
     let mut notify = |token| {
         if (first..=last).contains(&token) {
             if let Some(send) = &mut emit {
-                send(&condition, token - first)?;
+                send(&prepared.condition, token - first)?;
             }
         }
         Ok(())
     };
     let report = drafter.is_some();
     let (ids, _, stats) = lm.generate_ids(
-        &prefix_ids,
-        music_limit,
+        &prepared.prefix_ids,
+        prepared.music_limit,
         Stage::Music,
-        seed + 1,
+        music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
         &sampling,
         None,
         drafter,
@@ -475,9 +493,9 @@ pub(crate) fn generate_tokens_inner(
     }
     Ok(SongTokens {
         codes,
-        plan,
-        abc: abc_text,
-        condition,
+        plan: prepared.plan.clone(),
+        abc: prepared.abc.clone(),
+        condition: prepared.condition.clone(),
     })
 }
 

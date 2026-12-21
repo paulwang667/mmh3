@@ -6,6 +6,7 @@
 //! - `POST /v1/chat/completions`  — chat completion with audio output
 //!   (`modalities: ["text","audio"]`, `audio.format: "wav"`); supports
 //!   `stream: true` SSE with `delta.audio.data` base64 chunks.
+//! - `POST /v1/chat/completions/{id}/cancel` — cancel one queued or running request
 //! - `GET  /health`               — liveness probe
 //!
 //! Prompt convention in the user message: either a free-form
@@ -14,12 +15,13 @@
 //! strict OpenAI clients, accepted here): `caption`, `lyrics`,
 //! `duration`, `seed`, `abc`, `greedy`. `temperature: 0` means greedy.
 //!
-//! Usage: serve [--host 127.0.0.1] [--port 8000] [--models-root DIR]
+//! Usage: serve [--host 127.0.0.1] [--port 8000] [--models-root DIR] [--resident [--preload]]
 
 use mmh3_ace::config::{DecoderConfig, read_json};
 use mmh3_ace::engine::SongOptions;
 use mmh3_ace::pipeline;
 use mmh3_core::json::Value;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -123,6 +125,14 @@ impl WavStream {
         self.written += pcm.len() * 2;
     }
 
+    // A complete base64 group and a complete stereo frame both divide 12.
+    fn take_pcm(&mut self) -> Option<Vec<u8>> {
+        let end = self.pending.len() / 12 * 12;
+        if end == 0 { return None; }
+        let tail = self.pending.split_off(end);
+        Some(std::mem::replace(&mut self.pending, tail))
+    }
+
     fn take(&mut self, finish: bool) -> Option<Vec<u8>> {
         self.expected?;
         // A paced decoder may still be waiting on its first spectrum.
@@ -143,7 +153,13 @@ impl WavStream {
     }
 }
 
+#[derive(Clone)]
 struct GenRequest {
+    pcm: bool,
+    playback: pipeline::Playback,
+    prepare_only: bool,
+    music_seed: Option<u64>,
+    request_id: Option<String>,
     caption: String,
     lyrics: String,
     duration: Option<f64>,
@@ -159,26 +175,52 @@ struct GenRequest {
 }
 
 enum GenEvent {
-    Transcript { plan: String, codes: usize },
+    Prepared(String),
+    Transcript { plan: String },
     Audio(Vec<u8>),
     Done { codes: usize },
     Error(String),
 }
 
 struct State {
+    resident: bool,
     root: PathBuf,
-    gen_lock: Mutex<()>,
+    session: Mutex<pipeline::Session>,
+    active: Mutex<HashMap<String, pipeline::Cancellation>>,
+}
+
+struct RequestGuard<'a> {
+    state: &'a State,
+    id: String,
+    cancel: pipeline::Cancellation,
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.state.active.lock().unwrap().remove(&self.id);
+    }
 }
 
 fn run_generation(
     state: &State,
     req: &GenRequest,
-    tx: std::sync::mpsc::Sender<GenEvent>,
+    tx: std::sync::mpsc::SyncSender<GenEvent>,
+    cancel: pipeline::Cancellation,
 ) {
-    let _guard = state.gen_lock.lock().unwrap();
+
     let root = &state.root;
     let go = || -> Result<(), String> {
-        let cfg = DecoderConfig::parse(&read_json(&root.join("decoder/config.json"))?)?;
+        // Only the worker holds the model lock. Cancellation and HTTP
+        // responses stay available while another request owns the GPU.
+        let mut session = loop {
+            if cancel.cancelled() { return Err("generation cancelled".into()); }
+            match state.session.try_lock() {
+                Ok(session) => break session,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => return Err("generation worker failed".into()),
+            }
+        };
         let opts = SongOptions {
             caption: req.caption.clone(),
             lyrics: req.lyrics.clone(),
@@ -194,7 +236,14 @@ fn run_generation(
             top_p_override: req.top_p_override,
         };
         let audio = Mutex::new(WavStream::default());
-        let send = |ev| tx.send(ev).map_err(|_| "client disconnected".to_owned());
+        let send = |ev| {
+            if cancel.cancelled() { return Err("generation cancelled".to_owned()); }
+            tx.send(ev).map_err(|_| "client disconnected".to_owned())
+        };
+        if req.prepare_only {
+            return send(GenEvent::Prepared(session.prepare(&opts, &cancel)?));
+        }
+        let cfg = DecoderConfig::parse(&read_json(&root.join("decoder/config.json"))?)?;
         let flush = |wav: &mut WavStream, finish| -> Result<(), String> {
             if (req.stream || finish)
                 && let Some(piece) = wav.take(finish)
@@ -203,25 +252,35 @@ fn run_generation(
             }
             Ok(())
         };
-        let latent = pipeline::run(
-            root,
+        let latent = session.run(
             &opts,
             req.dspark_light,
             16,
+            req.music_seed,
+            req.playback,
+            &cancel,
             |tokens| {
                 let mut wav = audio.lock().unwrap();
                 let codes = tokens.codes.len();
                 send(GenEvent::Transcript {
                     plan: tokens.plan.clone(),
-                    codes,
                 })?;
-                wav.begin(codes * cfg.samples_per_latent * 4);
-                flush(&mut wav, false)
+                let len = codes * cfg.samples_per_latent * 4;
+                if req.pcm {
+                    wav.expected = Some(len);
+                    Ok(())
+                } else {
+                    wav.begin(len);
+                    flush(&mut wav, false)
+                }
             },
             |pcm| {
                 let mut wav = audio.lock().unwrap();
                 wav.push(pcm);
-                flush(&mut wav, false)
+                if req.pcm {
+                    if let Some(bytes) = wav.take_pcm() { send(GenEvent::Audio(bytes))?; }
+                    Ok(())
+                } else { flush(&mut wav, false) }
             },
         )?;
         let mut wav = audio.into_inner().unwrap();
@@ -234,7 +293,11 @@ fn run_generation(
         })?;
         Ok(())
     };
+    let started = std::time::Instant::now();
     if let Err(e) = go() {
+        if cancel.cancelled() && std::env::var_os("MMH3_ACE_PROFILE").is_some() {
+            eprintln!("request cancelled, worker released after {:.3}s", started.elapsed().as_secs_f64());
+        }
         let _ = tx.send(GenEvent::Error(e));
     }
 }
@@ -304,7 +367,33 @@ fn parse_gen_request(body: &Value) -> Result<GenRequest, String> {
     let temperature = body.get("temperature").and_then(Value::as_f64);
     let greedy = body.get("greedy").and_then(Value::as_bool).unwrap_or(false)
         || temperature == Some(0.0);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let pcm = body.get("audio").and_then(|v| v.get("format")).and_then(Value::as_str) == Some("pcm16");
+    if pcm && !stream { return Err("audio.format pcm16 requires stream=true".into()); }
+    let playback = match body.get("audio").and_then(|v| v.get("playback")) {
+        None => pipeline::Playback::from(pcm),
+        Some(mode) => match (pcm, mode.as_str()) {
+            (true, Some("continuous")) => pipeline::Playback::Continuous,
+            (true, Some("immediate")) => pipeline::Playback::Immediate,
+            _ => return Err("audio.playback requires streaming pcm16 and continuous or immediate".into()),
+        },
+    };
+    let prepare_only = match body.get("prepare_only") {
+        None => false,
+        Some(v) => v.as_bool().ok_or("prepare_only must be boolean")?,
+    };
+    if prepare_only && stream { return Err("prepare_only requires stream=false".into()); }
+    let request_id = body.get("request_id").and_then(Value::as_str).map(str::to_owned);
+    if let Some(id) = &request_id
+        && (id.is_empty() || id.len() > 128 || !id.bytes().all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'_'))) {
+        return Err("invalid request_id".into());
+    }
     Ok(GenRequest {
+        pcm,
+        playback,
+        prepare_only,
+        request_id,
+        music_seed: body.get("music_seed").and_then(Value::as_u64),
         caption,
         lyrics,
         duration: body.get("duration").and_then(Value::as_f64),
@@ -315,7 +404,7 @@ fn parse_gen_request(body: &Value) -> Result<GenRequest, String> {
         dspark: body.get("dspark").and_then(Value::as_bool).unwrap_or(false),
         temp_override: if greedy { None } else { temperature },
         top_p_override: body.get("top_p").and_then(Value::as_f64),
-        stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        stream,
         model,
     })
 }
@@ -340,6 +429,7 @@ fn write_http(stream: &mut TcpStream, status: u32, content_type: &str, body: &[u
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        409 => "Conflict",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "OK",
@@ -371,24 +461,29 @@ fn handle_chat(stream: &mut TcpStream, state: &Arc<State>, body: &[u8]) {
             return;
         }
     };
-    let (tx, rx) = std::sync::mpsc::channel::<GenEvent>();
+    if req.prepare_only && !state.resident {
+        let (code, b) = error_json("prepare_only requires --resident", 400);
+        write_http(stream, code, "application/json", b.as_bytes());
+        return;
+    }
+    let id = req.request_id.clone().unwrap_or_else(|| make_id("chatcmpl"));
+    let cancel = pipeline::Cancellation::default();
+    {
+        let mut active = state.active.lock().unwrap();
+        if active.contains_key(&id) {
+            drop(active);
+            let (code, b) = error_json("request already active", 409);
+            write_http(stream, code, "application/json", b.as_bytes());
+            return;
+        }
+        active.insert(id.clone(), cancel.clone());
+    }
+    let _guard = RequestGuard { state, id: id.clone(), cancel: cancel.clone() };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<GenEvent>(2);
     let state2 = state.clone();
-    let req2 = GenRequest {
-        caption: req.caption.clone(),
-        lyrics: req.lyrics.clone(),
-        duration: req.duration,
-        seed: req.seed,
-        abc: req.abc,
-        greedy: req.greedy,
-        dspark: req.dspark,
-        dspark_light: req.dspark_light,
-        temp_override: req.temp_override,
-        top_p_override: req.top_p_override,
-        stream: req.stream,
-        model: req.model.clone(),
-    };
-    std::thread::spawn(move || run_generation(&state2, &req2, tx));
-    let id = make_id("chatcmpl");
+    let req2 = req.clone();
+    let worker_cancel = cancel.clone();
+    std::thread::spawn(move || run_generation(&state2, &req2, tx, worker_cancel));
     let created = now_secs();
     let model = if req.model.is_empty() { MODEL_ID.to_owned() } else { req.model.clone() };
     if req.stream {
@@ -402,16 +497,22 @@ fn handle_chat(stream: &mut TcpStream, state: &Arc<State>, body: &[u8]) {
                 json_escape(&model)
             )
         };
-        let _ = stream.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null").as_bytes());
-        let _ = stream.flush();
+        if stream.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null").as_bytes()).is_err() {return;}
         loop {
-            match rx.recv_timeout(Duration::from_secs(5)) {
+            if cancel.cancelled() {
+                let _ = stream.write_all(chunk("{}", "\"cancelled\"").as_bytes());
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                return;
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(GenEvent::Prepared(_)) => unreachable!("preparation is non-streaming"),
                 Ok(GenEvent::Transcript { plan, .. }) => {
                     let _ = stream.write_all(chunk(&format!("{{\"content\":\"{}\"}}", json_escape(&plan)), "null").as_bytes());
                     let _ = stream.flush();
                 }
                 Ok(GenEvent::Audio(bytes)) => {
                     for piece in bytes.chunks(48 * 1024) {
+                        if cancel.cancelled() {break;}
                         let d = format!("{{\"audio\":{{\"data\":\"{}\"}}}}", b64_encode(piece));
                         if stream.write_all(chunk(&d, "null").as_bytes()).is_err() {
                             return;
@@ -420,12 +521,14 @@ fn handle_chat(stream: &mut TcpStream, state: &Arc<State>, body: &[u8]) {
                     }
                 }
                 Ok(GenEvent::Done { .. }) => {
+                    if cancel.cancelled() { continue; }
                     let _ = stream.write_all(chunk("{}", "\"stop\"").as_bytes());
                     let _ = stream.write_all(b"data: [DONE]\n\n");
                     let _ = stream.flush();
                     return;
                 }
                 Ok(GenEvent::Error(e)) => {
+                    if cancel.cancelled() {continue;}
                     let _ = stream.write_all(
                         chunk(&format!("{{\"content\":\"error: {}\"}}", json_escape(&e)), "\"stop\"").as_bytes(),
                     );
@@ -446,26 +549,36 @@ fn handle_chat(stream: &mut TcpStream, state: &Arc<State>, body: &[u8]) {
         // Collect the full generation, then one JSON response.
         let mut audio_b64 = String::new();
         let mut transcript = String::new();
-        let mut codes = 0usize;
-        let mut err_msg: Option<String> = None;
-        for ev in rx.iter() {
+        let codes = loop {
+            if cancel.cancelled() {
+                let (code, b) = error_json("generation cancelled", 409);
+                write_http(stream, code, "application/json", b.as_bytes());
+                return;
+            }
+            let ev = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(v) => v,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => GenEvent::Error("generation worker stopped before completion".into()),
+            };
+            if cancel.cancelled() { continue; }
             match ev {
-                GenEvent::Transcript { plan, codes: n } => {
-                    transcript = plan;
-                    codes = n;
+                GenEvent::Prepared(plan) => {
+                    let b = format!(r#"{{"id":"{id}","prepared":true,"plan":"{}"}}"#, json_escape(&plan));
+                    write_http(stream, 200, "application/json", b.as_bytes());
+                    return;
                 }
+                GenEvent::Transcript { plan } => transcript = plan,
                 GenEvent::Audio(bytes) => {
                     audio_b64 = b64_encode(&bytes);
                 }
-                GenEvent::Done { codes: n } => codes = n,
-                GenEvent::Error(e) => err_msg = Some(e),
+                GenEvent::Done { codes } => break codes,
+                GenEvent::Error(e) => {
+                    let (code, b) = error_json(&e, 500);
+                    write_http(stream, code, "application/json", b.as_bytes());
+                    return;
+                }
             }
-        }
-        if let Some(e) = err_msg {
-            let (code, b) = error_json(&e, 500);
-            write_http(stream, code, "application/json", b.as_bytes());
-            return;
-        }
+        };
         let audio_id = make_id("audio");
         let mut body = String::new();
         body.push_str("{\"id\":\"");
@@ -546,6 +659,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn handle_client(mut stream: TcpStream, state: Arc<State>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Some((method, path, body)) = read_request(&mut stream) else {
         return;
     };
@@ -563,6 +677,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<State>) {
         }
     } else if method == "GET" && (path_only == "/health" || path_only == "/") {
         write_http(&mut stream, 200, "application/json", br#"{"status":"ok"}"#);
+    } else if method == "POST"
+        && let Some(id) = path_only.strip_prefix("/v1/chat/completions/").and_then(|s| s.strip_suffix("/cancel"))
+    {
+        let cancel = state.active.lock().unwrap().get(id).cloned();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+            write_http(&mut stream, 200, "application/json", br#"{"cancelled":true}"#);
+        } else {
+            let (code, b) = error_json("no active request", 404);
+            write_http(&mut stream, code, "application/json", b.as_bytes());
+        }
     } else if method == "POST" && path_only == "/v1/chat/completions" {
         handle_chat(&mut stream, &state, &body);
     } else {
@@ -578,9 +703,21 @@ fn main() {
     let root = PathBuf::from(
         arg_value(&args, "--models-root").unwrap_or_else(|| "ace-music/models".to_owned()),
     );
+    let resident = args.iter().any(|s| s == "--resident");
+    let mut session = pipeline::Session::new(&root, resident);
+    if args.iter().any(|s| s == "--preload") {
+        let started = std::time::Instant::now();
+        if let Err(e) = session.preload() {
+            eprintln!("Cannot preload planning weights: {e}");
+            std::process::exit(1);
+        }
+        eprintln!("LM preload {:.3}s", started.elapsed().as_secs_f64());
+    }
     let state = Arc::new(State {
+        resident,
+        session: Mutex::new(session),
         root,
-        gen_lock: Mutex::new(()),
+        active: Mutex::new(HashMap::new()),
     });
     let listener = TcpListener::bind((host.as_str(), port)).expect("bind HTTP listener");
     eprintln!("ACE Music OpenAI-compatible server listening on http://{host}:{port} (model {MODEL_ID})");
@@ -598,6 +735,90 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn http_state(resident: bool) -> Arc<State> {
+        let root = PathBuf::from("/missing");
+        Arc::new(State {
+            resident,
+            session: Mutex::new(pipeline::Session::new(&root, resident)),
+            root,
+            active: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn post(state: Arc<State>, suffix: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(client, "POST /v1/chat/completions{suffix} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        handle_client(listener.accept().unwrap().0, state);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn preparation_rejects_stateless_server_before_loading_models() {
+        let response = post(http_state(false), "", r#"{"prepare_only":true}"#);
+        assert!(response.starts_with("HTTP/1.1 400"));
+        assert!(response.contains("--resident"));
+    }
+
+    #[test]
+    fn queued_preparation_can_be_cancelled_without_the_model_lock() {
+        let state = http_state(true);
+        let _busy = state.session.lock().unwrap();
+        let request = r#"{"request_id":"prep","prepare_only":true}"#;
+        let worker = state.clone();
+        let response = std::thread::spawn(move || post(worker, "", request));
+        let start = std::time::Instant::now();
+        while !state.active.lock().unwrap().contains_key("prep") {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(post(state.clone(), "", request).starts_with("HTTP/1.1 409"));
+        assert!(post(state.clone(), "/prep/cancel", "").starts_with("HTTP/1.1 200"));
+        let stopped = response.join().unwrap();
+        assert!(stopped.starts_with("HTTP/1.1 409"));
+        assert!(stopped.contains("cancelled"));
+        assert!(!stopped.contains("prepared"));
+        assert!(post(state.clone(), "/prep/cancel", "").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn prepare_and_playback_modes_are_explicit() {
+        let request = |s| parse_gen_request(&mmh3_core::json::parse(s).unwrap());
+        assert!(request(r#"{"prepare_only":true}"#).unwrap().prepare_only);
+        assert!(request(r#"{"prepare_only":"false"}"#).is_err());
+        assert!(request(r#"{"stream":true,"prepare_only":true}"#).is_err());
+        assert!(request(r#"{"stream":true,"audio":{"playback":"continuous"}}"#).is_err());
+        assert!(request(r#"{"stream":true,"audio":{"format":"pcm16","playback":"bad"}}"#).is_err());
+        let playback = |s| request(s).unwrap().playback;
+        assert_eq!(playback("{}"), pipeline::Playback::Wav);
+        assert_eq!(playback(r#"{"stream":true,"audio":{"format":"pcm16"}}"#), pipeline::Playback::Immediate);
+        assert_eq!(playback(r#"{"stream":true,"audio":{"format":"pcm16","playback":"continuous"}}"#), pipeline::Playback::Continuous);
+    }
+
+    #[test]
+    fn preview_is_opt_in_and_frame_aligned() {
+        let request = |s| parse_gen_request(&mmh3_core::json::parse(s).unwrap());
+        assert!(!request(r#"{"stream":true}"#).unwrap().pcm);
+        assert!(request(r#"{"audio":{"format":"pcm16"}}"#).is_err());
+        assert!(request(r#"{"request_id":"bad/id"}"#).is_err());
+        let req = request(r#"{"request_id":"take-2","music_seed":44,"stream":true,"audio":{"format":"pcm16"}}"#).unwrap();
+        assert!(req.pcm);
+        assert_eq!(req.music_seed, Some(44));
+        let mut audio = WavStream::default();
+        audio.push(&[0., 1.]);
+        assert!(audio.take_pcm().is_none());
+        audio.push(&[0., -1., 1., 0., 1., 0.]);
+        let mut bytes = audio.take_pcm().unwrap();
+        assert_eq!(bytes.len(), 12);
+        audio.expected = Some(16);
+        bytes.extend(audio.take(true).unwrap());
+        assert_eq!(bytes.len(),16);
+        assert_eq!(&bytes[..4], &[0,0,255,127]);
+    }
 
     #[test]
     fn first_audio_event_contains_pcm_when_length_arrives_first() {
