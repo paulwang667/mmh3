@@ -1,0 +1,384 @@
+//! Exact-duration generation. Keep a bounded PCM conversion buffer and
+//! publish a pair only after the last sample and code have been verified.
+use super::*;
+use crate::pipeline::Selection;
+use std::{io, os::unix::fs::FileExt, sync::Arc};
+
+#[derive(Debug, Clone)]
+pub enum SongProgress {
+    MusicCodes(usize),
+    Audio(SongPreview),
+}
+
+/// A playable, immutable prefix. Positional reads never move the decoder's
+/// write cursor. A slow reader can finish even after the file is published.
+#[derive(Debug, Clone)]
+pub struct SongPreview {
+    file: Arc<fs::File>,
+    frames: usize,
+}
+
+impl SongPreview {
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+    pub fn wav_size(&self) -> usize {
+        44 + self.frames * 4
+    }
+
+    pub fn write_wav(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&header((self.frames * 4) as u32))?;
+        let mut offset = 44;
+        let mut buffer = [0; 32768];
+        while offset < self.wav_size() {
+            let len = buffer.len().min(self.wav_size() - offset);
+            self.file.read_exact_at(&mut buffer[..len], offset as u64)?;
+            out.write_all(&buffer[..len])?;
+            offset += len;
+        }
+        Ok(())
+    }
+}
+
+struct Pending {
+    path: PathBuf,
+    file: Arc<fs::File>,
+}
+
+impl Pending {
+    fn new(path: &Path) -> Result<Self> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".part");
+        let path = PathBuf::from(name);
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        Ok(Self {
+            file: Arc::new(file),
+            path,
+        })
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct Writer {
+    wav: Pending,
+    target: usize,
+    samples: usize,
+    crc: crc32fast::Hasher,
+    buffer: Vec<u8>,
+}
+
+impl Writer {
+    fn new(path: &Path, codes: usize) -> Result<Self> {
+        for p in [path, &sidecar(path)] {
+            if p.try_exists().map_err(|e| e.to_string())? {
+                return Err(format!("output already exists: {}", p.display()));
+            }
+        }
+        let wav = Pending::new(path)?;
+        let target = codes * STRIDE;
+        wav.file
+            .as_ref()
+            .write_all(&header((target * 2) as u32))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            wav,
+            target,
+            samples: 0,
+            crc: crc32fast::Hasher::new(),
+            buffer: Vec::with_capacity(65536),
+        })
+    }
+
+    fn append(&mut self, pcm: &[f32]) -> Result<()> {
+        if pcm.len() % 2 != 0 || pcm.len() > self.target - self.samples {
+            return Err("invalid stereo chunk length".into());
+        }
+        for chunk in pcm.chunks(32768) {
+            self.buffer.clear();
+            for &sample in chunk {
+                if !sample.is_finite() {
+                    return Err("non-finite song audio".into());
+                }
+                let value = (sample.clamp(-1., 1.) * 32767.).round() as i16;
+                self.buffer.extend_from_slice(&value.to_le_bytes());
+            }
+            self.wav
+                .file
+                .as_ref()
+                .write_all(&self.buffer)
+                .map_err(|e| e.to_string())?;
+            self.crc.update(&self.buffer);
+            self.samples += chunk.len();
+        }
+        Ok(())
+    }
+
+    fn preview(&self) -> SongPreview {
+        SongPreview {
+            file: self.wav.file.clone(),
+            frames: self.samples / 2,
+        }
+    }
+
+    fn finish(self, path: &Path, mut info: Checkpoint, cancel: &Cancellation) -> Result<()> {
+        if self.samples != self.target || info.codes.len() * STRIDE != self.target {
+            return Err("incomplete song audio or codes".into());
+        }
+        info.pcm_crc32 = Some(self.crc.finalize());
+        let json = sidecar(path);
+        let meta = Pending::new(&json)?;
+        serde_json::to_writer(meta.file.as_ref(), &info).map_err(|e| e.to_string())?;
+        self.wav
+            .file
+            .sync_all()
+            .and_then(|_| meta.file.sync_all())
+            .map_err(|e| e.to_string())?;
+        if cancel.cancelled() {
+            return Err("generation cancelled".into());
+        }
+        // Hard links give create-new semantics even if another writer races us.
+        fs::hard_link(&meta.path, &json).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::hard_link(&self.wav.path, path) {
+            let _ = fs::remove_file(json);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Composition<'_> {
+    pub fn song_codes(&self) -> Result<usize> {
+        self.validate()?;
+        if self.edit.is_some() || self.options.dspark {
+            return Err("full songs require a fresh composition without DSpark".into());
+        }
+        code_index(self.options.duration.ok_or("song requires duration")?)
+    }
+
+    /// Generate one zero-based take to a new file. Progress callbacks may
+    /// arrive concurrently from the LM and decoder threads.
+    pub fn write_song(
+        &self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        index: usize,
+        path: &Path,
+        progress: impl Fn(SongProgress) + Sync,
+    ) -> Result<()> {
+        let codes = self.song_codes()?;
+        if index >= self.takes {
+            return Err("invalid take index".into());
+        }
+        if cancel.cancelled() {
+            return Err("generation cancelled".into());
+        }
+        let mut writer = Writer::new(path, codes)?;
+        let music_seed = self.first_music_seed + index as u64;
+        let mut checkpoint = None;
+        session.run_selection(
+            &self.options,
+            false,
+            self.nfe,
+            Some(music_seed),
+            Playback::Wav,
+            cancel,
+            Selection::Song {
+                codes,
+                progress: &|n| progress(SongProgress::MusicCodes(n)),
+            },
+            |tokens| {
+                checkpoint = Some(Checkpoint {
+                    codes: tokens.codes.clone(),
+                    condition: tokens.condition.clone(),
+                    plan: tokens.plan.clone(),
+                    abc: tokens.abc.clone(),
+                    prompt: Some(self.options.caption.clone()),
+                    seed: self.options.seed,
+                    music_seed: Some(music_seed),
+                    pcm_crc32: None,
+                    loudness: None,
+                });
+                Ok(())
+            },
+            |pcm| {
+                writer.append(pcm)?;
+                progress(SongProgress::Audio(writer.preview()));
+                Ok(())
+            },
+        )?;
+        writer.finish(path, checkpoint.ok_or("missing song checkpoint")?, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ace-song-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> PathBuf {
+            self.0.join("song.wav")
+        }
+        fn files(&self) -> usize {
+            fs::read_dir(&self.0).unwrap().count()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn checkpoint(n: usize) -> Checkpoint {
+        serde_json::from_value(serde_json::json!({
+            "codes": vec![13;n],"duration_seconds":n as f64/25.,
+            "caption":"piano","lyrics":"[Instrumental]","seed":42
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn duration_must_be_exact_and_explicit() {
+        let job = |duration| {
+            Creation {
+                caption: Some("piano".into()),
+                ..Default::default()
+            }
+            .compose(None, duration, 0)
+            .unwrap()
+            .song_codes()
+        };
+        for (seconds, codes) in [
+            (0.08, 2),
+            (10.24, 256),
+            (30.72, 768),
+            (180., 4500),
+            (300., 7500),
+            (600., 15000),
+        ] {
+            assert_eq!(job(Some(seconds)), Ok(codes));
+        }
+        for seconds in [
+            None,
+            Some(0.),
+            Some(0.04),
+            Some(1.01),
+            Some(f64::INFINITY),
+            Some(600.04),
+        ] {
+            assert!(job(seconds).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshots_stay_readable_after_growth_and_publication() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let mut writer = Writer::new(&path, 2).unwrap();
+        writer.append(&[0., 1., -1., 0.5]).unwrap();
+        let preview = writer.preview();
+        let mut first = Vec::new();
+        preview.write_wav(&mut first).unwrap();
+        assert_eq!(&first[..44], &header(8));
+        assert_eq!(&first[44..], &[0, 0, 255, 127, 1, 128, 0, 64]);
+        assert!(!path.exists() && !sidecar(&path).exists());
+        writer.append(&vec![0.25; 2 * STRIDE - 4]).unwrap();
+        let full = writer.preview();
+        writer
+            .finish(&path, checkpoint(2), &Cancellation::default())
+            .unwrap();
+        assert_eq!(dir.files(), 2);
+        let mut bytes = Vec::new();
+        preview.write_wav(&mut bytes).unwrap();
+        assert_eq!(first, bytes);
+        bytes.clear();
+        full.write_wav(&mut bytes).unwrap();
+        assert!(bytes == fs::read(&path).unwrap());
+        let take = Take::load(&path).unwrap();
+        assert_eq!(take.pcm()[4], 8192);
+        assert_eq!(take.codes(), [13, 13]);
+        assert!(Writer::new(&path, 2).is_err());
+    }
+
+    #[test]
+    fn failures_and_cancellation_publish_nothing() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let mut writer = Writer::new(&path, 2).unwrap();
+        assert!(Writer::new(&path, 2).is_err());
+        assert!(writer.append(&[f32::NAN, 0.]).is_err());
+        assert!(writer.append(&[1.]).is_err());
+        assert!(writer.append(&vec![0.; 2 * STRIDE + 2]).is_err());
+        assert!(
+            writer
+                .finish(&path, checkpoint(2), &Cancellation::default())
+                .is_err()
+        );
+        assert_eq!(dir.files(), 0);
+        for n in [1, 2] {
+            let mut writer = Writer::new(&path, 2).unwrap();
+            writer.append(&vec![0.; 2 * STRIDE]).unwrap();
+            let cancel = Cancellation::default();
+            if n == 2 {
+                cancel.cancel();
+            }
+            assert!(writer.finish(&path, checkpoint(n), &cancel).is_err());
+            assert_eq!(dir.files(), 0);
+        }
+        let mut writer = Writer::new(&path, 2).unwrap();
+        writer.append(&vec![0.; 2 * STRIDE]).unwrap();
+        fs::write(&path, b"other").unwrap();
+        assert!(
+            writer
+                .finish(&path, checkpoint(2), &Cancellation::default())
+                .is_err()
+        );
+        assert_eq!(dir.files(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+    }
+
+    #[test]
+    fn five_minutes_of_chunked_stereo_roundtrip() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let codes = 7500;
+        let mut writer = Writer::new(&path, codes).unwrap();
+        let chunk = [-0.25, 0.5].repeat(96 * FRAMES_PER_CODE);
+        let mut left = codes * STRIDE;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            writer.append(&chunk[..n]).unwrap();
+            assert_eq!(writer.buffer.capacity(), 65536);
+            left -= n;
+        }
+        writer
+            .finish(&path, checkpoint(codes), &Cancellation::default())
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 57600044);
+        let take = Take::load(&path).unwrap();
+        assert_eq!(take.seconds(), 300.);
+        assert!(
+            take.pcm()
+                .chunks_exact(2)
+                .all(|pair| pair == [-8192, 16384])
+        );
+    }
+}

@@ -1,6 +1,6 @@
 //! Non-destructive ACE composition. See `compose --help`.
 use mmh3_ace::pipeline::{Cancellation, Session};
-use mmh3_ace::studio::{Creation, Take, code_index};
+use mmh3_ace::studio::{Creation, SongProgress, Take, code_index};
 use std::{
     collections::BTreeMap,
     fs,
@@ -10,6 +10,7 @@ use std::{
 
 const USAGE: &str = "\
 compose generate --caption TEXT [--duration SECONDS] [--takes N] --out-dir NEW_DIR
+compose song --caption TEXT --duration SECONDS [--takes N] --out-dir NEW_DIR
 compose extend --base BASE.wav --seconds SECONDS --out-dir NEW_DIR
 compose repaint --base BASE.wav --start SEC --end SEC --out-dir NEW_DIR
 compose replace --base BASE.wav --start SEC --end SEC --donor TAKE.wav
@@ -18,7 +19,7 @@ compose replace --base BASE.wav --start SEC --end SEC --donor TAKE.wav
 Edit times are multiples of 0.04 s. End is exclusive. Every input requires
 its .wav.session.json. Edits accept --fade-ms MS (20 by default).
 Edit loudness is matched by default. Use --no-match-loudness to disable it.
-Generate, extend and repaint accept --takes N, --seed N, --music-seed N,
+Song fills the full duration on the 0.04 s grid. Generate, song, extend and repaint accept --takes N, --seed N, --music-seed N,
 --caption TEXT, --lyrics TEXT or --lyrics-file PATH, --abc, --bpm N,
 --keyscale KEY, --timesignature METER, --nfe N and --models-root DIR.
 ABC is off by default. Replace copies an existing excerpt without inference.";
@@ -92,7 +93,7 @@ fn run() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        "generate" | "extend" | "repaint" | "replace" => {}
+        "generate" | "song" | "extend" | "repaint" | "replace" => {}
         _ => return Err(format!("unknown command {command}\n{USAGE}")),
     }
     let mut args = Args::parse(iter)?;
@@ -116,7 +117,7 @@ fn run() -> Result<()> {
         fs::create_dir(&out)
             .map_err(|e| format!("cannot create new directory {}: {e}", out.display()))
     };
-    let base = if command == "generate" {
+    let base = if matches!(command.as_str(), "generate" | "song") {
         None
     } else {
         Some(Take::load(Path::new(&args.required("--base")?))?)
@@ -171,6 +172,32 @@ fn run() -> Result<()> {
     let job = settings.compose(edit, duration, fade_frames)?;
     args.finish()?;
     let mut session = Session::new(&root, job.takes > 1);
+    if command == "song" {
+        let codes = job.song_codes()?;
+        create()?;
+        let cancel = Cancellation::default();
+        for index in 0..job.takes {
+            let number = index + 1;
+            let path = out.join(format!("take-{number:03}.wav"));
+            job.write_song(&mut session, &cancel, index, &path, |event| match event {
+                SongProgress::MusicCodes(n) if n % 250 == 0 || n == codes => {
+                    eprintln!("take {number} music {n}/{codes}")
+                }
+                SongProgress::Audio(preview) => {
+                    eprintln!(
+                        "take {number} audio {:.2}s",
+                        preview.frames() as f64 / 48000.
+                    )
+                }
+                _ => {}
+            })?;
+            println!(
+                "{}",
+                serde_json::json!({"take":number,"wav":path,"duration":codes as f64/25.,"seed":job.options.seed,"music_seed":job.first_music_seed+index as u64})
+            );
+        }
+        return Ok(());
+    }
     let mut index = 0;
     job.run(&mut session, &Cancellation::default(), |take| {
         if index == 0 {

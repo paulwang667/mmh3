@@ -1090,13 +1090,14 @@ impl LmMetal {
     // Edits must occupy the entire selection without moving the suffix.
     pub(crate) fn fill_music(
         &mut self, prefix: &[u64], count: usize, seed: u64, sampling: &Sampling,
+        emit: Option<&mut dyn FnMut(u64) -> MR<()>>,
     ) -> MR<Vec<u64>> {
         let (ids, _, _) = self.generate_inner(
-            prefix, count, Stage::Music, seed, sampling, None, None, None, Generation::FixedMusic,
+            prefix, count, Stage::Music, seed, sampling, None, None, emit, Generation::FixedMusic,
         )?;
         let (lo, hi) = self.music_range();
         if ids.len() != count || ids.iter().any(|id| !(lo..=hi).contains(id)) {
-            return Err("incomplete music edit".into());
+            return Err("incomplete fixed-length music".into());
         }
         Ok(ids.into_iter().map(|id| id - lo).collect())
     }

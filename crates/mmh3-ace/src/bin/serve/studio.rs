@@ -3,17 +3,25 @@
 use super::{State, make_id, write_http};
 use mmh3_ace::{
     pipeline::Cancellation,
-    studio::{Composition, Creation, Edit, Take, code_index},
+    studio::{Composition, Creation, Edit, Loudness, SongPreview, SongProgress, Take, code_index},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
+    io::{self, Write},
     net::TcpStream,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+
+fn file_header(stream: &mut TcpStream, mime: &str, bytes: u64) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {bytes}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    )
+}
 
 type Failure = (u32, String);
 type Result<T> = std::result::Result<T, Failure>;
@@ -30,6 +38,10 @@ fn internal(_: std::io::Error) -> Failure {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
+    Song {
+        duration: f64,
+        options: Creation,
+    },
     Generate {
         duration: Option<f64>,
         options: Creation,
@@ -69,6 +81,7 @@ enum Selection {
 }
 
 struct Work {
+    song_codes: Option<usize>,
     options: Creation,
     duration: Option<f64>,
     source: Option<(Take, Selection)>,
@@ -81,6 +94,7 @@ impl Work {
     fn prepare(studio: &Studio, req: Request) -> Result<Self> {
         let pos = |time| code_index(time).map_err(invalid);
         let mut work = Self {
+            song_codes: None,
             options: Creation::default(),
             duration: None,
             source: None,
@@ -89,6 +103,12 @@ impl Work {
             matching: true,
         };
         let (base, selection, fade, matching) = match req {
+            Request::Song { duration, options } => {
+                work.options = options;
+                work.duration = Some(duration);
+                work.song_codes = Some(work.composition()?.song_codes().map_err(invalid)?);
+                return Ok(work);
+            }
             Request::Generate { duration, options } => {
                 work.options = options;
                 work.duration = duration;
@@ -200,10 +220,13 @@ impl Work {
             }
             take.save(&store.dir.join(format!("{id}.wav")))
                 .map_err(|_| "cannot save take".to_owned())?;
-            let item = json!({"id":id, "duration":take.seconds(),"seed":take.seed(),
-                "music_seed":take.music_seed(),"loudness":take.loudness(),
-                "wav":format!("/v1/takes/{id}.wav"), "session":format!("/v1/takes/{id}.wav.session.json")});
-            job.lock().unwrap().takes.push(item);
+            job.lock().unwrap().published(
+                &id,
+                take.seconds(),
+                take.seed(),
+                take.music_seed(),
+                take.loudness(),
+            );
             Ok(())
         };
         if let Some((donor, from)) = &self.donor {
@@ -216,9 +239,30 @@ impl Work {
         }
         let mut session = state.acquire(&cancel)?;
         job.lock().unwrap().status = Status::Running;
-        self.composition()
-            .map_err(|e| e.1)?
-            .run(&mut session, &cancel, publish)
+        let composition = self.composition().map_err(|e| e.1)?;
+        let Some(codes) = self.song_codes else {
+            return composition.run(&mut session, &cancel, publish);
+        };
+        let store = state.studio.as_ref().unwrap();
+        for index in 0..composition.takes {
+            let id = make_id("take");
+            let path = store.dir.join(format!("{id}.wav"));
+            job.lock().unwrap().progress = Some(Progress::new(index + 1, composition.takes, codes));
+            composition.write_song(&mut session, &cancel, index, &path, |event| {
+                let mut job = job.lock().unwrap();
+                if let Some(progress) = &mut job.progress {
+                    progress.record(event);
+                }
+            })?;
+            job.lock().unwrap().published(
+                &id,
+                codes as f64 / 25.,
+                composition.options.seed,
+                composition.first_music_seed + index as u64,
+                None,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -232,7 +276,42 @@ enum Status {
     Failed,
 }
 #[derive(Serialize)]
+struct Progress {
+    take: usize,
+    total_takes: usize,
+    target_codes: usize,
+    music_codes: usize,
+    audio_frames: usize,
+    #[serde(skip)]
+    preview: Option<SongPreview>,
+}
+
+impl Progress {
+    fn new(take: usize, total_takes: usize, target_codes: usize) -> Self {
+        Self {
+            take,
+            total_takes,
+            target_codes,
+            music_codes: 0,
+            audio_frames: 0,
+            preview: None,
+        }
+    }
+    fn record(&mut self, event: SongProgress) {
+        match event {
+            SongProgress::MusicCodes(n) => self.music_codes = n,
+            SongProgress::Audio(prefix) => {
+                self.audio_frames = prefix.frames();
+                self.preview = Some(prefix);
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Job {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<Progress>,
     id: String,
     status: Status,
     takes: Vec<Value>,
@@ -241,6 +320,20 @@ struct Job {
     cancel: Cancellation,
 }
 impl Job {
+    fn published(
+        &mut self,
+        id: &str,
+        duration: f64,
+        seed: u64,
+        music_seed: u64,
+        loudness: Option<Loudness>,
+    ) {
+        self.takes.push(
+            json!({"id":id,"duration":duration,"seed":seed,"music_seed":music_seed,
+            "loudness":loudness,"wav":format!("/v1/takes/{id}.wav"),
+            "session":format!("/v1/takes/{id}.wav.session.json")}),
+        );
+    }
     fn active(&self) -> bool {
         matches!(self.status, Status::Queued | Status::Running)
     }
@@ -326,6 +419,9 @@ impl Studio {
             jobs.remove(i);
         }
         let job = Job {
+            progress: work
+                .song_codes
+                .map(|codes| Progress::new(1, work.options.takes.unwrap_or(1), codes)),
             id: make_id("composition"),
             takes: Vec::new(),
             status: Status::Queued,
@@ -341,6 +437,9 @@ impl Studio {
                 work.run(&state, &shared)
             }));
             let mut job = shared.lock().unwrap();
+            if let Some(progress) = &mut job.progress {
+                progress.preview = None;
+            }
             job.status =
                 if job.cancel.cancelled() && job.takes.len() < work.options.takes.unwrap_or(1) {
                     Status::Cancelled
@@ -357,12 +456,27 @@ impl Studio {
         Ok(response)
     }
 
-    fn status(&self, id: &str, cancel: bool) -> Result<Value> {
-        let jobs = self.jobs.lock().unwrap();
-        let shared = jobs
+    fn lookup(&self, id: &str) -> Result<Shared> {
+        self.jobs
+            .lock()
+            .unwrap()
             .iter()
             .find(|j| j.lock().unwrap().id == id)
-            .ok_or_else(|| (404, "unknown composition".into()))?;
+            .cloned()
+            .ok_or_else(|| (404, "unknown composition".into()))
+    }
+
+    fn preview(&self, id: &str) -> Result<SongPreview> {
+        let shared = self.lookup(id)?;
+        let job = shared.lock().unwrap();
+        job.progress
+            .as_ref()
+            .and_then(|p| p.preview.clone())
+            .ok_or_else(|| (409, "no active song audio available".into()))
+    }
+
+    fn status(&self, id: &str, cancel: bool) -> Result<Value> {
+        let shared = self.lookup(id)?;
         let job = shared.lock().unwrap();
         if cancel {
             if !job.active() {
@@ -386,6 +500,20 @@ impl Studio {
             (202, self.submit(state, body))
         } else if method == "GET" && path == "/v1/takes" {
             (200, self.list())
+        } else if method == "GET"
+            && let Some(id) = path
+                .strip_prefix("/v1/compositions/")
+                .and_then(|s| s.strip_suffix("/preview.wav"))
+        {
+            match self.preview(id) {
+                Ok(prefix) => {
+                    if file_header(stream, "audio/wav", prefix.wav_size() as u64).is_ok() {
+                        let _ = prefix.write_wav(stream);
+                    }
+                    return true;
+                }
+                Err(err) => (err.0, Err(err)),
+            }
         } else if let Some(rest) = path.strip_prefix("/v1/compositions/") {
             match (method, rest.strip_suffix("/cancel")) {
                 ("POST", Some(id)) => (200, self.status(id, true)),
@@ -403,19 +531,24 @@ impl Studio {
                 return false;
             };
             match self.pair(id).and_then(|(wav, json)| {
-                fs::read(if session { json } else { wav }).map_err(internal)
+                let file = fs::File::open(if session { json } else { wav }).map_err(internal)?;
+                let size = file.metadata().map_err(internal)?.len();
+                Ok((file, size))
             }) {
-                Ok(data) => {
-                    write_http(
+                Ok((mut file, size)) => {
+                    if file_header(
                         stream,
-                        200,
                         if session {
                             "application/json"
                         } else {
                             "audio/wav"
                         },
-                        &data,
-                    );
+                        size,
+                    )
+                    .is_ok()
+                    {
+                        let _ = io::copy(&mut file, stream);
+                    }
                     return true;
                 }
                 Err(err) => (err.0, Err(err)),

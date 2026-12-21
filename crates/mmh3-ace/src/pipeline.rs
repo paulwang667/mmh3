@@ -85,6 +85,16 @@ pub(crate) fn check_cancelled() -> MR<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Selection<'a> {
+    Natural,
+    Edit(&'a crate::studio::Edit<'a>),
+    Song {
+        codes: usize,
+        progress: &'a dyn Fn(usize),
+    },
+}
+
 struct Planner {
     lm: LmMetal,
     tokenizer: mmh3_core::tokenizer::Tokenizer,
@@ -136,11 +146,21 @@ impl Planner {
         opts: &SongOptions,
         light: bool,
         music_seed: Option<u64>,
-        edit: Option<&crate::studio::Edit<'_>>,
+        selection: Selection<'_>,
         emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
     ) -> MR<SongTokens> {
         self.plan(opts)?;
-        if let Some(edit) = edit {
+        if let Selection::Song { codes, .. } = selection {
+            return crate::engine::full_song(
+                &mut self.lm,
+                opts,
+                &self.last.as_ref().unwrap().1,
+                codes,
+                music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
+                emit,
+            );
+        }
+        if let Selection::Edit(edit) = selection {
             return crate::engine::edit_music(
                 &mut self.lm,
                 opts,
@@ -185,7 +205,7 @@ pub fn plan_and_sample(
     light: bool,
     emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
-    Planner::open(root, device)?.sample(root, opts, light, None, None, emit)
+    Planner::open(root, device)?.sample(root, opts, light, None, Selection::Natural, emit)
 }
 
 pub struct Renderer {
@@ -741,7 +761,15 @@ impl Session {
         on_pcm: impl FnMut(&[f32]) -> MR<()> + Send,
     ) -> MR<Vec<f32>> {
         self.run_selection(
-            opts, light, nfe, music_seed, playback, cancel, None, on_tokens, on_pcm,
+            opts,
+            light,
+            nfe,
+            music_seed,
+            playback,
+            cancel,
+            Selection::Natural,
+            on_tokens,
+            on_pcm,
         )
     }
 
@@ -754,7 +782,7 @@ impl Session {
         music_seed: Option<u64>,
         playback: impl Into<Playback>,
         cancel: &Cancellation,
-        edit: Option<&crate::studio::Edit<'_>>,
+        selection: Selection<'_>,
         on_tokens: impl FnOnce(&SongTokens) -> MR<()>,
         on_pcm: impl FnMut(&[f32]) -> MR<()> + Send,
     ) -> MR<Vec<f32>> {
@@ -813,7 +841,7 @@ impl Session {
             });
             let generate = move || -> MR<()> {
                 let mut batch = Vec::with_capacity(CONTEXT);
-                let mut count = 0;
+                let mut count = 0usize;
                 let mut next = CONTEXT;
                 let mut launch = None;
                 let send = |m| music.send(m).map_err(|_| "DiT stopped".to_owned());
@@ -829,7 +857,7 @@ impl Session {
                     opts,
                     light,
                     music_seed,
-                    edit,
+                    selection,
                     Some(&mut |cond, code| {
                         check_cancelled()?;
                         if count == 0 {
@@ -850,6 +878,11 @@ impl Session {
                         }
                         batch.push(code);
                         count += 1;
+                        if let Selection::Song { codes, progress } = selection
+                            && (count == 1 || count.is_multiple_of(25) || count == codes)
+                        {
+                            progress(count);
+                        }
                         if count > CONTEXT && count != next && count.is_multiple_of(CONTEXT / 2) {
                             mark(start, format_args!("LM checkpoint {count}"));
                         }

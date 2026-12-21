@@ -200,6 +200,71 @@ version as the next base to chain operations.
   1 MiB returns 413 and a full queue returns 429. The existing chat
   completion and preview endpoints work with or without a studio.
 
+## Full songs and in-progress listening
+
+Use `compose song` to request an exact running time. The existing
+`compose generate` and chat endpoints still let the LM finish early.
+For a three-minute instrumental, run the following from the workspace root.
+
+```sh
+cargo build --release -p mmh3-ace --bin compose --bin serve
+target/release/compose song --duration 180 --seed 42 \
+  --caption "A lyrical contemporary instrumental piece. A gentle felt piano arpeggio opens alone, a warm cello introduces a memorable theme, and soft strings gradually build towards a sweeping reprise. Return to solo piano for a quiet resolved coda." \
+  --bpm 96 --timesignature 4 --keyscale "C major" --out-dir piano-song
+```
+
+- Choose 0.08 through 600 seconds in multiples of 0.04. The LM masks early
+  stop tokens and produces 25 codes per second under one plan. The target
+  length is exact. The musical cadence at the cut depends on the model.
+- Supply `--lyrics-file` for vocals and `--takes` for multiple versions.
+  Each take is published independently. Standard error reports music code
+  count and decoded seconds. Standard output contains the final JSON lines.
+- Each code corresponds to 1,920 stereo frames at 48 kHz. The writer converts
+  incoming chunks through a 64 KiB buffer and updates the PCM checksum
+  incrementally. The model still holds attention state and latent history.
+  A 180-second WAV occupies 34,560,044 bytes including the 44-byte header.
+- Use a local filesystem that supports hard links, such as APFS. The writer
+  stages files next to the destination, checks sample and code counts and
+  links the session first, then the WAV, without overwriting existing files.
+  Cooperative cancellation and errors remove temporary files. A forced
+  process exit can leave `.part` files. Only finished pairs appear in the
+  take list. The WAV and session are ready for further studio edits.
+
+With the local studio server running, submit a job and poll it from another
+terminal. The same options as `generate` apply, with a required duration.
+
+```sh
+url=http://127.0.0.1:8000
+job=$(curl -fsS "$url/v1/compositions" --json '{
+  "action":"song","duration":180,
+  "options":{"caption":"Warm piano with a lyrical cello and a quiet coda","seed":42}
+}' | jq -er .id)
+curl -fsS "$url/v1/compositions/$job" | jq '{status,progress,takes}'
+# Once progress.audio_frames is positive and the job is still running
+curl -fsS "$url/v1/compositions/$job/preview.wav" -o preview.wav
+```
+
+`progress.take` starts at 1. Both counters restart for the next candidate.
+`music_codes / target_codes` measures LM progress and `audio_frames / 48000`
+is the number of seconds available to hear. The preview URL returns a
+standalone WAV of the confirmed prefix as of the request. Fetch it again
+for a later snapshot. It returns 409 before audio becomes available and
+after the job finishes. Download the finished version from `takes[].wav`.
+Use the same cancel endpoint as other compositions.
+
+Rust callers can pass a zero-based candidate index and a thread-safe
+callback to `Composition::write_song`. `SongProgress::Audio` contains a
+snapshot that can be written using `SongPreview::write_wav`. Dropping
+unused snapshots releases their file references.
+
+The following test requires local weights and Metal. It checks two
+identical requests in one resident session with a cancellation in between,
+including each preview's agreement with final PCM.
+
+```sh
+cargo test --release -p mmh3-ace --bin serve resident_song_previews -- --ignored --test-threads=1
+```
+
 ## Resident generation and early listening
 
 Build the Rust server and preview client on macOS. Start the server in

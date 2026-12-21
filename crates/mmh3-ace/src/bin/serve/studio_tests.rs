@@ -98,6 +98,9 @@ fn studio_is_opt_in_and_accepts_only_valid_pairs_and_options() {
         json!(["a"])
     );
     for invalid in [
+        json!({"action":"song","options":{"caption":"x"}}),
+        json!({"action":"song","duration":1.01,"options":{"caption":"x"}}),
+        json!({"action":"song","duration":601,"options":{"caption":"x"}}),
         json!({"action":"generate","options":{"caption":"x","takes":0}}),
         json!({"action":"generate","options":{"caption":"x","takes":17}}),
         json!({"action":"generate","options":{"caption":"x","nfe":1}}),
@@ -126,6 +129,18 @@ fn queue_cancel_and_replace_work_while_chat_holds_the_model() {
     dir.tone("a", 4000., 1);
     dir.tone("b", 8000., 2);
     let _busy = state.session.lock().unwrap();
+    let song = submit(
+        &state,
+        json!({"action":"song","duration":180,"options":{"caption":"test","takes":2}}),
+    );
+    let status = json_request(&state, &song, None, 200);
+    assert_eq!(
+        status["progress"],
+        json!({"take":1,"total_takes":2,"target_codes":4500,"audio_frames":0,"music_codes":0})
+    );
+    request(&state, &format!("{song}/preview.wav"), None, 409);
+    request(&state, &format!("{song}/cancel"), Some(json!({})), 200);
+    assert_eq!(wait(&state, &song, "cancelled")["takes"], json!([]));
     for body in [
         json!({"action":"generate","options":{"caption":"x","takes":2}}),
         json!({"action":"extend","base":"a","seconds":2}),
@@ -173,5 +188,91 @@ fn queue_cancel_and_replace_work_while_chat_holds_the_model() {
             .unwrap()
             .len(),
         4
+    );
+}
+
+#[test]
+#[ignore = "requires local ACE weights and Metal, generates two songs in one resident session"]
+fn resident_song_previews_match_completed_audio() {
+    let dir = Fixture::new();
+    let root = std::env::var_os("MMH3_ACE_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ace-music/models")
+        });
+    let state = Arc::new(State {
+        studio: Some(studio::Studio::open(dir.0.clone()).unwrap()),
+        resident: true,
+        session: Mutex::new(pipeline::Session::new(&root, true)),
+        root,
+        active: Mutex::new(HashMap::new()),
+    });
+    let body = json!({"action":"song","duration":10,"options":{"caption":"Solo piano, gentle flowing arpeggios",
+        "seed":42,"bpm":"96","keyscale":"C major","timesignature":"4"}});
+    let mut previous = None;
+    // Repeat the same song after cancelling a new request in the resident LM.
+    for cancel in [false, true, false] {
+        let path = submit(&state, body.clone());
+        let started = std::time::Instant::now();
+        let (mut codes, mut frames) = (0, 0);
+        let mut preview = None;
+        let mut stopped = false;
+        loop {
+            let job = json_request(&state, &path, None, 200);
+            assert!(started.elapsed() < Duration::from_secs(900), "{job}");
+            let p = &job["progress"];
+            let n = p["music_codes"].as_u64().unwrap();
+            let m = p["audio_frames"].as_u64().unwrap();
+            assert!(n >= codes && m >= frames && n <= 250 && m <= 480000);
+            (codes, frames) = (n, m);
+            if job["status"] == "failed" {
+                panic!("{job}")
+            }
+            if cancel && codes > 0 && !stopped {
+                request(&state, &format!("{path}/cancel"), Some(json!({})), 200);
+                stopped = true;
+            }
+            if job["status"] == "cancelled" {
+                assert!(cancel && stopped && job["takes"] == json!([]));
+                assert!(
+                    std::fs::read_dir(&dir.0).unwrap().all(|e| !e
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".part"))
+                );
+                break;
+            }
+            if job["status"] == "completed" {
+                assert!(!cancel);
+                assert_eq!((codes, frames), (250, 480000));
+                let take = &job["takes"][0];
+                let wav = request(&state, take["wav"].as_str().unwrap(), None, 200);
+                let meta = json_request(&state, take["session"].as_str().unwrap(), None, 200);
+                assert_eq!(meta["codes"].as_array().unwrap().len(), 250);
+                assert_eq!(wav.len(), 1920044);
+                let prefix: Vec<u8> = preview.expect("no preview before completion");
+                assert!(prefix[44..] == wav[44..prefix.len()]);
+                if let Some(first) = &previous {
+                    assert!(&wav == first)
+                }
+                previous = Some(wav);
+                break;
+            }
+            if !cancel && preview.is_none() && frames > 0 && frames < 480000 {
+                let bytes = request(&state, &format!("{path}/preview.wav"), None, 200);
+                assert_eq!(&bytes[..44], &wav_header((bytes.len() - 44) as u32));
+                assert!(bytes.len() >= 44 + frames as usize * 4);
+                preview = Some(bytes);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    assert_eq!(
+        json_request(&state, "/v1/takes", None, 200)["takes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
 }

@@ -2,7 +2,9 @@
 //! Positions are zero-based code indices (25 per second), ends exclusive.
 
 mod loudness;
+mod song;
 pub use loudness::Loudness;
+pub use song::{SongPreview, SongProgress};
 
 use crate::engine::{Condition, MAX_DURATION_SECONDS, MUSIC_TOKEN_RATE_HZ, SongOptions};
 use crate::pipeline::{Cancellation, Playback, Session};
@@ -432,7 +434,10 @@ impl Composition<'_> {
                 Some(music_seed),
                 Playback::Wav,
                 cancel,
-                self.edit.as_ref(),
+                self.edit.as_ref().map_or(
+                    crate::pipeline::Selection::Natural,
+                    crate::pipeline::Selection::Edit,
+                ),
                 |tokens| {
                     info = Some(Checkpoint {
                         codes: tokens.codes.clone(),

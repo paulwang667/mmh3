@@ -444,6 +444,29 @@ fn music_sampling(opts: &SongOptions) -> crate::generate::Sampling {
     sampling
 }
 
+pub(crate) fn full_song(
+    lm: &mut LmMetal,
+    opts: &SongOptions,
+    plan: &PreparedPlan,
+    count: usize,
+    seed: u64,
+    mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
+) -> MR<SongTokens> {
+    let first = lm.music_range().0;
+    let mut send = |id| {
+        if let Some(callback) = &mut emit {
+            callback(&plan.condition, id - first)?;
+        }
+        Ok(())
+    };
+    let codes = lm.fill_music(
+        &plan.prefix_ids, count, seed, &music_sampling(opts), Some(&mut send),
+    )?;
+    Ok(SongTokens {
+        codes, plan: plan.plan.clone(), abc: plan.abc.clone(), condition: plan.condition.clone(),
+    })
+}
+
 pub(crate) fn edit_music(
     lm: &mut LmMetal,
     opts: &SongOptions,
@@ -455,7 +478,7 @@ pub(crate) fn edit_music(
     let first = lm.music_range().0;
     let mut prefix = plan.prefix_ids.clone();
     prefix.extend(edit.left().iter().map(|&code| first + code));
-    let replacement = lm.fill_music(&prefix, edit.len(), seed, &music_sampling(opts))?;
+    let replacement = lm.fill_music(&prefix, edit.len(), seed, &music_sampling(opts), None)?;
     let codes = edit.assemble(&replacement);
     // Render both sides for DiT context. The studio restores the original
     // samples outside the selection after the decoder has crossed each seam.

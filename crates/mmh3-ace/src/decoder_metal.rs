@@ -419,7 +419,9 @@ mod cursor_tests {
     #[test]
     fn arbitrary_arrivals_preserve_offline_chunk_ownership() {
         for (chunk, overlap) in [(128, 32), (48, 13), (12, 0), (9, 8)] {
-            for total in 1usize..=800 {
+            // Include full songs and uneven final windows on both sides of DiT hops.
+            let boundaries = (256..=15000).step_by(512).flat_map(|n| [n - 1, n, n + 1]);
+            for total in (1usize..=800).chain(boundaries).chain([4500, 7500, 15000]) {
                 let last = total.saturating_sub(chunk);
                 let mut written = 0;
                 let expected: Vec<_> = (0..last)
