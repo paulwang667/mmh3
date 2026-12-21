@@ -136,9 +136,20 @@ impl Planner {
         opts: &SongOptions,
         light: bool,
         music_seed: Option<u64>,
+        edit: Option<&crate::studio::Edit<'_>>,
         emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
     ) -> MR<SongTokens> {
         self.plan(opts)?;
+        if let Some(edit) = edit {
+            return crate::engine::edit_music(
+                &mut self.lm,
+                opts,
+                &self.last.as_ref().unwrap().1,
+                edit,
+                music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
+                emit,
+            );
+        }
         let mut drafter = if opts.dspark {
             use crate::drafter_metal::DrafterMetal;
             let open = if light {
@@ -174,7 +185,7 @@ pub fn plan_and_sample(
     light: bool,
     emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
-    Planner::open(root, device)?.sample(root, opts, light, None, emit)
+    Planner::open(root, device)?.sample(root, opts, light, None, None, emit)
 }
 
 pub struct Renderer {
@@ -729,6 +740,24 @@ impl Session {
         on_tokens: impl FnOnce(&SongTokens) -> MR<()>,
         on_pcm: impl FnMut(&[f32]) -> MR<()> + Send,
     ) -> MR<Vec<f32>> {
+        self.run_selection(
+            opts, light, nfe, music_seed, playback, cancel, None, on_tokens, on_pcm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_selection(
+        &mut self,
+        opts: &SongOptions,
+        light: bool,
+        nfe: usize,
+        music_seed: Option<u64>,
+        playback: impl Into<Playback>,
+        cancel: &Cancellation,
+        edit: Option<&crate::studio::Edit<'_>>,
+        on_tokens: impl FnOnce(&SongTokens) -> MR<()>,
+        on_pcm: impl FnMut(&[f32]) -> MR<()> + Send,
+    ) -> MR<Vec<f32>> {
         let playback = playback.into();
         let preview = playback != Playback::Wav;
         if nfe < 2 {
@@ -800,6 +829,7 @@ impl Session {
                     opts,
                     light,
                     music_seed,
+                    edit,
                     Some(&mut |cond, code| {
                         check_cancelled()?;
                         if count == 0 {

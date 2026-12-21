@@ -1,0 +1,335 @@
+#![cfg(target_os = "macos")]
+
+use mmh3_ace::{
+    engine::SongOptions,
+    pipeline::{Cancellation, Session},
+    studio::{Composition, Take, code_index},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const STRIDE: usize = 1920 * 2; // interleaved stereo samples per code
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ace-compose-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    // Original generate_song checkpoint, with a different value per channel and code.
+    fn fixture(&self, name: &str, first: u16) -> Take {
+        let path = self.0.join(name);
+        let codes: Vec<u16> = (first..first + 8).collect();
+        let meta = serde_json::json!({
+            "caption":"piano", "lyrics":"[Instrumental]", "seed":42, "duration_seconds":0.32, "codes":codes
+        });
+        fs::write(
+            self.0.join(format!("{name}.session.json")),
+            meta.to_string(),
+        )
+        .unwrap();
+        let len = (codes.len() * STRIDE * 2) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + len).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data");
+        wav.extend(len.to_le_bytes());
+        for code in codes {
+            let v = code as i16;
+            wav.extend([v.to_le_bytes(), (-v).to_le_bytes()].concat().repeat(1920));
+        }
+        fs::write(&path, wav).unwrap();
+        Take::load(&path).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn same(a: &Take, b: &Take, range: std::ops::Range<usize>) {
+    let samples = range.start * STRIDE..range.end * STRIDE;
+    assert!(a.codes()[range.clone()] == b.codes()[range]);
+    assert!(a.pcm()[samples.clone()] == b.pcm()[samples]);
+}
+
+#[test]
+fn selection_and_donor_bounds() {
+    assert_eq!(code_index(0.28).unwrap(), 7);
+    assert_eq!(code_index(600.).unwrap(), 15000);
+    for time in [-1., 0.03, 600.04, f64::INFINITY, f64::NAN] {
+        assert!(code_index(time).is_err());
+    }
+    let dir = Scratch::new();
+    let base = dir.fixture("base.wav", 1);
+    assert!(base.extend(0).is_err());
+    assert!(base.extend(14993).is_err());
+    assert!(base.extend(14992).is_ok());
+    assert!(base.repaint(1..1).is_err());
+    assert!(base.repaint(7..9).is_err());
+    let edit = base.repaint(0..2).unwrap();
+    assert!(edit.replace(&base, 7, 0).is_err());
+    assert!(edit.replace(&base, usize::MAX, 0).is_err());
+}
+
+#[test]
+fn replace_and_extend_keep_unselected_audio_and_codes() {
+    let dir = Scratch::new();
+    let base = dir.fixture("base.wav", 1);
+    let donor = dir.fixture("donor.wav", 1000);
+    let edit = base.repaint(2..5).unwrap().match_loudness(false);
+    let exact = edit.replace(&donor, 4, 0).unwrap();
+    assert_eq!(exact.codes(), &[1, 2, 1004, 1005, 1006, 6, 7, 8]);
+    assert!(exact.pcm()[2 * STRIDE..5 * STRIDE] == donor.pcm()[4 * STRIDE..7 * STRIDE]);
+    let blended = edit.replace(&donor, 4, 960).unwrap();
+    for take in [&exact, &blended] {
+        same(take, &base, 0..2);
+        same(take, &base, 5..8);
+    }
+    assert_eq!(&blended.pcm()[2 * STRIDE..2 * STRIDE + 2], &[3, -3]);
+    assert_eq!(&blended.pcm()[5 * STRIDE - 2..5 * STRIDE], &[5, -5]);
+    same(&exact, &blended, 3..4);
+    let extended = base
+        .extend(1)
+        .unwrap()
+        .replace(&donor, 0, usize::MAX)
+        .unwrap();
+    same(&extended, &base, 0..8);
+    assert_eq!(extended.codes()[8], 1000);
+    assert_eq!(&extended.pcm()[8 * STRIDE..8 * STRIDE + 2], &[8, -8]);
+    assert_eq!(extended.seconds(), 0.36);
+    assert_eq!(extended.condition().duration_seconds, 0.36);
+}
+
+#[test]
+fn take_roundtrip_checks_pair_and_preserves_existing_files() {
+    let dir = Scratch::new();
+    let base = dir.fixture("base.wav", 1);
+    assert_eq!(base.music_seed(), 43);
+    assert_eq!(base.prompt(), "piano");
+    let path = dir.0.join("saved.wav");
+    let json = dir.0.join("saved.wav.session.json");
+    base.save(&path).unwrap();
+    assert!(base.save(&path).is_err());
+    same(&base, &Take::load(&path).unwrap(), 0..8);
+    let mut data = fs::read(&path).unwrap();
+    data[44] ^= 1;
+    fs::write(&path, &data).unwrap();
+    assert!(Take::load(&path).err().unwrap().contains("samples"));
+    fs::write(&path, &data[..100]).unwrap();
+    assert!(Take::load(&path).err().unwrap().contains("length"));
+    fs::remove_file(&path).unwrap();
+    fs::write(&json, b"keep").unwrap();
+    assert!(base.save(&path).is_err());
+    assert!(!path.exists());
+    assert_eq!(fs::read(&json).unwrap(), b"keep");
+}
+
+#[test]
+fn replace_cli_works_without_weights_and_can_be_edited_again() {
+    let dir = Scratch::new();
+    let base = dir.fixture("base.wav", 1);
+    let donor = dir.fixture("donor.wav", 101);
+    let run = |from: &str, out: &str| {
+        Command::new(env!("CARGO_BIN_EXE_compose"))
+            .current_dir(&dir.0)
+            .args([
+                "replace",
+                "--no-match-loudness",
+                "--base",
+                from,
+                "--start",
+                "0.04",
+                "--end",
+                "0.16",
+                "--donor",
+                "donor.wav",
+                "--donor-start",
+                "0.08",
+                "--fade-ms",
+                "0",
+                "--out-dir",
+                out,
+            ])
+            .output()
+            .unwrap()
+    };
+    let result = run("base.wav", "edited");
+    assert!(result.status.success(), "{:?}", result);
+    let msg: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let path = msg["wav"].as_str().unwrap();
+    assert!(!run("base.wav", "edited").status.success());
+    assert!(run(path, "next").status.success());
+    let edited = Take::load(&dir.0.join("next/take-001.wav")).unwrap();
+    same(
+        &edited,
+        &base
+            .repaint(1..4)
+            .unwrap()
+            .match_loudness(false)
+            .replace(&donor, 2, 0)
+            .unwrap(),
+        0..8,
+    );
+}
+
+#[test]
+fn batch_rejects_invalid_settings_or_cancellation_before_inference() {
+    let opts = SongOptions {
+        caption: "piano".into(),
+        lyrics: "[Instrumental]".into(),
+        seed: 42,
+        duration: Some(10.),
+        abc: false,
+        bpm: None,
+        keyscale: None,
+        timesignature: None,
+        greedy: false,
+        dspark: false,
+        temp_override: None,
+        top_p_override: None,
+    };
+    let mut job = Composition {
+        options: opts,
+        edit: None,
+        first_music_seed: 43,
+        takes: 0,
+        fade_frames: 960,
+        nfe: 16,
+    };
+    let cancel = Cancellation::default();
+    let error = |job: &Composition<'_>| {
+        job.run(
+            &mut Session::new(Path::new("unused"), true),
+            &cancel,
+            |_| panic!("unexpected output"),
+        )
+        .unwrap_err()
+    };
+    assert!(error(&job).contains("positive"));
+    job.takes = 2;
+    job.options.greedy = true;
+    assert!(error(&job).contains("greedy"));
+    job.options.greedy = false;
+    job.first_music_seed = u64::MAX;
+    assert!(error(&job).contains("overflow"));
+    job.first_music_seed = 43;
+    cancel.cancel();
+    assert!(error(&job).contains("cancelled"));
+}
+
+#[test]
+#[ignore = "runs the full LM, DiT and decoder on Metal with local ACE weights"]
+fn model_workflow() {
+    let dir = Scratch::new();
+    let models = std::env::var_os("MMH3_ACE_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ace-music/models"));
+    let run = |args: &[&str], out: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_compose"));
+        cmd.current_dir(&dir.0).args(args).args(["--out-dir", out]);
+        if args[0] != "replace" {
+            cmd.arg("--models-root").arg(&models);
+        }
+        assert!(cmd.status().unwrap().success());
+        Take::load(&dir.0.join(out).join("take-001.wav")).unwrap()
+    };
+    let a = run(
+        &[
+            "generate",
+            "--caption",
+            "Solo piano, gentle flowing arpeggios",
+            "--duration",
+            "10",
+            "--bpm",
+            "96",
+            "--timesignature",
+            "4",
+            "--keyscale",
+            "C major",
+            "--seed",
+            "42",
+            "--takes",
+            "2",
+        ],
+        "takes",
+    );
+    let b = Take::load(&dir.0.join("takes/take-002.wav")).unwrap();
+    assert_eq!((a.music_seed(), b.music_seed()), (43, 44));
+    assert_eq!(a.condition(), b.condition());
+    assert!(a.codes() != b.codes() && a.pcm() != b.pcm());
+    let extended = run(
+        &[
+            "extend",
+            "--base",
+            "takes/take-001.wav",
+            "--seconds",
+            "2",
+            "--music-seed",
+            "55",
+        ],
+        "extended",
+    );
+    let len = a.codes().len();
+    same(&extended, &a, 0..len);
+    assert_eq!(extended.codes().len(), len + 50);
+    assert!(extended.pcm()[len * STRIDE..].iter().any(|&s| s != 0));
+    let painted = run(
+        &[
+            "repaint",
+            "--base",
+            "extended/take-001.wav",
+            "--start",
+            "4",
+            "--end",
+            "7",
+            "--music-seed",
+            "100",
+            "--caption",
+            "Warm piano with gentle flowing arpeggios and delicate high notes",
+        ],
+        "repainted",
+    );
+    assert_eq!(painted.seconds(), extended.seconds());
+    same(&painted, &extended, 0..100);
+    same(&painted, &extended, 175..len + 50);
+    assert!(painted.codes()[100..175] != extended.codes()[100..175]);
+    assert!(
+        painted.pcm()[100 * STRIDE..175 * STRIDE] != extended.pcm()[100 * STRIDE..175 * STRIDE]
+    );
+    let spliced = run(
+        &[
+            "replace",
+            "--no-match-loudness",
+            "--base",
+            "repainted/take-001.wav",
+            "--start",
+            "2",
+            "--end",
+            "4",
+            "--donor",
+            "takes/take-002.wav",
+            "--donor-start",
+            "5",
+        ],
+        "replaced",
+    );
+    same(&spliced, &painted, 0..50);
+    same(&spliced, &painted, 100..len + 50);
+    assert_eq!(&spliced.codes()[50..100], &b.codes()[125..175]);
+    let center = |start: usize| start * STRIDE + 1920..(start + 50) * STRIDE - 1920;
+    assert!(spliced.pcm()[center(50)] == b.pcm()[center(125)]);
+}

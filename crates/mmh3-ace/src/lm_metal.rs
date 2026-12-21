@@ -644,6 +644,13 @@ pub struct LmMetal {
     pub layer_outputs: Vec<Vec<f32>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Generation {
+    Standard,
+    Prepare,
+    FixedMusic,
+}
+
 impl LmMetal {
     pub fn open(
         device: Device,
@@ -1061,7 +1068,7 @@ impl LmMetal {
     pub(crate) fn prepare_music_prefix(&mut self, prefix: &[u64]) -> MR<()> {
         self.reuse_music_prefill = true;
         self.generate_inner(prefix, 1, Stage::Music, 0, &Sampling::defaults(Stage::Music),
-            None, None, None, true)?;
+            None, None, None, Generation::Prepare)?;
         Ok(())
     }
 
@@ -1077,7 +1084,21 @@ impl LmMetal {
         drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
         on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
     ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
-        self.generate_inner(prefix_ids, cap, stage, seed, sampling, marker, drafter, on_music, false)
+        self.generate_inner(prefix_ids, cap, stage, seed, sampling, marker, drafter, on_music, Generation::Standard)
+    }
+
+    // Edits must occupy the entire selection without moving the suffix.
+    pub(crate) fn fill_music(
+        &mut self, prefix: &[u64], count: usize, seed: u64, sampling: &Sampling,
+    ) -> MR<Vec<u64>> {
+        let (ids, _, _) = self.generate_inner(
+            prefix, count, Stage::Music, seed, sampling, None, None, None, Generation::FixedMusic,
+        )?;
+        let (lo, hi) = self.music_range();
+        if ids.len() != count || ids.iter().any(|id| !(lo..=hi).contains(id)) {
+            return Err("incomplete music edit".into());
+        }
+        Ok(ids.into_iter().map(|id| id - lo).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1091,7 +1112,7 @@ impl LmMetal {
         marker: Option<(&mmh3_core::tokenizer::Tokenizer, &str)>,
         mut drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
         mut on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
-        prepare_only: bool,
+        mode: Generation,
     ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
         const TAPS: &[usize] = &[1, 6, 23, 26, 29];
         let mut stats = crate::engine::SpecStats::default();
@@ -1164,13 +1185,13 @@ impl LmMetal {
             }
             result
         };
-        if prepare_only {
+        if mode == Generation::Prepare {
             debug_assert!(cacheable);
             return Ok((Vec::new(), String::new(), stats));
         }
         // Streaming music is the last stage of this session. Release the
         // BF16 prefill projections and text head before loading the DiT.
-        if on_music.is_some() {
+        if on_music.is_some() || mode == Generation::FixedMusic {
             self.block_cache.take();
             self.text_gpu.take();
         }
@@ -1192,7 +1213,8 @@ impl LmMetal {
                 scores,
                 stage,
                 window.bounds,
-                &window.stops,
+                // A fixed edit masks EOS along with all other non-music IDs.
+                if mode == Generation::FixedMusic { &[] } else { &window.stops },
                 history,
                 sampling,
                 rng,
@@ -1969,6 +1991,21 @@ mod tests {
                 assert_eq!(full, text);
             }
         }
+    }
+
+    #[test]
+    fn fixed_music_masks_stop_ids_even_when_they_dominate() {
+        let window = StageWindow::new(Stage::Music, (248077, 280844, 248044, 248044));
+        let pick = |stops: &[u64]| {
+            let mut scores = vec![0.; window.bounds.1 as usize + 1];
+            scores[window.stops[0] as usize] = 100.;
+            scores[window.stops[1] as usize] = 90.;
+            scores[window.bounds.0 as usize] = 1.;
+            pick_projected(&mut scores, Stage::Music, window.bounds, stops, &[],
+                &Sampling::greedy(), &mut Rng::new(1))
+        };
+        assert_eq!(pick(&window.stops), window.stops[0]);
+        assert_eq!(pick(&[]), window.bounds.0);
     }
 
     #[test]

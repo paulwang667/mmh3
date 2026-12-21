@@ -19,6 +19,7 @@ it (CPU reference and Metal paths agree with the official outputs).
   see `ace-music/DSpark_SPEC.md`)
 - `src/engine.rs` — formal generation path (plan → ABC → music stages,
   sampling defaults, natural stops, windowed DiT rendering)
+- `src/studio.rs` and `src/bin/compose.rs` — non-destructive takes and edits
 - `src/bin/generate_song.rs` — CLI: full generation + session checkpoints
 - `src/bin/{lm_golden,dit_golden,decoder_golden}.rs` — parity tools
 - `src/bin/{decoder_probe,render_codes,dspark_probe}.rs` — diagnostics
@@ -52,6 +53,152 @@ Prompt-writing (mirrors the official contract): the caption is an
 English arrangement description (genre, vocal types, per-section
 instrumentation arc, mood); lyrics use section tags with vocal cues,
 e.g. `[Verse 1 - Male Lead, Intimate Piano]`, `[Chorus - Duet, Lush Strings]`.
+
+## Create and edit takes on macOS
+
+Build `compose` from the workspace root. Each command needs a new output
+directory under an existing parent. Finished versions are saved individually
+as `take-001.wav`, `take-002.wav`, etc. Each WAV has a matching
+`.wav.session.json` file. The CLI prints one JSON line per completed take.
+
+```sh
+cargo build --release -p mmh3-ace --bin compose
+app=target/release/compose
+
+# Two performances of the same plan, with music seeds 43 and 44.
+$app generate --caption "Solo piano, gentle flowing arpeggios" \
+  --duration 10 --bpm 96 --timesignature 4 --keyscale "C major" \
+  --seed 42 --takes 2 --out-dir takes
+
+# Append two seconds to the first performance.
+$app extend --base takes/take-001.wav --seconds 2 --music-seed 55 \
+  --out-dir extended
+
+# Regenerate only seconds 4 through 7, keeping the rest of the waveform.
+$app repaint --base extended/take-001.wav --start 4 --end 7 \
+  --caption "Warm piano with gentle flowing arpeggios and delicate high notes" \
+  --music-seed 100 --out-dir repainted
+
+# Copy seconds 5 through 7 of the other take over seconds 2 through 4.
+$app replace --base repainted/take-001.wav --start 2 --end 4 \
+  --donor takes/take-002.wav --donor-start 5 --out-dir replaced
+```
+
+- `generate`, `extend` and `repaint` accept `--takes N`. The plan and DiT
+  seed stay fixed while the music seed increases by one per take. New songs
+  default to seed 42, music seed 43 and instrumental lyrics. A requested
+  duration is a ceiling and the LM may finish early. Check the actual
+  duration in the output before choosing a selection.
+- Edits inherit the base prompt, lyrics, tempo, key, meter and main seed.
+  The first generated edit uses the previous music seed plus one. Override
+  with `--caption`, `--lyrics-file`, `--bpm`, `--keyscale`, `--timesignature`,
+  `--seed` or `--music-seed`. ABC planning is opt-in with `--abc` on each run.
+- Edit positions are seconds on a 40 ms grid (25 codes/s), with an exclusive
+  end. The total may reach 600 seconds. The LM receives the preceding codes
+  and generates the exact number requested. For repainting, the original
+  suffix is included in the DiT rendering windows. The LM has left context
+  only. The final PCM and codes outside the edit are copied unchanged.
+- `replace` takes an equal-length excerpt starting at `--donor-start`
+  (default zero) without loading models. Boundary fades stay inside the
+  new interval and are capped at half its length. The default is 20 ms.
+  Use `--no-match-loudness --fade-ms 0` for a sample-exact copy of the
+  entire donor excerpt.
+- Keep the WAV and session together. Inputs must be canonical 48 kHz stereo
+  PCM16 WAVs from ACE with matching codes. Original `generate_song` pairs
+  also work. New checkpoints include a PCM checksum. Re-rendering a session
+  alone with `generate_song --session-in` cannot reproduce waveform splices
+  or fades. Use the paired WAV to hear the saved result or edit it further.
+
+For Rust callers, `studio::Take::load` opens a pair and `studio::code_index`
+converts seconds to code positions. Use `Take::extend` or `Take::repaint`
+to make an `Edit`, then call `Composition::run` with a `pipeline::Session`
+and a `Cancellation` handle. The callback receives each complete take.
+For direct copying, call `Edit::replace` on a selection and save the result
+with `Take::save`. Rust fade lengths count stereo frames at 48 kHz.
+
+Run the four-command integration test with local weights using
+`cargo test --release -p mmh3-ace --test compose model_workflow -- --ignored`.
+
+### Automatic edit loudness
+
+Edits use the Rust `ebur128` meter by default. For repainting and replacement,
+the original selection is the reference. For extension, compare the last
+three seconds of the base with the first three of the new material, shortened
+to the same length on both sides if necessary. Both channels of the entire
+insert receive one gain before the boundary fades. The rest of the waveform
+and all semantic codes are unaffected by gain changes.
+
+The gain is limited to ±12 dB. Positive gain is further limited by the
+available headroom to −1 dBTP over the whole insert. This does not limit
+existing peaks above that level. Measurements shorter than 400 ms use equal
+zero padding. If either side is silent or at or below −60 LUFS, gain stays
+at zero. The `loudness` report includes `reference_lufs`, `input_lufs`,
+`gain_db` and `peak_limited`. Levels are measured before the fades. Disable
+with `--no-match-loudness`, `Edit::match_loudness(false)` or the HTTP field
+`"match_loudness":false`. Fresh generation keeps its original output.
+
+### HTTP composition jobs
+
+Enable the local studio explicitly. Keep the server on loopback and use a
+dedicated, trusted directory. The server has no authentication. Clients can
+read every take and its prompts in that directory. Existing `compose` output
+directories work directly if filenames use letters, digits, underscores or
+hyphens before the `.wav` extension. Keep both files of each pair together.
+
+```sh
+cargo build --release -p mmh3-ace --bin serve
+target/release/serve --resident --studio-dir ./my-takes --port 8000
+```
+
+Submit from another terminal. The HTTP 202 result contains the job ID.
+Poll its status and download each completed WAV and session using the
+relative URLs in `takes`. The first take can be downloaded while the rest
+are running. This example uses curl and jq.
+
+```sh
+url=http://127.0.0.1:8000
+job=$(curl -fsS "$url/v1/compositions" --json '{
+  "action":"generate","duration":10,
+  "options":{"caption":"Solo piano, gentle flowing arpeggios",
+             "bpm":"96","timesignature":"4","keyscale":"C major","takes":2}
+}' | jq -r .id)
+curl -fsS "$url/v1/compositions/$job"
+# After at least one take appears
+id=$(curl -fsS "$url/v1/compositions/$job" | jq -er '.takes[0].id')
+curl -fsS "$url/v1/takes/$id.wav" -o "$id.wav"
+curl -fsS "$url/v1/takes/$id.wav.session.json" -o "$id.wav.session.json"
+```
+
+Send any of the following JSON bodies separately to `POST /v1/compositions`.
+Substitute the actual take IDs for `A` and `B`. Use the ID of an edited
+version as the next base to chain operations.
+
+```json
+{"action":"extend","base":"A","seconds":2,"options":{"music_seed":55}}
+```
+```json
+{"action":"repaint","base":"A","start":4,"end":7,"options":{"caption":"Warm piano with delicate high notes","takes":2}}
+```
+```json
+{"action":"replace","base":"A","start":2,"end":4,"donor":"B","donor_start":5,"fade_ms":20,"match_loudness":true}
+```
+
+- `options` supports `caption`, `lyrics`, `seed`, `music_seed`, `abc`, `bpm`,
+  `keyscale`, `timesignature`, `takes` (1–16) and `nfe` (2–128). Send tempo
+  and meter as strings. Replace takes no model options and runs independently
+  of the model queue. All edits accept `fade_ms` and `match_loudness`.
+- `GET /v1/compositions/{id}` returns `queued`, `running`, `completed`,
+  `failed` or `cancelled`, an optional error and the completed takes.
+  `POST /v1/compositions/{id}/cancel` requests cooperative cancellation.
+  Poll until terminal. Finished takes survive cancellation. Disconnecting
+  from the HTTP client leaves the asynchronous job running.
+- `GET /v1/takes` lists saved take IDs, including after restart. Job status
+  is held in memory for up to 128 jobs. At most eight jobs may be active.
+  WAV and session files remain on disk until removed by the operator.
+- A malformed request or invalid selection returns 400, an unknown ID
+  returns 404, cancellation of a finished job returns 409, a body over
+  1 MiB returns 413 and a full queue returns 429. The existing chat
+  completion and preview endpoints work with or without a studio.
 
 ## Resident generation and early listening
 

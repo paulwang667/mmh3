@@ -7,6 +7,7 @@
 //!   (`modalities: ["text","audio"]`, `audio.format: "wav"`); supports
 //!   `stream: true` SSE with `delta.audio.data` base64 chunks.
 //! - `POST /v1/chat/completions/{id}/cancel` — cancel one queued or running request
+//! - `POST /v1/compositions` — asynchronous studio jobs with --studio-dir DIR
 //! - `GET  /health`               — liveness probe
 //!
 //! Prompt convention in the user message: either a free-form
@@ -16,6 +17,9 @@
 //! `duration`, `seed`, `abc`, `greedy`. `temperature: 0` means greedy.
 //!
 //! Usage: serve [--host 127.0.0.1] [--port 8000] [--models-root DIR] [--resident [--preload]]
+
+#[path = "serve/studio.rs"]
+mod studio;
 
 use mmh3_ace::config::{DecoderConfig, read_json};
 use mmh3_ace::engine::SongOptions;
@@ -183,6 +187,7 @@ enum GenEvent {
 }
 
 struct State {
+    studio: Option<studio::Studio>,
     resident: bool,
     root: PathBuf,
     session: Mutex<pipeline::Session>,
@@ -202,6 +207,19 @@ impl Drop for RequestGuard<'_> {
     }
 }
 
+impl State {
+    fn acquire(&self, cancel: &pipeline::Cancellation) -> Result<std::sync::MutexGuard<'_, pipeline::Session>, String> {
+        loop {
+            if cancel.cancelled() { return Err("generation cancelled".into()); }
+            match self.session.try_lock() {
+                Ok(session) => return Ok(session),
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => return Err("generation worker failed".into()),
+            }
+        }
+    }
+}
+
 fn run_generation(
     state: &State,
     req: &GenRequest,
@@ -213,14 +231,7 @@ fn run_generation(
     let go = || -> Result<(), String> {
         // Only the worker holds the model lock. Cancellation and HTTP
         // responses stay available while another request owns the GPU.
-        let mut session = loop {
-            if cancel.cancelled() { return Err("generation cancelled".into()); }
-            match state.session.try_lock() {
-                Ok(session) => break session,
-                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
-                Err(_) => return Err("generation worker failed".into()),
-            }
-        };
+        let mut session = state.acquire(&cancel)?;
         let opts = SongOptions {
             caption: req.caption.clone(),
             lyrics: req.lyrics.clone(),
@@ -428,6 +439,9 @@ fn model_obj(id: &str) -> String {
 fn write_http(stream: &mut TcpStream, status: u32, content_type: &str, body: &[u8]) {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
         400 => "Bad Request",
         409 => "Conflict",
         404 => "Not Found",
@@ -634,6 +648,11 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
             expect_continue = true;
         }
     }
+    if content_length > 1 << 20 && head.split_whitespace().nth(1).is_some_and(|p|p.starts_with("/v1/compositions")) {
+        let (_, body) = error_json("composition request exceeds 1 MiB", 413);
+        write_http(stream, 413, "application/json", body.as_bytes());
+        return None;
+    }
     if expect_continue {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
@@ -664,6 +683,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<State>) {
         return;
     };
     let path_only = path.split('?').next().unwrap_or("/");
+    if let Some(studio) = &state.studio
+        && studio.handle(&state, &mut stream, &method, path_only, &body)
+    {
+        return;
+    }
     if method == "GET" && path_only == "/v1/models" {
         let body = format!("{{\"object\":\"list\",\"data\":[{}]}}", model_obj(MODEL_ID));
         write_http(&mut stream, 200, "application/json", body.as_bytes());
@@ -713,7 +737,11 @@ fn main() {
         }
         eprintln!("LM preload {:.3}s", started.elapsed().as_secs_f64());
     }
+    let studio = arg_value(&args, "--studio-dir").map(|path| {
+        studio::Studio::open(path.into()).expect("open studio directory")
+    });
     let state = Arc::new(State {
+        studio,
         resident,
         session: Mutex::new(session),
         root,
@@ -733,12 +761,17 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "serve/studio_tests.rs"]
+mod studio_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn http_state(resident: bool) -> Arc<State> {
+    pub(super) fn http_state(resident: bool) -> Arc<State> {
         let root = PathBuf::from("/missing");
         Arc::new(State {
+            studio: None,
             resident,
             session: Mutex::new(pipeline::Session::new(&root, resident)),
             root,

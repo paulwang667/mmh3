@@ -46,7 +46,7 @@ pub struct SpecStats {
     pub accepted_drafts: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Condition {
     pub caption: String,
     pub lyrics: String,
@@ -331,7 +331,7 @@ pub(crate) fn prepare_plan(
             seeded_text = format!("<think>\nbpm: {bpm}\n");
             prefix_ids.extend(tok.encode(&seeded_text).iter().map(|&i| i as u64));
         }
-        let plan_seed = seed + attempt * COT_RETRY_SEED_STRIDE;
+        let plan_seed = seed.wrapping_add(attempt * COT_RETRY_SEED_STRIDE);
         let (_ids, text) = lm.generate_stage(&prefix_ids, 1024, Stage::Plan, plan_seed, tok, Some("</think>"), opts.greedy, opts.temp_override, opts.top_p_override)?;
         let mut full_text = format!("{seeded_text}{text}");
         // Given-field forcing rounds.
@@ -430,6 +430,45 @@ pub(crate) fn prepare_plan(
     Ok(PreparedPlan { prefix_ids, music_limit, plan, abc: abc_text, condition })
 }
 
+fn music_sampling(opts: &SongOptions) -> crate::generate::Sampling {
+    let mut sampling = crate::generate::Sampling::defaults(Stage::Music);
+    if let Some(t) = opts.temp_override {
+        sampling.temperature = t.clamp(0.05, 2.0);
+    }
+    if let Some(p) = opts.top_p_override {
+        sampling.top_p = p.clamp(0.0, 1.0);
+    }
+    if opts.greedy {
+        sampling = crate::generate::Sampling::greedy();
+    }
+    sampling
+}
+
+pub(crate) fn edit_music(
+    lm: &mut LmMetal,
+    opts: &SongOptions,
+    plan: &PreparedPlan,
+    edit: &crate::studio::Edit<'_>,
+    seed: u64,
+    mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
+) -> MR<SongTokens> {
+    let first = lm.music_range().0;
+    let mut prefix = plan.prefix_ids.clone();
+    prefix.extend(edit.left().iter().map(|&code| first + code));
+    let replacement = lm.fill_music(&prefix, edit.len(), seed, &music_sampling(opts))?;
+    let codes = edit.assemble(&replacement);
+    // Render both sides for DiT context. The studio restores the original
+    // samples outside the selection after the decoder has crossed each seam.
+    if let Some(send) = emit.as_mut() {
+        for &code in &codes {
+            send(&plan.condition, code)?;
+        }
+    }
+    Ok(SongTokens {
+        codes, plan: plan.plan.clone(), abc: plan.abc.clone(), condition: plan.condition.clone(),
+    })
+}
+
 pub(crate) fn sample_music(
     lm: &mut LmMetal,
     drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
@@ -443,16 +482,7 @@ pub(crate) fn sample_music(
     if drafter.is_some() && bounds != lm.music_range() {
         return Err("drafter and target music ranges differ".into());
     }
-    let mut sampling = crate::generate::Sampling::defaults(Stage::Music);
-    if let Some(t) = opts.temp_override {
-        sampling.temperature = t.clamp(0.05, 2.0);
-    }
-    if let Some(p) = opts.top_p_override {
-        sampling.top_p = p.clamp(0.0, 1.0);
-    }
-    if opts.greedy {
-        sampling = crate::generate::Sampling::greedy();
-    }
+    let sampling = music_sampling(opts);
     let (first, last) = bounds;
     let streaming = emit.is_some();
     let mut notify = |token| {
