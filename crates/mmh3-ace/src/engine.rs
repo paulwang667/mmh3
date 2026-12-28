@@ -305,7 +305,9 @@ pub(crate) fn prepare_plan(
         a.validate(opts.duration, opts.abc)?;
     }
     let score = arrangement.and_then(|a| a.melody_abc.as_deref());
-    if score.is_some_and(|s| tok.encode(s).len() > 8192) {
+    let local_scores = arrangement.into_iter().flat_map(|a| &a.sections)
+        .filter_map(|s| s.melody_abc.as_deref());
+    if score.into_iter().chain(local_scores).any(|s| tok.encode(s).len() > 8192) {
         return Err("melody_abc exceeds 8192 tokens".into());
     }
     let caption = |base: &str| arrangement.map_or_else(|| base.to_owned(), |a| a.caption(base, None));
@@ -490,8 +492,9 @@ fn fill_selection(
         if start >= end { continue; }
         let caption = a.caption(&opts.caption, Some(section));
         let user = prepare_user_prompt(&caption, &section.lyric_block());
-        let chat = music_chat(&user, plan.abc.is_some());
-        let score = plan.abc.as_ref().map(|s| format!("\n<abc>\n{s}\n</abc>")).unwrap_or_default();
+        let melody = section.melody_abc.as_ref().or(plan.abc.as_ref());
+        let chat = music_chat(&user, melody.is_some());
+        let score = melody.map(|s| format!("\n<abc>\n{s}\n</abc>")).unwrap_or_default();
         let text = format!("{chat}{}{score}\n\n", plan.plan);
         let mut prefix: Vec<u64> = tok.encode(&text).into_iter().map(u64::from).collect();
         prefix.extend(left.iter().chain(&codes).map(|&code| first + code));

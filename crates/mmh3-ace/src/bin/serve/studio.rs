@@ -3,7 +3,10 @@
 use super::{State, make_id, write_http};
 use mmh3_ace::{
     pipeline::Cancellation,
-    studio::{Composition, Creation, Edit, Loudness, SongPreview, SongProgress, Take, code_index},
+    studio::{
+        Composition, Creation, Edit, Loudness, Section, SongPreview, SongProgress, StructureOp,
+        Take, code_index,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,6 +41,28 @@ fn internal(_: std::io::Error) -> Failure {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
+    Arrange {
+        base: String,
+        operations: Vec<StructureOp>,
+    },
+    Insert {
+        base: String,
+        at: usize,
+        section: Section,
+        fade_ms: Option<usize>,
+        match_loudness: Option<bool>,
+        #[serde(default)]
+        options: Creation,
+    },
+    Reprise {
+        base: String,
+        at: usize,
+        section: usize,
+        fade_ms: Option<usize>,
+        match_loudness: Option<bool>,
+        #[serde(default)]
+        options: Creation,
+    },
     Song {
         duration: f64,
         options: Creation,
@@ -78,6 +103,8 @@ enum Request {
 }
 
 enum Selection {
+    Insert(usize, Section),
+    Reprise(usize, usize),
     Append(usize),
     Interval(std::ops::Range<usize>),
     Section(usize),
@@ -98,6 +125,7 @@ impl Selection {
 }
 
 struct Work {
+    structure: Option<(Take, Vec<StructureOp>)>,
     song_codes: Option<usize>,
     options: Creation,
     duration: Option<f64>,
@@ -111,6 +139,7 @@ impl Work {
     fn prepare(studio: &Studio, req: Request) -> Result<Self> {
         let pos = |time| code_index(time).map_err(invalid);
         let mut work = Self {
+            structure: None,
             song_codes: None,
             options: Creation::default(),
             duration: None,
@@ -120,6 +149,44 @@ impl Work {
             matching: true,
         };
         let (base, selection, fade, matching) = match req {
+            Request::Arrange { base, operations } => {
+                let take = studio.load(&base)?;
+                take.validate_structure(&operations).map_err(invalid)?;
+                work.structure = Some((take, operations));
+                return Ok(work);
+            }
+            Request::Insert {
+                base,
+                at,
+                section,
+                fade_ms,
+                match_loudness,
+                options,
+            } => {
+                work.options = options;
+                (
+                    base,
+                    Selection::Insert(at, section),
+                    fade_ms,
+                    match_loudness,
+                )
+            }
+            Request::Reprise {
+                base,
+                at,
+                section,
+                fade_ms,
+                match_loudness,
+                options,
+            } => {
+                work.options = options;
+                (
+                    base,
+                    Selection::Reprise(section, at),
+                    fade_ms,
+                    match_loudness,
+                )
+            }
             Request::Song { duration, options } => {
                 work.options = options;
                 work.duration = Some(duration);
@@ -203,6 +270,8 @@ impl Work {
             return Ok(None);
         };
         let edit = match selection {
+            Selection::Insert(at, section) => base.insert(*at, section.clone()),
+            Selection::Reprise(section, at) => base.reprise(*section, *at),
             Selection::Append(count) => base.extend(*count),
             Selection::Interval(range) => base.repaint(range.clone()),
             Selection::Section(n) => base.section_range(*n).and_then(|r| base.repaint(r)),
@@ -249,6 +318,10 @@ impl Work {
             );
             Ok(())
         };
+        if let Some((base, operations)) = &self.structure {
+            job.lock().unwrap().status = Status::Running;
+            return publish(base.arrange(operations, &cancel)?);
+        }
         if let Some((donor, from)) = &self.donor {
             job.lock().unwrap().status = Status::Running;
             if cancel.cancelled() {

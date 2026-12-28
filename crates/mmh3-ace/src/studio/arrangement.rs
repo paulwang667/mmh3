@@ -20,6 +20,11 @@ pub struct Section {
     pub style: Option<String>,
     pub vocal: Option<String>,
     pub lyrics: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub melody_abc: Option<String>,
+    /// One-based input reference, materialized into melody_abc before saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub melody_from: Option<usize>,
 }
 
 fn label(value: &str) -> Result<()> {
@@ -34,7 +39,56 @@ fn label(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn normalize_score(score: &str) -> String {
+    score
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .replace("\r\n", "\n")
+}
+
+fn validate_score(score: &str) -> Result<()> {
+    if score.len() > 65536
+        || score.contains("<|")
+        || score.contains("</")
+        || score.contains("<abc>")
+    {
+        return Err("invalid or oversized ABC score".into());
+    }
+    let complete = crate::engine::completed_abc_prefix(score);
+    if complete.is_empty()
+        || score[complete.len()..].lines().any(|line| {
+            let rest = line.trim();
+            !rest.is_empty() && !rest.starts_with('%')
+        })
+    {
+        return Err(
+            "melody_abc requires a K: header and complete measures ending in a bar line".into(),
+        );
+    }
+    Ok(())
+}
+
 impl Section {
+    pub(super) fn resolve_melody(&mut self, sources: &[Section]) -> Result<()> {
+        if let Some(number) = self.melody_from.take() {
+            if self.melody_abc.is_some() {
+                return Err("choose melody_abc or melody_from".into());
+            }
+            let source = number
+                .checked_sub(1)
+                .and_then(|i| sources.get(i))
+                .ok_or("melody_from must refer to an existing earlier section")?;
+            let score = source
+                .melody_abc
+                .as_ref()
+                .ok_or("source section has no independent melody_abc")?;
+            self.melody_abc = Some(score.clone());
+        } else if let Some(score) = &self.melody_abc {
+            self.melody_abc = Some(normalize_score(score));
+        }
+        Ok(())
+    }
+
     pub(crate) fn description(&self) -> String {
         let mut text = format!("{} ({}s)", self.name, self.seconds);
         for detail in [&self.style, &self.vocal].into_iter().flatten() {
@@ -95,28 +149,16 @@ impl Arrangement {
             if auto_abc {
                 return Err("choose either automatic ABC or melody_abc".into());
             }
-            if score.len() > 65536
-                || score.contains("<|")
-                || score.contains("</")
-                || score.contains("<abc>")
-            {
-                return Err("invalid or oversized ABC score".into());
-            }
-            let complete = crate::engine::completed_abc_prefix(score);
-            if complete.is_empty()
-                || score[complete.len()..].lines().any(|line| {
-                    let rest = line.trim();
-                    !rest.is_empty() && !rest.starts_with('%')
-                })
-            {
-                return Err(
-                    "melody_abc requires a K: header and complete measures ending in a bar line"
-                        .into(),
-                );
-            }
+            validate_score(score)?;
         }
         for s in &self.sections {
             label(&s.name)?;
+            if s.melody_from.is_some() {
+                return Err("unresolved melody_from in timeline".into());
+            }
+            if let Some(score) = &s.melody_abc {
+                validate_score(score)?;
+            }
             for detail in [&s.style, &s.vocal].into_iter().flatten() {
                 label(detail)?;
             }
@@ -163,6 +205,8 @@ impl Arrangement {
         edit: Option<&Edit<'_>>,
         lyrics: Option<String>,
         auto_abc: bool,
+        vocal: Option<String>,
+        section_score: Option<String>,
     ) -> Result<(Option<Self>, String)> {
         let prior = edit.map(|e| e.base);
         let mut a = prior
@@ -177,46 +221,73 @@ impl Arrangement {
             a.melody_abc = None;
         }
         if let Some(score) = change.melody_abc {
-            a.melody_abc = Some(
-                score
-                    .trim_start_matches('\u{feff}')
-                    .trim()
-                    .replace("\r\n", "\n"),
-            );
+            a.melody_abc = Some(normalize_score(&score));
         }
+        let local = vocal.is_some() || section_score.is_some();
         if !change.sections.is_empty() {
-            if lyrics.is_some() {
-                return Err("put lyrics inside sections when supplying a timeline".into());
+            if lyrics.is_some() || local || edit.is_some_and(|e| e.insertion.is_some()) {
+                return Err(
+                    "put section settings inside the timeline and omit the timeline for insertion"
+                        .into(),
+                );
             }
             a.sections = change.sections;
+            if a.sections.len() > 64 {
+                return Err("at most 64 sections per song".into());
+            }
+            for i in 0..a.sections.len() {
+                let (before, rest) = a.sections.split_at_mut(i);
+                rest[0].resolve_melody(before)?;
+            }
             if change.style.is_some() {
                 a.style = change.style;
             }
         } else if let Some(e) = edit
             && !a.sections.is_empty()
         {
-            if e.range.start == e.base.codes().len() {
+            let selected = if let Some((pos, section)) = &e.insertion {
+                a.sections.insert(*pos, section.clone());
+                Some(*pos)
+            } else if e.range.start == e.base.codes().len() {
                 a.sections.push(Section {
                     name: "Continuation".into(),
                     seconds: e.code_count() as f64 / MUSIC_TOKEN_RATE_HZ,
-                    style: change.style,
+                    style: None,
                     vocal: None,
-                    lyrics,
+                    lyrics: None,
+                    melody_abc: None,
+                    melody_from: None,
                 });
-            } else if lyrics.is_some() || change.style.is_some() {
-                let index = a
-                    .ranges()?
-                    .iter()
-                    .position(|r| r == &e.range)
-                    .ok_or("select one complete section to change its lyrics or style")?;
+                Some(a.sections.len() - 1)
+            } else if lyrics.is_some() || change.style.is_some() || local {
+                Some(
+                    a.ranges()?
+                        .iter()
+                        .position(|r| r == &e.range)
+                        .ok_or("select one complete section to change section settings")?,
+                )
+            } else {
+                None
+            };
+            if let Some(i) = selected {
+                let section = &mut a.sections[i];
                 if lyrics.is_some() {
-                    a.sections[index].lyrics = lyrics;
+                    section.lyrics = lyrics;
                 }
                 if change.style.is_some() {
-                    a.sections[index].style = change.style;
+                    section.style = change.style;
+                }
+                if vocal.is_some() {
+                    section.vocal = vocal;
+                }
+                if let Some(score) = section_score {
+                    section.melody_abc = Some(normalize_score(&score));
                 }
             }
         } else {
+            if local {
+                return Err("section settings require a timed edit".into());
+            }
             if change.style.is_some() {
                 a.style = change.style;
             }

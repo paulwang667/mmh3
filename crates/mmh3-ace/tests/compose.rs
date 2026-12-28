@@ -147,6 +147,28 @@ fn section_edits_inherit_the_timeline_and_save_a_readable_session() {
     let spliced = Take::load(&dir.0.join("splice/take-001.wav")).unwrap();
     same(&base, &spliced, 0..3);
     assert_eq!(&spliced.codes()[3..], &base.codes()[..5]);
+    fs::write(dir.0.join("ops.json"),r#"[{"op":"copy","section":2,"at":1},{"op":"move","section":2,"at":3},{"op":"delete","section":2}]"#).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_compose"))
+        .current_dir(&dir.0)
+        .args([
+            "arrange",
+            "--base",
+            "base.wav",
+            "--operations-file",
+            "ops.json",
+            "--out-dir",
+            "reordered",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let reordered = Take::load(&dir.0.join("reordered/take-001.wav")).unwrap();
+    assert_eq!(reordered.section_range(1).unwrap(), 0..5);
+    assert_eq!(
+        reordered.codes(),
+        [&base.codes()[3..], &base.codes()[..3]].concat()
+    );
+    assert!(reordered.pcm() == [&base.pcm()[3 * STRIDE..], &base.pcm()[..3 * STRIDE]].concat());
 }
 
 #[test]

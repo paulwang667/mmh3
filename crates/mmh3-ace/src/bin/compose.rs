@@ -1,6 +1,6 @@
 //! Non-destructive ACE composition. See `compose --help`.
 use mmh3_ace::pipeline::{Cancellation, Session};
-use mmh3_ace::studio::{Arrangement, Creation, SongProgress, Take, code_index};
+use mmh3_ace::studio::{Arrangement, Creation, SongProgress, StructureOp, Take, code_index};
 use std::{
     collections::BTreeMap,
     fs,
@@ -11,20 +11,26 @@ use std::{
 const USAGE: &str = "\
 compose generate --caption TEXT [--duration SECONDS] [--takes N] --out-dir NEW_DIR
 compose song --caption TEXT --duration SECONDS [--takes N] --out-dir NEW_DIR
+compose arrange --base BASE.wav --operations-file OPS.json --out-dir NEW_DIR
+compose insert --base BASE.wav --at N --section-file SECTION.json --out-dir NEW_DIR
+compose reprise --base BASE.wav --section N --at N [--lyrics TEXT] --out-dir NEW_DIR
 compose extend --base BASE.wav --seconds SECONDS --out-dir NEW_DIR
 compose repaint --base BASE.wav --start SEC --end SEC --out-dir NEW_DIR
 compose replace --base BASE.wav --start SEC --end SEC --donor TAKE.wav
                 [--donor-start SEC] --out-dir NEW_DIR
 
 Edit times are multiples of 0.04 s. End is exclusive. Every input requires
-its .wav.session.json. Edits accept --fade-ms MS (20 by default).
+its .wav.session.json. Edits except arrange accept --fade-ms MS (20 by default).
 Edit loudness is matched by default. Use --no-match-loudness to disable it.
-Song fills the full duration on the 0.04 s grid. Generate, song, extend and repaint accept --takes N, --seed N, --music-seed N,
+Song fills the full duration on the 0.04 s grid. Generation commands
+(song, generate, extend, repaint, insert and reprise) accept --takes N, --seed N, --music-seed N,
 --caption TEXT, --lyrics TEXT or --lyrics-file PATH, --abc, --bpm N,
 --keyscale KEY, --timesignature METER, --nfe N and --models-root DIR.
 Use --style TEXT, --language CODE, --melody-file SCORE.abc or
 --arrangement-file FILE.json. Timed sections require song mode.
 For repaint or replace, --section N (1-based) can replace --start and --end.
+Timed edits accept --vocal TEXT and --section-melody-file SCORE.abc.
+Arrange applies move, copy and delete operations without inference.
 ABC is off by default. Replace copies an existing excerpt without inference.";
 
 type Result<T> = std::result::Result<T, String>;
@@ -88,6 +94,11 @@ fn publish(directory: &Path, number: usize, take: Take) -> Result<()> {
     Ok(())
 }
 
+fn read_json<T: serde::de::DeserializeOwned>(file: String) -> Result<T> {
+    serde_json::from_slice(&fs::read(&file).map_err(|e| format!("{file}: {e}"))?)
+        .map_err(|e| format!("{file}: {e}"))
+}
+
 fn run() -> Result<()> {
     let mut iter = std::env::args().skip(1);
     let command = iter.next().unwrap_or_default();
@@ -96,7 +107,8 @@ fn run() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        "generate" | "song" | "extend" | "repaint" | "replace" => {}
+        "generate" | "song" | "extend" | "repaint" | "replace" | "arrange" | "insert"
+        | "reprise" => {}
         _ => return Err(format!("unknown command {command}\n{USAGE}")),
     }
     let mut args = Args::parse(iter)?;
@@ -125,6 +137,13 @@ fn run() -> Result<()> {
     } else {
         Some(Take::load(Path::new(&args.required("--base")?))?)
     };
+    if command == "arrange" {
+        let ops: Vec<StructureOp> = read_json(args.required("--operations-file")?)?;
+        args.finish()?;
+        let take = base.unwrap().arrange(&ops, &Cancellation::default())?;
+        create()?;
+        return publish(&out, 1, take);
+    }
     let fade_frames = if base.is_some() {
         let ms: usize = args.number("--fade-ms")?.unwrap_or(20);
         ms.checked_mul(48).ok_or("fade too long")?
@@ -133,6 +152,14 @@ fn run() -> Result<()> {
     };
     let edit = match &base {
         None => None,
+        Some(t) if command == "insert" => Some(t.insert(
+            args.number("--at")?.ok_or("--at is required")?,
+            read_json(args.required("--section-file")?)?,
+        )?),
+        Some(t) if command == "reprise" => Some(t.reprise(
+            args.number("--section")?.ok_or("--section is required")?,
+            args.number("--at")?.ok_or("--at is required")?,
+        )?),
         Some(t) if command == "extend" => Some(t.extend(args.time("--seconds")?)?),
         Some(t) => {
             let range = match args.number("--section")? {
@@ -163,8 +190,7 @@ fn run() -> Result<()> {
         None
     };
     let mut arrangement: Arrangement = match args.take("--arrangement-file") {
-        Some(f) => serde_json::from_slice(&fs::read(&f).map_err(|e| format!("{f}: {e}"))?)
-            .map_err(|e| format!("{f}: {e}"))?,
+        Some(f) => read_json(f)?,
         None => Arrangement::default(),
     };
     for (flag, field) in [
@@ -184,6 +210,11 @@ fn run() -> Result<()> {
         }
     }
     let settings = Creation {
+        vocal: args.take("--vocal"),
+        section_melody_abc: args
+            .take("--section-melody-file")
+            .map(|f| fs::read_to_string(&f).map_err(|e| format!("{f}: {e}")))
+            .transpose()?,
         arrangement: (arrangement != Arrangement::default()).then_some(arrangement),
         caption: args.take("--caption"),
         lyrics,

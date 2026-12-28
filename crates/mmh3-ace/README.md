@@ -186,7 +186,8 @@ version as the next base to chain operations.
 - `options` supports `caption`, `arrangement`, `lyrics`, `seed`, `music_seed`, `abc`, `bpm`,
   `keyscale`, `timesignature`, `takes` (1–16) and `nfe` (2–128). Send tempo
   and meter as strings. Replace takes no model options and runs independently
-  of the model queue. All edits accept `fade_ms` and `match_loudness`.
+  of the model queue. Splices and generated edits accept `fade_ms` and
+  `match_loudness`. Whole-section `arrange` preserves the original samples.
 - `GET /v1/compositions/{id}` returns `queued`, `running`, `completed`,
   `failed` or `cancelled`, an optional error and the completed takes.
   `POST /v1/compositions/{id}/cancel` requests cooperative cancellation.
@@ -255,6 +256,73 @@ After completion use the returned take ID as `base`, for example
 - Rust callers can use `studio::Arrangement`, `Section` and
   `Take::section_range`. Add `arrangement: None` to existing explicit
   `SongOptions` or `Creation` literals that do not use these controls.
+
+### Section editing and chorus reuse
+
+Start with a timed take. [sections.json](examples/sections.json) demonstrates
+two independent ABC scores and a second chorus with new words. Each command
+below creates a new WAV/session pair. The original stays available.
+
+```sh
+app=target/release/compose
+$app song --caption "Mandarin pop" --duration 12 --bpm 120 --timesignature 4 \
+  --keyscale "C major" --arrangement-file crates/mmh3-ace/examples/sections.json \
+  --out-dir draft
+base=draft/take-001.wav
+
+# Copy chorus 2 to the end, move that copy before 3, then remove the old 3.
+echo '[{"op":"copy","section":2,"at":4},{"op":"move","section":4,"at":3},{"op":"delete","section":4}]' > ops.json
+$app arrange --base "$base" --operations-file ops.json --out-dir exact
+
+# Add a new bridge before the second chorus.
+echo '{"name":"Bridge","seconds":4,"style":"solo piano"}' > bridge.json
+$app insert --base "$base" --at 3 --section-file bridge.json --out-dir bridged
+
+# Sing a new version of chorus 2 at the end of the original.
+$app reprise --base "$base" --section 2 --at 4 --lyrics "天色慢慢亮了" \
+  --vocal "duet" --style "piano and strings" --out-dir alternate-chorus
+
+# Replace only the second section's score and vocal direction.
+printf 'K:C\nE2 G A | B A G2 |]\n' > chorus.abc
+$app repaint --base "$base" --section 2 --section-melody-file chorus.abc \
+  --vocal "soft voice" --out-dir new-melody
+```
+
+Equivalent request bodies for `POST /v1/compositions` with a stored take ID
+in `base` follow. Send one JSON object per request.
+
+```jsonl
+{"action":"arrange","base":"A","operations":[{"op":"copy","section":2,"at":4},{"op":"move","section":4,"at":3},{"op":"delete","section":4}]}
+{"action":"insert","base":"A","at":3,"section":{"name":"Bridge","seconds":4,"style":"solo piano"}}
+{"action":"reprise","base":"A","section":2,"at":4,"options":{"lyrics":"天色慢慢亮了","vocal":"duet","arrangement":{"style":"piano and strings"}}}
+{"action":"repaint","base":"A","section":2,"options":{"section_melody_abc":"K:C\nE2 G A | B A G2 |]","vocal":"soft voice"}}
+```
+
+- Positions start at 1. For `insert`, `copy` and `reprise`, `at` is the
+  new slot and N+1 appends. A move uses the final position in 1..N.
+  Operations within `arrange` use the numbering after each preceding change.
+  Invalid batches produce no take. Keep 1–64 sections and 0.08–600 seconds.
+- `arrange` copies stereo samples, codes and section metadata exactly.
+  It needs no model and applies no fades. A hard cut can be audible.
+  The saved timeline and lyrics reflect the new order. The old LM plan
+  and splice loudness report are cleared.
+- `insert` generates the new section with the previous music codes as context.
+  `reprise` pre-fills its name, duration, melody, lyrics, style and vocal from
+  a scored source section. Use `options` to override the performance. Both
+  shift the original suffix intact, and apply gain and fades only inside
+  the new interval. Cancellation, seeds and multiple takes work as in repaint.
+- A section's `melody_abc` overrides the global score for its own LM prompt.
+  Use `melody_from` instead to reuse only the ABC of an earlier section
+  in a new song, or any original section on insertion. References are
+  expanded before saving, so copies survive moving or deleting their source.
+  A global score stays a song-wide fallback and is never split by bar count.
+  For an unscored source use `copy` for the original recording, or supply a
+  local score with `repaint` before requesting a new performance.
+- Rust entry points are `Take::arrange` with `StructureOp`, `Take::insert`
+  and `Take::reprise`. Pass the latter two edits to `Creation::compose`.
+  Existing JSON remains valid. For explicit Rust literals, add
+  `melody_abc: None` and `melody_from: None` to `Section`, and
+  `vocal: None` and `section_melody_abc: None` to `Creation` or use its default.
 
 ## Full songs and in-progress listening
 

@@ -131,6 +131,65 @@ fn studio_is_opt_in_and_accepts_only_valid_pairs_and_options() {
 }
 
 #[test]
+fn timed_structure_edits_skip_the_gpu_queue_and_reject_invalid_requests() {
+    let dir = Fixture::new();
+    dir.tone("a", 2000., 3);
+    let path = dir.0.join("a.wav.session.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    meta["arrangement"] = json!({"sections":[{"name":"A","seconds":0.4},{"name":"B","seconds":0.6,"melody_abc":"K:C\nGAB|"}]});
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let state = dir.state();
+    let _busy = state.session.lock().unwrap();
+    for body in [
+        json!({"action":"arrange","base":"a","operations":[]}),
+        json!({"action":"arrange","base":"a","operations":[{"op":"delete","section":1},{"op":"delete","section":1}]}),
+        json!({"action":"arrange","base":"a","operations":[{"op":"move","section":2,"at":3}]}),
+        json!({"action":"arrange","base":"a","operations":[{"op":"copy","section":0,"at":2}]}),
+        json!({"action":"insert","base":"a","at":4,"section":{"name":"X","seconds":1}}),
+        json!({"action":"insert","base":"a","at":1,"section":{"name":"X","seconds":0.1}}),
+        json!({"action":"insert","base":"a","at":1,"section":{"name":"X","seconds":600}}),
+        json!({"action":"reprise","base":"a","at":1,"section":1}),
+        json!({"action":"reprise","base":"a","at":2,"section":2,"options":{"arrangement":{"sections":[{"name":"X","seconds":1.6}]}}}),
+        json!({"action":"repaint","base":"a","section":2,"options":{"section_melody_abc":"K:C\nCD"}}),
+        json!({"action":"repaint","base":"a","start":0.4,"end":0.8,"options":{"vocal":"duet"}}),
+        json!({"action":"song","duration":1,"options":{"caption":"x","arrangement":{"sections":[{"name":"A","seconds":1,"melody_from":1}]}}}),
+    ] {
+        request(&state, JOBS, Some(body), 400);
+    }
+    for body in [
+        json!({"action":"insert","base":"a","at":3,"section":{"name":"C","seconds":1,"melody_from":2}}),
+        json!({"action":"reprise","base":"a","at":1,"section":2,"options":{"lyrics":"hello"}}),
+    ] {
+        let job = submit(&state, body);
+        request(&state, &format!("{job}/cancel"), Some(json!({})), 200);
+        assert_eq!(wait(&state, &job, "cancelled")["takes"], json!([]));
+    }
+    let job = submit(
+        &state,
+        json!({"action":"arrange","base":"a","operations":[
+            {"op":"copy","section":2,"at":1},{"op":"move","section":3,"at":2},{"op":"delete","section":3}
+        ]}),
+    );
+    let result = wait(&state, &job, "completed");
+    let saved = json_request(
+        &state,
+        result["takes"][0]["session"].as_str().unwrap(),
+        None,
+        200,
+    );
+    assert_eq!(saved["codes"].as_array().unwrap().len(), 30);
+    assert_eq!(saved["arrangement"]["sections"][0]["name"], "B");
+    assert_eq!(
+        saved["arrangement"]["sections"][0],
+        saved["arrangement"]["sections"][1]
+    );
+    assert_eq!(
+        json_request(&state, "/v1/takes/a.wav.session.json", None, 200),
+        meta
+    );
+}
+
+#[test]
 fn queue_cancel_and_replace_work_while_chat_holds_the_model() {
     let dir = Fixture::new();
     let state = dir.state();
@@ -268,6 +327,48 @@ fn arranged_song_and_section_edits() {
     assert!(restored == wav);
     assert_eq!(restored_meta["arrangement"], meta["arrangement"]);
     assert_eq!(restored_meta["lyrics"], meta["lyrics"]);
+
+    // Keep plan, left context, lyrics and seeds unchanged. Only the second
+    // section's ABC input changes, and must affect the sampled music codes.
+    let local = "X:1\nM:4/4\nL:1/4\nK:C\nE G A B | c2 A2 |]";
+    let (scored, variant, variant_wav) = run(json!({"action":"repaint","base":base,"section":2,
+        "options":{"music_seed":meta["music_seed"],"section_melody_abc":local}}));
+    assert_eq!(variant["abc"], score);
+    assert_eq!(variant["arrangement"]["sections"][1]["melody_abc"], local);
+    assert_eq!(variant["plan"], meta["plan"]);
+    let before = meta["codes"].as_array().unwrap();
+    let after = variant["codes"].as_array().unwrap();
+    assert_eq!(&before[..100], &after[..100]);
+    assert_ne!(&before[100..], &after[100..]);
+    let bar = 4 * 192000;
+    assert!(wav[44..44 + bar] == variant_wav[44..44 + bar]);
+
+    let (longer, reprise, audio) = run(json!({"action":"reprise","base":scored,"section":2,"at":2,
+        "options":{"lyrics":"月光照着归航","vocal":"duet","arrangement":{"style":"strings"}}}));
+    assert_eq!(audio.len(), 44 + 3 * bar);
+    assert!(audio[44..44 + bar] == variant_wav[44..44 + bar]);
+    assert!(audio[44 + 2 * bar..] == variant_wav[44 + bar..]);
+    let sections = &reprise["arrangement"]["sections"];
+    assert_eq!(sections[1]["melody_abc"], local);
+    assert_eq!(sections[1]["lyrics"], "月光照着归航");
+    assert_eq!(sections[1]["style"], "strings");
+    assert_eq!(sections[1]["vocal"], "duet");
+    assert_eq!(sections[2], variant["arrangement"]["sections"][1]);
+    let codes = reprise["codes"].as_array().unwrap();
+    assert_eq!(codes.len(), 300);
+    assert_eq!(&codes[..100], &after[..100]);
+    assert_eq!(&codes[200..], &after[100..]);
+    let (inserted, intro, expanded) = run(json!({"action":"insert","base":longer,"at":1,
+        "section":{"name":"Prelude","seconds":2,"style":"flute","melody_abc":"K:C\nE2 G2 |]"}}));
+    assert_eq!(intro["duration_seconds"], 14.);
+    assert!(expanded[44 + 2 * 192000..] == audio[44..]);
+    let (_, final_meta, final_pcm) = run(json!({"action":"arrange","base":inserted,
+        "operations":[{"op":"delete","section":1},{"op":"delete","section":2},
+        {"op":"copy","section":2,"at":1},{"op":"move","section":1,"at":3}]}));
+    assert_eq!(final_meta["duration_seconds"], 12.);
+    assert!(final_pcm[44..44 + 2 * bar] == variant_wav[44..]);
+    assert!(final_pcm[44 + 2 * bar..] == variant_wav[44 + bar..]);
+    assert_eq!(final_meta["arrangement"]["sections"][2], sections[2]);
 }
 
 #[test]

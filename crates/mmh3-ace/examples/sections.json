@@ -1,0 +1,28 @@
+{
+  "language": "zh",
+  "style": "acoustic pop",
+  "sections": [
+    {
+      "name": "Verse",
+      "seconds": 4,
+      "style": "fingerpicked guitar",
+      "vocal": "soft voice",
+      "lyrics": "雾从桥下升起",
+      "melody_abc": "X:1\nM:4/4\nL:1/4\nK:C\nE G D E | A G E2 |]"
+    },
+    {
+      "name": "Chorus",
+      "seconds": 4,
+      "vocal": "clear voice",
+      "lyrics": "我们追着风跑",
+      "melody_abc": "X:2\nM:4/4\nL:1/4\nK:C\nG E A G | D E C2 |]"
+    },
+    {
+      "name": "Chorus",
+      "seconds": 4,
+      "vocal": "duet",
+      "lyrics": "我们迎着光笑",
+      "melody_from": 2
+    }
+  ]
+}

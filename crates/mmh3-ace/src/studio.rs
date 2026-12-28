@@ -5,8 +5,10 @@ mod arrangement;
 pub use arrangement::{Arrangement, Section};
 mod loudness;
 mod song;
+mod structure;
 pub use loudness::Loudness;
 pub use song::{SongPreview, SongProgress};
+pub use structure::StructureOp;
 
 use crate::engine::{Condition, MAX_DURATION_SECONDS, MUSIC_TOKEN_RATE_HZ, SongOptions};
 use crate::pipeline::{Cancellation, Playback, Session};
@@ -187,6 +189,7 @@ impl Take {
             base: self,
             range,
             matching: true,
+            insertion: None,
         })
     }
 
@@ -199,6 +202,7 @@ impl Take {
             base: self,
             range: start..start + count,
             matching: true,
+            insertion: None,
         })
     }
 }
@@ -207,6 +211,7 @@ pub struct Edit<'a> {
     base: &'a Take,
     range: Range<usize>,
     matching: bool,
+    insertion: Option<(usize, Section)>,
 }
 
 impl Edit<'_> {
@@ -217,7 +222,16 @@ impl Edit<'_> {
     }
 
     pub fn seconds(&self) -> f64 {
-        self.range.end.max(self.base.codes().len()) as f64 / MUSIC_TOKEN_RATE_HZ
+        (self.range.end + self.base.codes().len() - self.suffix_start()) as f64
+            / MUSIC_TOKEN_RATE_HZ
+    }
+
+    fn suffix_start(&self) -> usize {
+        if self.insertion.is_some() {
+            self.range.start
+        } else {
+            self.range.end.min(self.base.codes().len())
+        }
     }
 
     pub fn code_count(&self) -> usize {
@@ -230,7 +244,7 @@ impl Edit<'_> {
         let original = self.base.codes();
         let mut out = self.left().to_vec();
         out.extend_from_slice(replacement);
-        out.extend_from_slice(&original[self.range.end.min(original.len())..]);
+        out.extend_from_slice(&original[self.suffix_start()..]);
         out
     }
 
@@ -240,17 +254,23 @@ impl Edit<'_> {
         let start = self.range.start * STRIDE;
         let end = self.range.end * STRIDE;
         pcm[..start].copy_from_slice(&original[..start]);
-        if end < original.len() {
-            pcm[end..].copy_from_slice(&original[end..]);
-        }
+        let suffix = self.suffix_start() * STRIDE;
+        pcm[end..].copy_from_slice(&original[suffix..]);
         let extending = start == original.len();
+        let inserting = self.insertion.is_some();
         let report = if self.matching {
-            let reference = if extending {
-                original
+            let reference = if inserting && start == 0 {
+                &original[..original.len().min(end).min(3 * 48000 * 2)]
+            } else if extending || inserting {
+                &original[..start]
             } else {
                 &original[start..end]
             };
-            Some(loudness::apply(reference, &mut pcm[start..end], extending)?)
+            Some(loudness::apply(
+                reference,
+                &mut pcm[start..end],
+                extending || inserting,
+            )?)
         } else {
             None
         };
@@ -266,7 +286,7 @@ impl Edit<'_> {
             for (ch, offset) in delta.iter().enumerate() {
                 if start > 0 {
                     let p = start + 2 * i + ch;
-                    pcm[p] = if extending && self.matching {
+                    pcm[p] = if (extending && self.matching) || inserting {
                         mix(original[start - 2 + ch], pcm[p])
                     } else if extending {
                         (pcm[p] as f64 + dry * offset).round() as i16
@@ -274,9 +294,10 @@ impl Edit<'_> {
                         mix(original[p], pcm[p])
                     };
                 }
-                if end < original.len() {
+                if suffix < original.len() {
                     let p = end - 2 * (i + 1) + ch;
-                    pcm[p] = mix(original[p], pcm[p]);
+                    let anchor = if inserting { suffix + ch } else { p };
+                    pcm[p] = mix(original[anchor], pcm[p]);
                 }
             }
         }
@@ -299,6 +320,11 @@ impl Edit<'_> {
         if cancel.cancelled() {
             return Err("generation cancelled".into());
         }
+        if self.insertion.is_some() {
+            return Err(
+                "use insert with Creation to generate a new section or arrange to copy".into(),
+            );
+        }
         let end = from
             .checked_add(self.code_count())
             .ok_or("donor range overflow")?;
@@ -319,6 +345,8 @@ impl Edit<'_> {
             if self.range.start == self.base.codes().len() {
                 a.sections.push(source.unwrap_or_else(|| Section {
                     name: "Continuation".into(),
+                    melody_abc: None,
+                    melody_from: None,
                     seconds: self.code_count() as f64 / MUSIC_TOKEN_RATE_HZ,
                     style: None,
                     vocal: None,
@@ -346,6 +374,8 @@ impl Edit<'_> {
 #[derive(Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Creation {
+    pub vocal: Option<String>,
+    pub section_melody_abc: Option<String>,
     pub arrangement: Option<Arrangement>,
     pub caption: Option<String>,
     pub lyrics: Option<String>,
@@ -377,8 +407,14 @@ impl Creation {
         let first_music_seed = self
             .music_seed
             .unwrap_or_else(|| prior.map_or(seed, Take::music_seed).wrapping_add(1));
-        let (arrangement, lyrics) =
-            Arrangement::resolve(self.arrangement, edit.as_ref(), self.lyrics, self.abc)?;
+        let (arrangement, lyrics) = Arrangement::resolve(
+            self.arrangement,
+            edit.as_ref(),
+            self.lyrics,
+            self.abc,
+            self.vocal,
+            self.section_melody_abc,
+        )?;
         let options = SongOptions {
             arrangement,
             caption,
