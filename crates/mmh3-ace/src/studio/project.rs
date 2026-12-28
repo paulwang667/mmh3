@@ -343,10 +343,15 @@ impl Project {
         }
     }
 
-    /// Return regular file paths after checking the immutable session checksum.
-    pub fn files(&self, id: Option<u64>) -> Result<(PathBuf, PathBuf)> {
+    fn checked_take(&self, id: Option<u64>) -> Result<(Take, PathBuf, PathBuf)> {
         let v = self.selected(id)?;
-        let VersionData::Take { session_crc32, .. } = &v.data else {
+        let VersionData::Take {
+            duration,
+            seed,
+            music_seed,
+            session_crc32,
+        } = &v.data
+        else {
             return Err("select a rendered version".into());
         };
         let path = self.path(v.id);
@@ -356,11 +361,25 @@ impl Project {
         if crc32fast::hash(&fs::read(&json).map_err(io)?) != *session_crc32 {
             return Err("project session checksum mismatch".into());
         }
-        Ok((path, json))
+        let take = Take::load(&path)?;
+        // The session checksum doesn't cover the summary stored in project.json.
+        if code_index(*duration).ok() != Some(take.codes().len())
+            || *seed != take.seed()
+            || *music_seed != take.music_seed()
+        {
+            return Err("project take metadata mismatch".into());
+        }
+        Ok((take, path, json))
+    }
+
+    /// Return the paths only after checking the version, session and PCM together.
+    pub fn files(&self, id: Option<u64>) -> Result<(PathBuf, PathBuf)> {
+        let (_, wav, session) = self.checked_take(id)?;
+        Ok((wav, session))
     }
 
     pub fn load(&self, id: Option<u64>) -> Result<Take> {
-        Take::load(&self.files(id)?.0)
+        Ok(self.checked_take(id)?.0)
     }
 
     fn verify(&self, id: u64) -> Result<()> {

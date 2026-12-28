@@ -401,7 +401,10 @@ fn parse_gen_request(body: &Value) -> Result<GenRequest, String> {
         Some(v) => v.as_bool().ok_or("prepare_only must be boolean")?,
     };
     if prepare_only && stream { return Err("prepare_only requires stream=false".into()); }
-    let request_id = body.get("request_id").and_then(Value::as_str).map(str::to_owned);
+    let request_id = body.get("request_id")
+        .map(|v| v.as_str().ok_or("invalid request_id"))
+        .transpose()?
+        .map(str::to_owned);
     if let Some(id) = &request_id
         && (id.is_empty() || id.len() > 128 || !id.bytes().all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'_'))) {
         return Err("invalid request_id".into());
@@ -837,6 +840,17 @@ mod tests {
         assert_eq!(playback("{}"), pipeline::Playback::Wav);
         assert_eq!(playback(r#"{"stream":true,"audio":{"format":"pcm16"}}"#), pipeline::Playback::Immediate);
         assert_eq!(playback(r#"{"stream":true,"audio":{"format":"pcm16","playback":"continuous"}}"#), pipeline::Playback::Continuous);
+    }
+
+    #[test]
+    fn supplied_request_ids_are_never_silently_replaced() {
+        let request = |s: &str| parse_gen_request(&mmh3_core::json::parse(s).unwrap());
+        for id in ["123", "{}", "false", "null"] {
+            let body = format!(r#"{{"request_id":{id},"stream":true}}"#);
+            assert!(matches!(request(&body), Err(e) if e == "invalid request_id"));
+        }
+        assert!(request("{}").unwrap().request_id.is_none());
+        assert_eq!(request(r#"{"request_id":"123"}"#).unwrap().request_id.as_deref(), Some("123"));
     }
 
     #[test]

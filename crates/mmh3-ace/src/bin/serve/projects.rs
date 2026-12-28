@@ -279,9 +279,14 @@ impl Studio {
         let version = number
             .parse::<u64>()
             .map_err(|_| invalid("invalid version".into()))?;
-        let (wav, meta) = p.files(Some(version)).map_err(error)?;
-        // Validate the stored PCM against the saved session before serving either half.
-        Take::load(&wav).map_err(|_| invalid("invalid project take".into()))?;
+        let (wav, meta) = p.files(Some(version)).map_err(|e| {
+            // Local decoding errors can contain filesystem paths.
+            if e == "unknown version" || e.starts_with("project storage:") {
+                error(e)
+            } else {
+                invalid("invalid project take".into())
+            }
+        })?;
         let (path, mime) = if session {
             (meta, "application/json")
         } else {

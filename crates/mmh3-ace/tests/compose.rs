@@ -468,6 +468,37 @@ fn project_rejects_stale_writes_missing_assets_and_corrupt_history() {
 }
 
 #[test]
+fn project_rejects_manifest_metadata_that_disagrees_with_the_take() {
+    use mmh3_ace::studio::Project;
+    let dir = Scratch::new();
+    let path = dir.0.join("project");
+    let manifest = path.join("project.json");
+    let archive = dir.0.join("song.ace-backup");
+    let mut p = Project::create(&path, "Song").unwrap();
+    p.save(&dir.fixture("a.wav", 1), "A").unwrap();
+    let original = fs::read(&manifest).unwrap();
+    for (key, value) in [
+        ("duration", serde_json::json!(0.12)),
+        ("seed", serde_json::json!(99)),
+        ("music_seed", serde_json::json!(100)),
+    ] {
+        let mut info: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        info["versions"][0][key] = value;
+        fs::write(&manifest, info.to_string()).unwrap();
+        let project = Project::open(&path).unwrap();
+        assert!(project.load(None).is_err());
+        assert!(project.files(None).is_err());
+        assert!(
+            matches!(project.backup(&archive), Err(e) if e == "project take metadata mismatch")
+        );
+        assert!(!archive.exists());
+    }
+    fs::write(&manifest, original).unwrap();
+    p.backup(&archive).unwrap();
+    Project::verify_backup(&archive).unwrap();
+}
+
+#[test]
 fn project_redo_stack_survives_reopen_and_new_edits_keep_prior_versions() {
     use mmh3_ace::studio::Project;
     let dir = Scratch::new();
