@@ -1,7 +1,9 @@
 //! Non-destructive ACE composition. See `compose --help`.
+#[path = "compose/project.rs"]
+mod project;
 use mmh3_ace::pipeline::{Cancellation, Session};
 use mmh3_ace::studio::{
-    Arrangement, Creation, Recovery, SongProgress, StructureOp, Take, code_index,
+    Arrangement, Creation, ProjectBatch, Recovery, SongProgress, StructureOp, Take, code_index,
 };
 use std::{
     collections::BTreeMap,
@@ -11,6 +13,15 @@ use std::{
 };
 
 const USAGE: &str = "\
+compose project create --project NEW_DIR --name NAME
+compose project show|undo|redo|checkout --project DIR [--version N]
+compose project save --project DIR --base TAKE.wav --label NAME
+compose project draft --project DIR --draft-file FILE.json --label NAME
+compose project rename --project DIR --name NAME [--version N]
+compose project export --project DIR [--version N] --out-dir NEW_DIR
+compose render --project DIR --out-dir NEW_DIR [--recoverable]
+Use --project DIR instead of --base on edits. Generation and edits accept
+--project DIR [--label NAME] [--revision N] to save completed candidates.
 compose generate --caption TEXT [--duration SECONDS] [--takes N] --out-dir NEW_DIR
 compose song --caption TEXT --duration SECONDS [--takes N] [--recoverable] --out-dir NEW_DIR
 compose resume --checkpoint TAKE.ace-resume [--models-root DIR] --out-dir NEW_DIR
@@ -89,16 +100,21 @@ impl Args {
     }
 }
 
-fn publish(directory: &Path, number: usize, take: Take) -> Result<()> {
+fn publish(
+    directory: &Path,
+    number: usize,
+    take: Take,
+    batch: &mut Option<ProjectBatch>,
+) -> Result<()> {
     let name = format!("take-{number:03}.wav");
     let path = directory.join(name);
     take.save(&path)?;
-    println!(
-        "{}",
+    project::record(
+        batch,
+        &path,
         serde_json::json!({"take":number,"wav":path,"seed":take.seed(),
-        "music_seed":take.music_seed(),"duration":take.seconds(),"loudness":take.loudness()})
-    );
-    Ok(())
+        "music_seed":take.music_seed(),"duration":take.seconds(),"loudness":take.loudness()}),
+    )
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(file: String) -> Result<T> {
@@ -127,8 +143,9 @@ fn run() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        "generate" | "song" | "extend" | "repaint" | "replace" | "arrange" | "insert"
-        | "reprise" | "resume" => {}
+        "project" => return project::run(iter),
+        "render" | "generate" | "song" | "extend" | "repaint" | "replace" | "arrange"
+        | "insert" | "reprise" | "resume" => {}
         _ => return Err(format!("unknown command {command}\n{USAGE}")),
     }
     let mut args = Args::parse(iter)?;
@@ -152,7 +169,34 @@ fn run() -> Result<()> {
         fs::create_dir(&out)
             .map_err(|e| format!("cannot create new directory {}: {e}", out.display()))
     };
-    let recoverable = command == "song" && args.take("--recoverable").is_some();
+    let project = args
+        .0
+        .contains_key("--project")
+        .then(|| project::open(&mut args))
+        .transpose()?;
+    let draft = if command == "render" {
+        Some(
+            project
+                .as_ref()
+                .ok_or("render requires --project")?
+                .draft(None)?
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let base = if matches!(command.as_str(), "generate" | "song" | "resume" | "render") {
+        None
+    } else if let Some(p) = &project {
+        Some(p.load(None)?)
+    } else {
+        Some(Take::load(Path::new(&args.required("--base")?))?)
+    };
+    let mut batch = project
+        .map(|p| p.batch(&command, args.take("--label").as_deref()))
+        .transpose()?;
+    let recoverable =
+        matches!(command.as_str(), "song" | "render") && args.take("--recoverable").is_some();
     if command == "resume" {
         let checkpoint = Recovery::open(Path::new(&args.required("--checkpoint")?))?;
         let root = PathBuf::from(
@@ -173,23 +217,18 @@ fn run() -> Result<()> {
             &path,
             |event| report(1, total, event),
         )?;
-        println!(
-            "{}",
-            serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored})
+        return project::record(
+            &mut batch,
+            &path,
+            serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored}),
         );
-        return Ok(());
     }
-    let base = if matches!(command.as_str(), "generate" | "song") {
-        None
-    } else {
-        Some(Take::load(Path::new(&args.required("--base")?))?)
-    };
     if command == "arrange" {
         let ops: Vec<StructureOp> = read_json(args.required("--operations-file")?)?;
         args.finish()?;
         let take = base.unwrap().arrange(&ops, &Cancellation::default())?;
         create()?;
-        return publish(&out, 1, take);
+        return publish(&out, 1, take, &mut batch);
     }
     let fade_frames = if base.is_some() {
         let ms: usize = args.number("--fade-ms")?.unwrap_or(20);
@@ -230,65 +269,69 @@ fn run() -> Result<()> {
         args.finish()?;
         let take = edit.unwrap().replace(&donor, from, fade_frames)?;
         create()?;
-        return publish(&out, 1, take);
+        return publish(&out, 1, take, &mut batch);
     }
 
-    let lyrics = match (args.take("--lyrics-file"), args.take("--lyrics")) {
-        (Some(_), Some(_)) => return Err("choose --lyrics or --lyrics-file".into()),
-        (Some(f), _) => Some(fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?),
-        (_, text) => text,
-    };
-    let duration = if base.is_none() {
-        args.number("--duration")?
+    let job = if let Some(draft) = draft {
+        draft.composition()?
     } else {
-        None
-    };
-    let mut arrangement: Arrangement = match args.take("--arrangement-file") {
-        Some(f) => read_json(f)?,
-        None => Arrangement::default(),
-    };
-    for (flag, field) in [
-        ("--language", &mut arrangement.language),
-        ("--style", &mut arrangement.style),
-        ("--melody-file", &mut arrangement.melody_abc),
-    ] {
-        if let Some(value) = args.take(flag) {
-            if field.is_some() {
-                return Err(format!("{flag} already supplied in arrangement"));
+        let lyrics = match (args.take("--lyrics-file"), args.take("--lyrics")) {
+            (Some(_), Some(_)) => return Err("choose --lyrics or --lyrics-file".into()),
+            (Some(f), _) => Some(fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?),
+            (_, text) => text,
+        };
+        let duration = if base.is_none() {
+            args.number("--duration")?
+        } else {
+            None
+        };
+        let mut arrangement: Arrangement = match args.take("--arrangement-file") {
+            Some(f) => read_json(f)?,
+            None => Arrangement::default(),
+        };
+        for (flag, field) in [
+            ("--language", &mut arrangement.language),
+            ("--style", &mut arrangement.style),
+            ("--melody-file", &mut arrangement.melody_abc),
+        ] {
+            if let Some(value) = args.take(flag) {
+                if field.is_some() {
+                    return Err(format!("{flag} already supplied in arrangement"));
+                }
+                *field = Some(if flag == "--melody-file" {
+                    fs::read_to_string(&value).map_err(|e| format!("{value}: {e}"))?
+                } else {
+                    value
+                });
             }
-            *field = Some(if flag == "--melody-file" {
-                fs::read_to_string(&value).map_err(|e| format!("{value}: {e}"))?
-            } else {
-                value
-            });
         }
-    }
-    let settings = Creation {
-        vocal: args.take("--vocal"),
-        section_melody_abc: args
-            .take("--section-melody-file")
-            .map(|f| fs::read_to_string(&f).map_err(|e| format!("{f}: {e}")))
-            .transpose()?,
-        arrangement: (arrangement != Arrangement::default()).then_some(arrangement),
-        caption: args.take("--caption"),
-        lyrics,
-        seed: args.number("--seed")?,
-        music_seed: args.number("--music-seed")?,
-        abc: args.take("--abc").is_some(),
-        bpm: args.take("--bpm"),
-        keyscale: args.take("--keyscale"),
-        timesignature: args.take("--timesignature"),
-        takes: args.number("--takes")?,
-        nfe: args.number("--nfe")?,
+        let settings = Creation {
+            vocal: args.take("--vocal"),
+            section_melody_abc: args
+                .take("--section-melody-file")
+                .map(|f| fs::read_to_string(&f).map_err(|e| format!("{f}: {e}")))
+                .transpose()?,
+            arrangement: (arrangement != Arrangement::default()).then_some(arrangement),
+            caption: args.take("--caption"),
+            lyrics,
+            seed: args.number("--seed")?,
+            music_seed: args.number("--music-seed")?,
+            abc: args.take("--abc").is_some(),
+            bpm: args.take("--bpm"),
+            keyscale: args.take("--keyscale"),
+            timesignature: args.take("--timesignature"),
+            takes: args.number("--takes")?,
+            nfe: args.number("--nfe")?,
+        };
+        settings.compose(edit, duration, fade_frames)?
     };
     let root = PathBuf::from(
         args.take("--models-root")
             .unwrap_or_else(|| "ace-music/models".into()),
     );
-    let job = settings.compose(edit, duration, fade_frames)?;
     args.finish()?;
     let mut session = Session::new(&root, job.takes > 1);
-    if command == "song" {
+    if matches!(command.as_str(), "song" | "render") {
         let codes = job.song_codes()?;
         create()?;
         let cancel = Cancellation::default();
@@ -304,10 +347,11 @@ fn run() -> Result<()> {
             } else {
                 job.write_song(&mut session, &cancel, index, &path, progress)?;
             }
-            println!(
-                "{}",
-                serde_json::json!({"take":number,"wav":path,"duration":codes as f64/25.,"seed":job.options.seed,"music_seed":job.first_music_seed+index as u64})
-            );
+            project::record(
+                &mut batch,
+                &path,
+                serde_json::json!({"take":number,"wav":path,"duration":codes as f64/25.,"seed":job.options.seed,"music_seed":job.first_music_seed+index as u64}),
+            )?;
         }
         return Ok(());
     }
@@ -333,7 +377,7 @@ fn run() -> Result<()> {
                 create()?;
             }
             index += 1;
-            publish(&out, index, take)
+            publish(&out, index, take, &mut batch)
         },
     )
 }

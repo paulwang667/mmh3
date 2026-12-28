@@ -67,6 +67,184 @@ fn same(a: &Take, b: &Take, range: std::ops::Range<usize>) {
 }
 
 #[test]
+fn project_cli_keeps_branches_after_moving_the_directory() {
+    let dir = Scratch::new();
+    let original = dir.fixture("a.wav", 1);
+    let donor = dir.fixture("b.wav", 21);
+    let run = |project: &str, action: &str, args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_compose"))
+            .current_dir(&dir.0)
+            .args(["project", action, "--project", project])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let created = run("work", "create", &["--name", "原稿"]);
+    assert_eq!(created["revision"], 0);
+    fs::write(
+        dir.0.join("draft.json"),
+        r#"{"duration":8,"options":{"caption":"warm folk","lyrics":"晚风","seed":81}}"#,
+    )
+    .unwrap();
+    run(
+        "work",
+        "draft",
+        &["--draft-file", "draft.json", "--label", "初稿"],
+    );
+    run("work", "save", &["--base", "a.wav", "--label", "A"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_compose"))
+        .current_dir(&dir.0)
+        .args([
+            "replace",
+            "--project",
+            "work",
+            "--donor",
+            "b.wav",
+            "--start",
+            "0",
+            "--end",
+            "0.32",
+            "--label",
+            "B",
+            "--out-dir",
+            "result",
+            "--no-match-loudness",
+            "--fade-ms",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["version"],
+        3
+    );
+    run("work", "undo", &[]);
+    fs::rename(dir.0.join("work"), dir.0.join("moved")).unwrap();
+    fs::remove_file(dir.0.join("a.wav")).unwrap();
+    fs::remove_dir_all(dir.0.join("result")).unwrap();
+    let info = run("moved", "show", &[]);
+    assert_eq!(info["head"], 2);
+    assert_eq!(info["redo"], serde_json::json!([3]));
+    assert_eq!(info["versions"][0]["draft"]["options"]["lyrics"], "晚风");
+    run("moved", "export", &["--out-dir", "previous"]);
+    same(
+        &original,
+        &Take::load(&dir.0.join("previous/take-001.wav")).unwrap(),
+        0..8,
+    );
+    assert_eq!(run("moved", "redo", &[])["head"], 3);
+    run("moved", "export", &["--out-dir", "redo"]);
+    same(
+        &donor,
+        &Take::load(&dir.0.join("redo/take-001.wav")).unwrap(),
+        0..8,
+    );
+    run("moved", "undo", &[]);
+    let branch = run("moved", "save", &["--base", "b.wav", "--label", "C"]);
+    assert_eq!(branch["head"], 4);
+    assert_eq!(branch["versions"][3]["parent"], 2);
+    assert_eq!(branch["versions"][2]["parent"], 2);
+    assert_eq!(branch["redo"], serde_json::json!([]));
+    run("moved", "undo", &[]);
+    assert_eq!(run("moved", "redo", &["--version", "3"])["head"], 3);
+    assert_eq!(
+        run("moved", "rename", &["--version", "4", "--name", "备选"])["versions"][3]["label"],
+        "备选"
+    );
+    assert_eq!(
+        run("moved", "rename", &["--name", "新名称"])["name"],
+        "新名称"
+    );
+    assert_eq!(run("moved", "checkout", &["--version", "1"])["head"], 1);
+}
+
+#[test]
+fn project_rejects_stale_writes_missing_assets_and_corrupt_history() {
+    use mmh3_ace::studio::Project;
+    let dir = Scratch::new();
+    let take = dir.fixture("a.wav", 1);
+    let path = dir.0.join("project");
+    let mut p = Project::create(&path, "One").unwrap();
+    assert!(Project::create(&path, "Two").is_err());
+    assert!(p.undo().is_err());
+    assert!(p.save(&take, " ").is_err());
+    assert_eq!(p.info().revision, 0);
+    let mut stale = Project::open(&path)
+        .unwrap()
+        .batch("song", Some("pending"))
+        .unwrap();
+    assert_eq!(p.save(&take, "base").unwrap(), 1);
+    assert!(
+        stale
+            .record(&take)
+            .unwrap_err()
+            .contains("revision conflict")
+    );
+    assert!(!path.join("v2.wav").exists());
+    fs::write(path.join("v2.wav"), b"left behind").unwrap();
+    assert_eq!(p.save(&take, "edit").unwrap(), 3);
+    assert_eq!(fs::read(path.join("v2.wav")).unwrap(), b"left behind");
+    p.undo().unwrap();
+    let manifest = path.join("project.json");
+    let old = fs::read(&manifest).unwrap();
+    let (wav, json) = p.files(Some(3)).unwrap();
+    let session = fs::read(&json).unwrap();
+    fs::write(&json, b"{}").unwrap();
+    assert!(p.redo(None).is_err());
+    fs::write(&json, &session).unwrap();
+    let mut data = fs::read(&wav).unwrap();
+    data[45] ^= 1;
+    fs::write(&wav, &data).unwrap();
+    assert!(p.checkout(3).is_err());
+    fs::remove_file(&wav).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("a.wav"), &wav).unwrap();
+    assert!(p.load(Some(3)).is_err());
+    assert_eq!(fs::read(&manifest).unwrap(), old);
+    assert_eq!(p.info().head, Some(1));
+    let mut invalid: serde_json::Value = serde_json::from_slice(&old).unwrap();
+    invalid["versions"][0]["parent"] = serde_json::json!(3);
+    fs::write(&manifest, invalid.to_string()).unwrap();
+    assert!(Project::open(&path).is_err());
+}
+
+#[test]
+fn project_redo_stack_survives_reopen_and_new_edits_keep_prior_versions() {
+    use mmh3_ace::studio::Project;
+    let dir = Scratch::new();
+    let take = dir.fixture("a.wav", 1);
+    let path = dir.0.join("project");
+    let mut p = Project::create(&path, "Demo").unwrap();
+    p.save(&take, "first").unwrap();
+    let mut batch = p.batch("generate", None).unwrap();
+    batch.record(&take).unwrap();
+    batch.record(&take).unwrap();
+    let mut p = Project::open(&path).unwrap();
+    assert_eq!(p.info().head, Some(2));
+    p.undo().unwrap();
+    p.undo().unwrap();
+    let mut p = Project::open(&path).unwrap();
+    assert_eq!(p.info().head, None);
+    assert_eq!(p.info().redo, vec![2, 1]);
+    p.redo(None).unwrap();
+    p.redo(Some(3)).unwrap();
+    assert_eq!(p.info().head, Some(3));
+    assert!(p.info().redo.is_empty());
+    p.checkout(2).unwrap();
+    assert_eq!(p.info().version(3).unwrap().parent, Some(1));
+}
+
+#[test]
 fn section_edits_inherit_the_timeline_and_save_a_readable_session() {
     use mmh3_ace::studio::Creation;
     let dir = Scratch::new();

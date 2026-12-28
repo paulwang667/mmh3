@@ -1,0 +1,16 @@
+{
+  "duration": 8,
+  "options": {
+    "caption": "Instrumental chamber folk, warm acoustic guitar and piano",
+    "seed": 83,
+    "bpm": "120",
+    "keyscale": "C major",
+    "timesignature": "4",
+    "arrangement": {
+      "sections": [
+        {"name": "Intro", "seconds": 4, "style": "fingerpicked guitar", "melody_abc": "M:4/4\nL:1/4\nK:C\nE G D E | A G E2 |]"},
+        {"name": "Theme", "seconds": 4, "style": "piano with soft strings", "melody_abc": "M:4/4\nL:1/4\nK:C\nG E A G | D E C2 |]"}
+      ]
+    }
+  }
+}

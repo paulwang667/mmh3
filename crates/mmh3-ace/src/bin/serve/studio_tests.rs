@@ -82,6 +82,116 @@ fn wait(state: &Arc<State>, path: &str, expected: &str) -> Value {
     }
 }
 
+fn new_project(state: &Arc<State>) -> String {
+    let created = json_request(state, "/v1/projects", Some(json!({"name":"春潮"})), 200);
+    assert!(created["head"].is_null());
+    format!("/v1/projects/{}", created["id"].as_str().unwrap())
+}
+
+#[test]
+fn project_history_survives_restart_and_branches_without_models() {
+    let dir = Fixture::new();
+    let state = dir.state();
+    dir.tone("a", 2000., 3);
+    dir.tone("b", 3000., 7);
+    request(&http_state(false), "/v1/projects", None, 404);
+    request(&state, "/v1/projects/../versions/1.wav", None, 400);
+    let url = new_project(&state);
+    request(&state, &url, Some(json!({"action":"undo"})), 409);
+    request(
+        &state,
+        &url,
+        Some(json!({"action":"save","take":"a","label":"v1","revision":0})),
+        200,
+    );
+    request(
+        &state,
+        &url,
+        Some(
+            json!({"action":"draft","label":"oversized","draft":{"duration":4,"options":{"caption":"x","takes":17}}}),
+        ),
+        400,
+    );
+    let bytes = request(&state, "/v1/takes/a.wav", None, 200);
+    std::fs::remove_file(dir.0.join("a.wav")).unwrap();
+    std::fs::remove_file(dir.0.join("a.wav.session.json")).unwrap();
+    let state = dir.state();
+    let _busy = state.session.lock().unwrap();
+    let list = json_request(&state, "/v1/projects", None, 200);
+    assert_eq!(list["projects"][0]["version_count"], 1);
+    let jobs = format!("{url}/compositions");
+    let replace = json!({"action":"replace","start":0,"end":1,"donor":"b","fade_ms":0,"match_loudness":false,"label":"test","revision":1});
+    let queued = json_request(&state, &jobs, Some(replace.clone()), 202);
+    let job = wait(
+        &state,
+        &format!("{JOBS}/{}", queued["id"].as_str().unwrap()),
+        "completed",
+    );
+    assert_eq!(job["takes"][0]["version"], 2);
+    request(&state, &jobs, Some(replace), 409);
+    request(
+        &state,
+        &jobs,
+        Some(json!({"action":"extend","base":"b","seconds":1})),
+        400,
+    );
+    let undo = json_request(&state, &url, Some(json!({"action":"undo"})), 200);
+    assert_eq!(undo["head"], 1);
+    assert!(
+        request(
+            &state,
+            undo["versions"][0]["wav"].as_str().unwrap(),
+            None,
+            200
+        ) == bytes
+    );
+    let redo = json_request(&state, &url, Some(json!({"action":"redo"})), 200);
+    assert_eq!(redo["head"], 2);
+    let saved = json_request(
+        &state,
+        redo["versions"][1]["session"].as_str().unwrap(),
+        None,
+        200,
+    );
+    assert_eq!(saved["codes"], json!(vec![7; 25]));
+    request(&state, &url, Some(json!({"action":"undo"})), 200);
+    let fork = json_request(
+        &state,
+        &url,
+        Some(
+            json!({"action":"draft","label":"idea","draft":{"duration":2,"options":{"caption":"piano"}}}),
+        ),
+        200,
+    );
+    assert_eq!(fork["versions"][2]["parent"], 1);
+    assert_eq!(fork["versions"][1]["parent"], 1);
+    assert_eq!(fork["redo"], json!([]));
+    request(
+        &state,
+        &url,
+        Some(json!({"action":"redo","version":2})),
+        400,
+    );
+    request(
+        &state,
+        &url,
+        Some(json!({"action":"checkout","version":2})),
+        200,
+    );
+    let cancelled = json_request(
+        &state,
+        &jobs,
+        Some(json!({"action":"extend","seconds":1})),
+        202,
+    );
+    let path = format!("{JOBS}/{}", cancelled["id"].as_str().unwrap());
+    request(&state, &format!("{path}/cancel"), Some(json!({})), 200);
+    wait(&state, &path, "cancelled");
+    let current = json_request(&state, &url, None, 200);
+    assert_eq!(current["head"], 2);
+    assert_eq!(current["versions"].as_array().unwrap().len(), 3);
+}
+
 #[test]
 fn studio_is_opt_in_and_accepts_only_valid_pairs_and_options() {
     let dir = Fixture::new();
@@ -329,6 +439,96 @@ fn resident_state(dir: &Fixture) -> Arc<State> {
         root,
         active: Mutex::new(HashMap::new()),
     })
+}
+
+#[test]
+#[ignore = "requires local ACE weights and Metal"]
+fn project_render_reopen_and_edit() {
+    let dir = Fixture::new();
+    let state = resident_state(&dir);
+    let url = new_project(&state);
+    let run = |state: &Arc<State>, body| {
+        let j = json_request(state, &format!("{url}/compositions"), Some(body), 202);
+        let path = format!("{JOBS}/{}", j["id"].as_str().unwrap());
+        let start = std::time::Instant::now();
+        loop {
+            let result = json_request(state, &path, None, 200);
+            if result["status"] == "completed" {
+                return result;
+            }
+            assert!(
+                matches!(result["status"].as_str(), Some("queued" | "running"))
+                    && start.elapsed() < Duration::from_secs(900),
+                "{result}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let draft = json!({"duration":4,"options":{"caption":"Piano and acoustic guitar","takes":2,
+        "seed":47,"bpm":"120","keyscale":"C major","timesignature":"4",
+        "arrangement":{"sections":[{"name":"Intro","seconds":2,"melody_abc":"K:C\nEGAC|"},
+        {"name":"Theme","seconds":2,"melody_from":1}]}}});
+    request(
+        &state,
+        &url,
+        Some(json!({"action":"draft","label":"主题","draft":draft})),
+        200,
+    );
+    let takes = run(
+        &state,
+        json!({"action":"render","revision":1,"label":"候选"}),
+    );
+    assert_eq!(takes["takes"][0]["version"], 2);
+    assert_eq!(takes["takes"][1]["version"], 3);
+    let original = request(
+        &state,
+        takes["takes"][0]["wav"].as_str().unwrap(),
+        None,
+        200,
+    );
+    drop(state);
+    let state = resident_state(&dir);
+    let info = json_request(&state, &url, None, 200);
+    assert_eq!(info["head"], 2);
+    assert_eq!(info["versions"][1]["parent"], 1);
+    assert_eq!(info["versions"][2]["parent"], 1);
+    assert_eq!(
+        info["versions"][0]["draft"]["options"]["arrangement"]["sections"][1]["melody_from"],
+        1
+    );
+    let edited = run(
+        &state,
+        json!({"action":"repaint","section":2,"seconds":3,"label":"变奏","options":{"arrangement":{"style":"strings"}}}),
+    );
+    assert_eq!(edited["takes"][0]["version"], 4);
+    let wav = request(
+        &state,
+        edited["takes"][0]["wav"].as_str().unwrap(),
+        None,
+        200,
+    );
+    assert_eq!(wav.len(), 44 + 5 * 192000);
+    assert!(wav[44..2 * 192000 + 44] == original[44..2 * 192000 + 44]);
+    let undo = json_request(&state, &url, Some(json!({"action":"undo"})), 200);
+    assert_eq!(undo["head"], 2);
+    assert!(
+        request(
+            &state,
+            undo["versions"][1]["wav"].as_str().unwrap(),
+            None,
+            200
+        ) == original
+    );
+    let redo = json_request(&state, &url, Some(json!({"action":"redo"})), 200);
+    assert_eq!(redo["head"], 4);
+    assert!(
+        request(
+            &state,
+            redo["versions"][3]["wav"].as_str().unwrap(),
+            None,
+            200
+        ) == wav
+    );
 }
 
 #[test]

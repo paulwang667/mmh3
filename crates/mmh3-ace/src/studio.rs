@@ -4,6 +4,8 @@
 mod arrangement;
 pub use arrangement::{Arrangement, Section};
 mod loudness;
+mod project;
+pub use project::{Project, ProjectBatch, ProjectDraft, ProjectInfo, Version, VersionData};
 mod recovery;
 pub use recovery::Recovery;
 mod song;
@@ -408,7 +410,7 @@ impl Edit<'_> {
 }
 
 /// Sampling settings shared by the command line and the HTTP service.
-#[derive(Default, Clone, Deserialize)]
+#[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Creation {
     pub vocal: Option<String>,

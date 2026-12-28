@@ -201,6 +201,113 @@ version as the next base to chain operations.
   1 MiB returns 413 and a full queue returns 429. The existing chat
   completion and preview endpoints work with or without a studio.
 
+## Projects, version history and undo
+
+A project is a local directory. It holds a `project.json` manifest, a
+`.lock` file and an independent WAV/session pair for every rendered version.
+Move the whole directory, including the lock file, while no writer is active.
+The original take and model files are unnecessary for opening the project,
+listening, exporting or navigating history. Keep projects private since
+they contain prompts, lyrics and audio. Rendering requires the model files.
+
+### Command line
+
+The following example starts from an [eight-second draft](examples/project-draft.json).
+Run from the repository root using a fresh directory for every output.
+
+```sh
+app=target/release/compose
+p=River.ace-project
+$app project create --project "$p" --name "River"
+$app project draft --project "$p" --draft-file crates/mmh3-ace/examples/project-draft.json --label "Sketch"
+$app render --project "$p" --label "First take" --out-dir original
+
+echo '[{"op":"copy","section":2,"at":3}]' > repeat.json
+$app arrange --project "$p" --label "Repeat theme" --operations-file repeat.json --out-dir repeated
+$app project undo --project "$p"
+
+echo '[{"op":"move","section":2,"at":1}]' > move.json
+$app arrange --project "$p" --label "Theme first" --operations-file move.json --out-dir moved
+$app project undo --project "$p"
+$app project redo --project "$p" --version 3
+$app project show --project "$p"
+$app project export --project "$p" --out-dir exported
+```
+
+Versions 3 and 4 both descend from version 2. Use `project checkout
+--project "$p" --version 4` to switch directly. To import an existing
+take use `project save --project "$p" --base old.wav --label "Import"`.
+To rename the project use `project rename --project "$p" --name "New name"`.
+Include `--version N` to rename a version. Export accepts an optional
+`--version N` and leaves the current selection unchanged.
+
+- Drafts store an exact song's `duration` and `options` including seed,
+  lyrics, arrangement and sampling preferences. Save a new draft for each
+  change. Use `render` on a draft. Use edit commands on a rendered version.
+- For generated takes and edits add `--project DIR` and optionally
+  `--label TEXT`. Omit `--base` for project edits. The selected take is the
+  source. Each completed candidate is also saved in the usual output
+  directory. All candidates from the batch share one parent and the first
+  candidate becomes current. A cancelled job retains completed candidates.
+- `head` is the selected version number or null. `parent` gives each
+  version's predecessor. Undo moves to the parent, including the empty
+  state before the first save. Redo follows the last undo, or accepts
+  a specific direct child. Saving after undo creates a branch and clears
+  the redo stack. All prior versions remain available through checkout.
+  Switching versions and renaming persist immediately.
+- The optional `--revision N` checks the project revision, which also
+  advances on navigation and rename. The writer checks again under a
+  file lock before replacing the manifest. A stale job keeps its completed
+  standalone take and reports a conflict. Reload and save that take onto
+  the desired branch. There is no automatic merge.
+
+### Local studio HTTP API
+
+Start `serve --studio-dir DIR`. Projects reside in `DIR/ID.ace-project`.
+A CLI project placed there is discoverable when ID uses the studio's
+take ID character set. The server only accepts IDs, never client paths.
+
+```sh
+url=http://127.0.0.1:8000
+id=$(curl -fsS "$url/v1/projects" --json '{"name":"River"}' | jq -er .id)
+project="$url/v1/projects/$id"
+jq '{action:"draft",label:"Sketch",draft:.,revision:0}' crates/mmh3-ace/examples/project-draft.json |
+  curl -fsS "$project" --json @-
+job=$(curl -fsS "$project/compositions" --json '{"action":"render","revision":1}' | jq -er .id)
+curl -fsS "$url/v1/compositions/$job"
+# After completion
+curl -fsS "$project"
+curl -fsS "$project" --json '{"action":"undo"}'
+curl -fsS "$project" --json '{"action":"redo"}'
+```
+
+| Endpoint | Behavior |
+| --- | --- |
+| GET /v1/projects | List stored projects, current versions and revisions |
+| POST /v1/projects | Create an empty project with `name` |
+| GET /v1/projects/{id} | Read the manifest, including draft contents and version-specific WAV/session URLs |
+| POST /v1/projects/{id} | Save or navigate versions using one action per request |
+| POST /v1/projects/{id}/compositions | Run a normal composition or render the selected draft, then save each completed version |
+
+Example actions for the project endpoint follow. Supply `revision` to
+reject stale requests with HTTP 409. The composition endpoint accepts
+the same guard and optional `label`. Omit `base` when editing. Poll and
+cancel through the existing job endpoints. Each published take has its
+own `version` once the project save succeeds.
+
+```jsonl
+{"action":"save","take":"A","label":"Imported"}
+{"action":"rename","name":"New title"}
+{"action":"rename","version":2,"name":"Verse revision"}
+{"action":"checkout","version":2}
+{"action":"undo"}
+{"action":"redo","version":3}
+```
+
+Rust callers can use `studio::Project::create` and `Project::open`,
+`save_draft`, `draft`, `save`, `load`, `undo`, `redo` and `checkout`.
+Use `Project::batch` and `ProjectBatch::record` for sibling candidates.
+
 ## Melody, lyrics and timed sections
 
 The [example arrangement](examples/arrangement.json) has a four-second piano

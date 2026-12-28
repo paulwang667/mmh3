@@ -7,6 +7,7 @@
 //!   (`modalities: ["text","audio"]`, `audio.format: "wav"`); supports
 //!   `stream: true` SSE with `delta.audio.data` base64 chunks.
 //! - `POST /v1/chat/completions/{id}/cancel` — cancel one queued or running request
+//! - `GET/POST /v1/projects` — saved projects and version history with --studio-dir DIR
 //! - `POST /v1/compositions` — asynchronous studio jobs with --studio-dir DIR
 //! - `GET  /health`               — liveness probe
 //!
@@ -654,7 +655,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
             expect_continue = true;
         }
     }
-    if content_length > 1 << 20 && head.split_whitespace().nth(1).is_some_and(|p|p.starts_with("/v1/compositions")) {
+    if content_length > 1 << 20 && head.split_whitespace().nth(1).is_some_and(|p|p.starts_with("/v1/compositions") || p.starts_with("/v1/projects")) {
         let (_, body) = error_json("composition request exceeds 1 MiB", 413);
         write_http(stream, 413, "application/json", body.as_bytes());
         return None;

@@ -1,11 +1,13 @@
 //! Local take store and asynchronous composition jobs. Only the model
 //! stages use the same exclusive session as chat completions.
+#[path = "projects.rs"]
+mod projects;
 use super::{State, make_id, write_http};
 use mmh3_ace::{
     pipeline::Cancellation,
     studio::{
-        Composition, Creation, Edit, Loudness, Recovery, Section, SongPreview, SongProgress,
-        StructureOp, Take, code_index,
+        Composition, Creation, Edit, Loudness, Project, ProjectBatch, Recovery, Section,
+        SongPreview, SongProgress, StructureOp, Take, code_index,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -145,7 +147,11 @@ struct Work {
 }
 
 impl Work {
-    fn prepare(studio: &Studio, req: Request) -> Result<Self> {
+    fn prepare(studio: &Studio, req: Request, project: Option<&Project>) -> Result<Self> {
+        let load_base = |id: &str| match project {
+            Some(p) => p.load(None).map_err(invalid),
+            None => studio.load(id),
+        };
         let pos = |time| code_index(time).map_err(invalid);
         let mut work = Self {
             resume: None,
@@ -162,7 +168,7 @@ impl Work {
         };
         let (base, selection, fade, matching) = match req {
             Request::Arrange { base, operations } => {
-                let take = studio.load(&base)?;
+                let take = load_base(&base)?;
                 take.validate_structure(&operations).map_err(invalid)?;
                 work.structure = Some((take, operations));
                 return Ok(work);
@@ -273,7 +279,7 @@ impl Work {
                 (base, selection, fade_ms, match_loudness)
             }
         };
-        work.source = Some((studio.load(&base)?, selection));
+        work.source = Some((load_base(&base)?, selection));
         work.fade = fade
             .unwrap_or(20)
             .checked_mul(48)
@@ -325,14 +331,28 @@ impl Work {
         Ok(job)
     }
 
-    fn run(&mut self, state: &State, job: &Shared) -> std::result::Result<(), String> {
+    fn run(
+        &mut self,
+        state: &State,
+        job: &Shared,
+        mut batch: Option<ProjectBatch>,
+    ) -> std::result::Result<(), String> {
+        let store = state.studio.as_ref().unwrap();
+        // Retain the standalone take even on a stale project revision.
+        let mut record = |id: &str| -> std::result::Result<(), String> {
+            if let Some(batch) = &mut batch {
+                let take = store.load(id).map_err(|e| e.1)?;
+                let version = batch.record(&take)?;
+                job.lock().unwrap().takes.last_mut().unwrap()["version"] = json!(version);
+            }
+            Ok(())
+        };
         let cancel = job.lock().unwrap().cancel.clone();
-        let publish = |take: Take| {
+        let mut publish = |take: Take| {
             if cancel.cancelled() {
                 return Err("cancelled".to_owned());
             }
             let id = make_id("take");
-            let store = state.studio.as_ref().unwrap();
             let _writing = store.writing.lock().unwrap();
             if cancel.cancelled() {
                 return Err("cancelled".to_owned());
@@ -346,7 +366,8 @@ impl Work {
                 take.music_seed(),
                 take.loudness(),
             );
-            Ok(())
+            drop(_writing);
+            record(&id)
         };
         if let Some((base, operations)) = &self.structure {
             job.lock().unwrap().status = Status::Running;
@@ -362,7 +383,6 @@ impl Work {
         }
         let mut session = state.acquire(&cancel)?;
         job.lock().unwrap().status = Status::Running;
-        let store = state.studio.as_ref().unwrap();
         let progress = |event| {
             if let Some(p) = &mut job.lock().unwrap().progress {
                 p.record(event);
@@ -382,7 +402,8 @@ impl Work {
             let mut j = job.lock().unwrap();
             j.checkpoint = None;
             j.published(&id, duration, seed, music_seed, None);
-            return Ok(());
+            drop(j);
+            return record(&id);
         }
         let composition = self.composition().map_err(|e| e.1)?;
         let Some(codes) = self.song_codes else {
@@ -423,6 +444,7 @@ impl Work {
                 composition.first_music_seed + index as u64,
                 None,
             );
+            record(&id)?;
         }
         Ok(())
     }
@@ -597,6 +619,15 @@ impl Studio {
 
     fn submit(&self, state: &Arc<State>, body: &[u8]) -> Result<Value> {
         let request = serde_json::from_slice(body).map_err(|e| invalid(e.to_string()))?;
+        self.enqueue(state, request, None)
+    }
+
+    fn enqueue(
+        &self,
+        state: &Arc<State>,
+        request: Request,
+        project: Option<(Project, String, Option<String>)>,
+    ) -> Result<Value> {
         // Serialize input loading without blocking polling or cancellation.
         let _preparing = self.preparing.lock().unwrap();
         if self
@@ -610,7 +641,11 @@ impl Studio {
         {
             return Err((429, "studio queue full".into()));
         }
-        let mut work = Work::prepare(self, request)?;
+        let mut work = Work::prepare(self, request, project.as_ref().map(|p| &p.0))?;
+        let batch = project
+            .map(|(p, op, name)| p.batch(&op, name.as_deref()))
+            .transpose()
+            .map_err(invalid)?;
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.len() >= 128
             && let Some(i) = jobs.iter().position(|j| !j.lock().unwrap().active())
@@ -638,7 +673,7 @@ impl Studio {
         let state = state.clone();
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work.run(&state, &shared)
+                work.run(&state, &shared, batch)
             }));
             // Drop a queued resume lease before publishing a terminal status.
             work.resume.take();
@@ -702,7 +737,34 @@ impl Studio {
         path: &str,
         body: &[u8],
     ) -> bool {
-        let (status, result) = if method == "POST" && path == "/v1/compositions" {
+        let (status, result) = if let Some(route) = path
+            .strip_prefix("/v1/projects/")
+            .or_else(|| (path == "/v1/projects").then_some(""))
+        {
+            if method == "GET"
+                && let Some((id, name)) = route.split_once("/versions/")
+            {
+                match self.project_file(id, name).and_then(|(file, mime)| {
+                    let len = file.metadata().map_err(internal)?.len();
+                    Ok((file, mime, len))
+                }) {
+                    Ok((mut file, mime, len)) => {
+                        if file_header(stream, mime, len).is_ok() {
+                            let _ = io::copy(&mut file, stream);
+                        }
+                        return true;
+                    }
+                    Err(e) => (e.0, Err(e)),
+                }
+            } else {
+                let status = if method == "POST" && route.ends_with("/compositions") {
+                    202
+                } else {
+                    200
+                };
+                (status, self.projects(state, method, route, body))
+            }
+        } else if method == "POST" && path == "/v1/compositions" {
             (202, self.submit(state, body))
         } else if method == "GET" && path == "/v1/recoveries" {
             (200, self.recoveries())
