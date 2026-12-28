@@ -4,12 +4,13 @@ use super::audio::{DiffusionJournal, Journal, Replayed, Stage};
 use super::*;
 use crate::engine::PreparedPlan;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 const LIMIT: u64 = 64 * 1024 * 1024;
+const BACKUP_MAGIC: &[u8] = b"ACE-B1\n";
 const MAGIC: &[u8] = b"ACE-R1\n";
 const BATCH_MAGIC: &[u8] = b"ACE-R2\n";
 
@@ -99,6 +100,8 @@ impl Origin {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    mirrored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +191,8 @@ pub struct Recovery {
     path: PathBuf,
     file: RefCell<Option<fs::File>>,
     state: RefCell<State>,
+    from_backup: Cell<bool>,
+    backup_guard: RefCell<Option<fs::File>>,
     total: usize,
     replayed: Replayed,
 }
@@ -220,6 +225,7 @@ impl Recovery {
             return Err("invalid take index".into());
         }
         let state = State {
+            mirrored: false,
             origin,
             audio_nonce: None,
             options,
@@ -232,6 +238,8 @@ impl Recovery {
         let checkpoint = Self {
             path: path.to_owned(),
             file: RefCell::new(None),
+            from_backup: Cell::new(false),
+            backup_guard: RefCell::new(None),
             state: RefCell::new(state),
             replayed: Replayed::default(),
             total,
@@ -240,39 +248,128 @@ impl Recovery {
         Ok(checkpoint)
     }
 
-    pub fn open(path: &Path) -> Result<Self> {
-        use std::io::Read;
-        if !path.symlink_metadata().map_err(io)?.is_file() {
-            return Err("expected a regular recovery file".into());
+    /// A backup has a separate format and is bound to the original file name.
+    /// Moving a whole project is safe. Opening the backup as another job is not.
+    fn backup(path: &Path) -> PathBuf {
+        path.with_added_extension("bak")
+    }
+
+    pub fn exists(path: &Path) -> bool {
+        match path.symlink_metadata() {
+            Ok(m) => m.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::backup(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file()),
+            Err(_) => false,
         }
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(io)?;
-        file.try_lock().map_err(|_| "recovery already in use")?;
+    }
+
+    /// Return each possible checkpoint once, including backup-only entries.
+    /// Callers must still acquire the lease and validate the project origin.
+    pub fn checkpoint_ids(dir: &Path) -> std::io::Result<std::collections::BTreeSet<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| {
+                n.strip_suffix(".ace-resume")
+                    .or_else(|| n.strip_suffix(".ace-resume.bak"))
+            }) {
+                ids.insert(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn from_backup(&self) -> bool {
+        self.from_backup.get()
+    }
+
+    fn checksum(path: &Path, json: &[u8], backup: bool) -> u32 {
+        let mut hash = crc32fast::Hasher::new();
+        if backup {
+            hash.update(path.file_name().unwrap().as_encoded_bytes());
+            hash.update(&[0]);
+        }
+        hash.update(json);
+        hash.finalize()
+    }
+
+    fn decode(path: &Path, file: &fs::File, backup: bool) -> Result<(State, usize)> {
+        use std::io::Read;
         let mut bytes = Vec::new();
-        (&mut file)
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > LIMIT
-            || !(bytes.starts_with(MAGIC) || bytes.starts_with(BATCH_MAGIC))
-            || bytes.len() < MAGIC.len() + 4
-        {
+        file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(io)?;
+        if bytes.len() as u64 > LIMIT || bytes.len() < MAGIC.len() + 4 {
             return Err("invalid recovery file".into());
         }
-        let (crc, json) = bytes[MAGIC.len()..].split_at(4);
-        if crc != crc32fast::hash(json).to_le_bytes() {
+        let (magic, rest) = bytes.split_at(MAGIC.len());
+        let (crc, json) = rest.split_at(4);
+        if crc != Self::checksum(path, json, backup).to_le_bytes() {
             return Err("damaged recovery file".into());
         }
         let state: State =
             serde_json::from_slice(json).map_err(|e| format!("invalid recovery: {e}"))?;
+        if (backup && (magic != BACKUP_MAGIC || !state.mirrored))
+            || (!backup && magic != MAGIC && magic != BATCH_MAGIC)
+        {
+            return Err("invalid recovery file".into());
+        }
         let total = state.validate()?;
+        Ok((state, total))
+    }
+
+    // Only a missing primary may transfer its lease to the backup. A locked,
+    // inaccessible or non-regular primary must never be bypassed.
+    fn lease_path(path: &Path) -> Result<PathBuf> {
+        match path.symlink_metadata() {
+            Ok(m) if m.is_file() => Ok(path.to_owned()),
+            Ok(_) => Err("expected a regular recovery file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let backup = Self::backup(path);
+                if !backup.symlink_metadata().map_err(io)?.is_file() {
+                    return Err("expected a regular backup".into());
+                }
+                Ok(backup)
+            }
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let lease = Self::lease_path(path)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease)
+            .map_err(io)?;
+        file.try_lock().map_err(|_| "recovery already in use")?;
+        let mut from_backup = lease != path;
+        let mut backup_guard = None;
+        if !from_backup
+            && Self::backup(path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        {
+            let copy = fs::File::open(Self::backup(path)).map_err(io)?;
+            copy.try_lock().map_err(|_| "recovery already in use")?;
+            backup_guard = Some(copy);
+        }
+        let (state, total) = match Self::decode(path, &file, from_backup) {
+            Ok(data) => data,
+            Err(primary) if !from_backup => {
+                let Some(copy) = &backup_guard else {
+                    return Err(primary);
+                };
+                from_backup = true;
+                Self::decode(path, copy, true).map_err(|e| format!("{primary}, backup: {e}"))?
+            }
+            Err(e) => return Err(e),
+        };
         let checkpoint = Self {
             path: path.to_owned(),
             file: RefCell::new(Some(file)),
             state: RefCell::new(state),
+            from_backup: Cell::new(from_backup),
+            backup_guard: RefCell::new(backup_guard),
             replayed: Replayed::default(),
             total,
         };
@@ -281,7 +378,9 @@ impl Recovery {
     }
 
     fn check_owner(&self) -> Result<()> {
-        let current = self.path.symlink_metadata().map_err(io)?;
+        let current = Self::lease_path(&self.path)?
+            .symlink_metadata()
+            .map_err(io)?;
         let held = self.file.borrow();
         let expected = held
             .as_ref()
@@ -295,11 +394,41 @@ impl Recovery {
     }
 
     fn commit(&self, create: bool) -> Result<()> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let backup = Self::backup(&self.path);
+        let replacing = match backup.symlink_metadata() {
+            Ok(m) if !create && self.state.borrow().mirrored && m.is_file() && m.nlink() == 1 => {
+                true
+            }
+            Ok(_) => return Err("unexpected recovery backup".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io(e)),
+        };
+        if !create {
+            self.check_owner()?;
+        }
+        self.state.borrow_mut().mirrored = true;
         let json = serde_json::to_vec(&*self.state.borrow()).map_err(|e| e.to_string())?;
         if (json.len() + MAGIC.len() + 4) as u64 > LIMIT {
             return Err("recovery data too large".into());
         }
+        // The primary is authoritative. Keep its new inode locked across both
+        // replacements, including promotion from a backup-only lease.
+        let missing = create || Self::lease_path(&self.path)? != self.path;
+        let primary = self.write_snapshot(&self.path, &json, missing, false)?;
+        *self.file.borrow_mut() = Some(primary);
+        let copy = self.write_snapshot(&backup, &json, !replacing, true)?;
+        *self.backup_guard.borrow_mut() = Some(copy);
+        Ok(())
+    }
+
+    fn write_snapshot(
+        &self,
+        path: &Path,
+        json: &[u8],
+        create: bool,
+        backup: bool,
+    ) -> Result<fs::File> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let tmp = self.path.with_file_name(format!(
             ".ace-{}-{}-{}.tmp",
             std::process::id(),
@@ -315,26 +444,29 @@ impl Recovery {
             .mode(0o600)
             .open(&tmp)
             .map_err(io)?;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<fs::File> {
             file.try_lock().map_err(|e| e.to_string())?;
-            let magic = if self.state.borrow().origin.is_some() {
+            let magic = if backup {
+                BACKUP_MAGIC
+            } else if self.state.borrow().origin.is_some() {
                 BATCH_MAGIC
             } else {
                 MAGIC
             };
             file.write_all(magic)
-                .and_then(|_| file.write_all(&crc32fast::hash(&json).to_le_bytes()))
-                .and_then(|_| file.write_all(&json))
+                .and_then(|_| {
+                    file.write_all(&Self::checksum(&self.path, json, backup).to_le_bytes())
+                })
+                .and_then(|_| file.write_all(json))
                 .and_then(|_| file.sync_all())
                 .map_err(io)?;
             if create {
-                fs::hard_link(&tmp, &self.path).map_err(io)?;
+                fs::hard_link(&tmp, path).map_err(io)?;
             } else {
                 self.check_owner()?;
-                fs::rename(&tmp, &self.path).map_err(io)?;
+                fs::rename(&tmp, path).map_err(io)?;
             }
-            *self.file.borrow_mut() = Some(file);
-            Ok(())
+            Ok(file)
         })();
         let _ = fs::remove_file(tmp);
         result
@@ -363,7 +495,11 @@ impl Recovery {
         self.check_owner()?;
         let nonce = self.state.borrow().audio_nonce;
         let nonce = match nonce {
-            Some(n) => n,
+            Some(n) => {
+                // Heal either copy before starting the workers, even on fully saved edits.
+                self.commit(false)?;
+                n
+            }
             None => {
                 let n = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -448,6 +584,7 @@ impl Recovery {
         s.codes.clear();
         drop(s);
         if persist {
+            self.from_backup.set(false);
             if let Some(nonce) = self.state.borrow().audio_nonce {
                 self.check_owner()?;
                 audio::remove(&self.path, nonce)?;
@@ -501,7 +638,18 @@ impl Recovery {
         if let Some(nonce) = self.state.borrow().audio_nonce {
             audio::remove(&self.path, nonce)?;
         }
-        fs::remove_file(&self.path).map_err(io)
+        let missing = Self::lease_path(&self.path)? != self.path;
+        if self.state.borrow().mirrored {
+            match fs::remove_file(Self::backup(&self.path)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        if !missing {
+            fs::remove_file(&self.path).map_err(io)?;
+        }
+        Ok(())
     }
 
     /// Consume the lease and write a fresh output pair. A cancelled or

@@ -222,6 +222,7 @@ impl Journal {
     }
 
     pub fn restore(&mut self, end: usize, input: u32) -> Result<Option<Vec<f32>>> {
+        let previous = self.end;
         let Some(bytes) = self.read(Some((end, input)))? else {
             return Ok(None);
         };
@@ -229,7 +230,9 @@ impl Journal {
             Stage::Predict => {
                 self.replayed.fetch_add(1, Ordering::Relaxed);
             }
-            _ => self.replayed.store(end, Ordering::Relaxed),
+            _ => {
+                self.replayed.fetch_add(end - previous, Ordering::Relaxed);
+            }
         }
         Ok(Some(
             bytes
@@ -290,9 +293,19 @@ impl Journal {
             header.extend(v.to_le_bytes());
         }
         header.extend(crc32fast::hash(&header).to_le_bytes());
-        // A torn, damaged or mismatched suffix cannot enter the new timeline.
-        self.file.set_len(self.offset).map_err(io)?;
-        self.file.write_all_at(&header, self.offset).map_err(io)?;
+        // A damaged payload can be repaired in place when the complete header,
+        // including the recomputed payload CRC, matches. Later records still
+        // have to pass their own input and content checks.
+        let mut old = [0; HEADER];
+        let same = match self.file.read_exact_at(&mut old, self.offset) {
+            Ok(()) => old == header.as_slice(),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+            Err(e) => return Err(io(e)),
+        };
+        if !same {
+            self.file.set_len(self.offset).map_err(io)?;
+            self.file.write_all_at(&header, self.offset).map_err(io)?;
+        }
         self.file
             .write_all_at(&bytes, self.offset + HEADER as u64)
             .map_err(io)?;
@@ -361,6 +374,37 @@ mod tests {
         }
         remove(&owner, 17).unwrap();
         assert_eq!(progress(), 0);
+    }
+
+    #[test]
+    fn a_bad_middle_record_can_be_repaired_without_losing_valid_following_chunks() {
+        let owner = scratch("middle");
+        let path = Stage::Pcm.path(&owner, 12);
+        let count = Arc::new(AtomicUsize::new(0));
+        let open = || Journal::open(&path, Stage::Pcm, 9, count.clone()).unwrap();
+        let mut log = open();
+        for i in 1..=4 {
+            log.save(i * 2, i as u32, &[i as f32; 4]).unwrap();
+        }
+        let damage = (HEADER + 16 + HEADER) as u64;
+        log.file.write_all_at(&[0xff], damage).unwrap();
+        assert_eq!(Journal::progress(&path, Stage::Pcm, 9).unwrap(), 2);
+        log = open();
+        assert!(log.restore(2, 1).unwrap().is_some());
+        assert!(log.restore(4, 2).unwrap().is_none());
+        log.save(4, 2, &[2.; 4]).unwrap();
+        assert!(log.restore(6, 3).unwrap().is_some());
+        assert!(log.restore(8, 4).unwrap().is_some());
+        // Include only frames read from disk, even when there is a gap.
+        assert_eq!(count.load(Ordering::Relaxed), 6);
+        assert_eq!(Journal::progress(&path, Stage::Pcm, 9).unwrap(), 8);
+        log.file.write_all_at(&[0xff], damage).unwrap();
+        log = open();
+        assert!(log.restore(2, 1).unwrap().is_some());
+        assert!(log.restore(4, 2).unwrap().is_none());
+        log.save(4, 2, &[0.; 4]).unwrap();
+        assert!(log.restore(6, 3).unwrap().is_none());
+        remove(&owner, 12).unwrap();
     }
 
     #[test]

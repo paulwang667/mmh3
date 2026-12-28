@@ -172,6 +172,7 @@ pub(super) fn run_pending(
             |event| report(number, codes, event),
             report_edit,
         )?;
+        let from_backup = checkpoint.from_backup();
         let render = checkpoint.restored_audio();
         let (version, next) = batch
             .record_candidate(&take, checkpoint)
@@ -181,7 +182,7 @@ pub(super) fn run_pending(
             serde_json::json!({"take":number,"total_takes":total,"version":version,
             "wav":path,"duration":take.seconds(),"seed":take.seed(),"music_seed":take.music_seed(),
             "loudness":take.loudness(),"restored_codes":restored,
-                "restored_dit_evaluations":render.dit_evaluations,
+                "from_backup":from_backup,"restored_dit_evaluations":render.dit_evaluations,
                 "restored_latent_frames":render.latent_frames,"restored_audio_frames":render.audio_frames})
         );
         match next {

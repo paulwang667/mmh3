@@ -437,6 +437,7 @@ impl Work {
                         let item = j.takes.last_mut().unwrap();
                         item["take"] = json!(number);
                         item["restored_codes"] = json!(restored);
+                        item["from_backup"] = json!(checkpoint.from_backup());
                         let render = checkpoint.restored_audio();
                         item["restored_dit_evaluations"] = json!(render.dit_evaluations);
                         item["restored_latent_frames"] = json!(render.latent_frames);
@@ -460,12 +461,14 @@ impl Work {
             let duration = checkpoint.target_codes() as f64 / 25.;
             let path = store.dir.join(format!("{id}.wav"));
             let restored = checkpoint.saved_codes();
+            let from_backup = checkpoint.from_backup();
             let render = checkpoint.run_report(&mut session, &cancel, &path, progress)?;
             {
                 let mut j = job.lock().unwrap();
                 j.published(&id, duration, seed, music_seed, None);
                 let item = j.takes.last_mut().unwrap();
                 item["restored_codes"] = json!(restored);
+                item["from_backup"] = json!(from_backup);
                 item["restored_dit_evaluations"] = json!(render.dit_evaluations);
                 item["restored_latent_frames"] = json!(render.latent_frames);
                 item["restored_audio_frames"] = json!(render.audio_frames);
@@ -630,7 +633,7 @@ impl Studio {
     fn recovery(&self, id: &str) -> Result<Recovery> {
         Self::valid_id(id)?;
         let path = self.dir.join(format!("{id}.ace-resume"));
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if !Recovery::exists(&path) {
             return Err((404, "unknown recovery".into()));
         }
         Recovery::open(&path).map_err(|e| {
@@ -643,13 +646,10 @@ impl Studio {
     }
     fn recoveries(&self) -> Result<Value> {
         let mut items = Vec::new();
-        for entry in fs::read_dir(&self.dir).map_err(internal)? {
-            let name = entry.map_err(internal)?.file_name();
-            if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".ace-resume"))
-                && let Ok(r) = self.recovery(id)
-            {
+        for id in Recovery::checkpoint_ids(&self.dir).map_err(internal)? {
+            if let Ok(r) = self.recovery(&id) {
                 let render = r.saved_audio().map_err(invalid)?;
-                items.push(json!({"checkpoint":id,"music_codes":r.saved_codes(),"target_codes":r.target_codes(),
+                items.push(json!({"checkpoint":id,"from_backup":r.from_backup(),"music_codes":r.saved_codes(),"target_codes":r.target_codes(),
                     "dit_evaluations":render.dit_evaluations,"latent_frames":render.latent_frames,"audio_frames":render.audio_frames}));
             }
         }

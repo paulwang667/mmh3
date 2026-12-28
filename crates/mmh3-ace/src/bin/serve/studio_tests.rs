@@ -205,9 +205,13 @@ fn project_checkpoint_lease_is_private_and_survives_queued_cancellation() {
         json!([])
     );
     drop(pending);
+    let file = dir.0.join(format!("{id}.ace-project/{key}.ace-resume"));
+    std::fs::write(&file, b"torn").unwrap();
     let state = dir.state();
     let info = json_request(&state, &url, None, 200);
     assert_eq!(info["recoveries"][0]["checkpoint"], key);
+    assert_eq!(info["recoveries"][0]["from_backup"], true);
+    assert_eq!(std::fs::read(&file).unwrap(), b"torn");
     request(
         &state,
         &format!("{}/compositions", new_project(&state)),
@@ -586,6 +590,12 @@ fn queued_resume_is_exclusive_and_can_be_discarded_after_restart() {
     drop(Recovery::create(&song, 0, &file).unwrap());
     let list = "/v1/recoveries";
     let discard = "/v1/recoveries/saved/discard";
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        json_request(&state, list, None, 200)["recoveries"][0]["from_backup"],
+        true
+    );
+    assert!(!file.exists());
     let resume = json!({"action":"resume","checkpoint":"saved"});
     assert_eq!(
         json_request(&state, list, None, 200)["recoveries"][0]["target_codes"],
@@ -611,6 +621,7 @@ fn queued_resume_is_exclusive_and_can_be_discarded_after_restart() {
     request(&restarted, discard, Some(json!({})), 200);
     request(&restarted, JOBS, Some(resume), 404);
     assert!(!file.exists());
+    assert!(!file.with_added_extension("bak").exists());
 }
 
 #[test]

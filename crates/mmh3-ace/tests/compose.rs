@@ -261,7 +261,14 @@ fn batch_reconciles_a_stale_cursor_without_changing_the_manifest() {
     drop(lease);
     let manifest = path.join("project.json");
     // Simulate repeated crashes after publishing the version but before advancing the cursor.
+    // The backup is also stale. Only the manifest knows which candidates were published.
     for n in 1..=3 {
+        if n == 2 {
+            fs::write(&file, b"damaged").unwrap();
+        }
+        if n == 3 {
+            fs::remove_file(&file).unwrap();
+        }
         let mut p = Project::open(&path).unwrap();
         let r = p.recovery(&id).unwrap();
         assert_eq!(r.candidate(), n);
@@ -273,7 +280,12 @@ fn batch_reconciles_a_stale_cursor_without_changing_the_manifest() {
             p.recoveries().unwrap()[0].completed_versions,
             (2..=n as u64).collect::<Vec<_>>()
         );
-        assert_eq!(fs::read(&file).unwrap(), before);
+        match n {
+            1 => assert_eq!(fs::read(&file).unwrap(), before),
+            2 => assert_eq!(fs::read(&file).unwrap(), b"damaged"),
+            _ => assert!(!file.exists()),
+        }
+        assert_eq!(p.recoveries().unwrap()[0].from_backup, n > 1);
         if n > 1 {
             p.checkout(1).unwrap();
         }
@@ -661,7 +673,7 @@ fn resume_repaint_batch_preserves_siblings_and_exact_audio() {
     let dir = Scratch::new();
     let path = dir.0.join("work");
     let mut p = Project::create(&path, "Batch").unwrap();
-    p.save(&dir.fixture_len("base.wav", 11, 100), "Base")
+    p.save(&dir.fixture_len("base.wav", 11, 200), "Base")
         .unwrap();
     let root = std::env::var_os("MMH3_ACE_MODELS")
         .map(PathBuf::from)
@@ -715,6 +727,29 @@ fn resume_repaint_batch_preserves_siblings_and_exact_audio() {
     assert!((25..75).contains(&r.music_codes));
     assert_eq!(p.info().head, Some(2));
     assert_eq!(r.completed_versions, vec![2]);
+    let file = path.join(format!("{}.ace-resume", r.checkpoint));
+    fs::write(&file, b"truncated").unwrap();
+    assert!(p.recovery(&r.checkpoint).unwrap().from_backup());
+    let mut child = command("resume", "second")
+        .args(["--project", "work", "--checkpoint", &r.checkpoint])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        if line.unwrap().contains("take 3 audio frames ") {
+            child.kill().unwrap();
+            break;
+        }
+    }
+    assert!(!child.wait().unwrap().success());
+    fs::remove_file(&file).unwrap();
+    let pending = Project::open(&path).unwrap().recoveries().unwrap();
+    assert_eq!(pending.len(), 1);
+    let last = &pending[0];
+    assert_eq!(last.checkpoint, r.checkpoint);
+    assert_eq!((last.candidate, last.music_seed), (3, 67));
+    assert!(last.from_backup && last.audio_frames > 0);
+    assert_eq!(last.completed_versions, vec![2, 3]);
     assert!(
         command("resume", "restored")
             .args(["--project", "work", "--checkpoint", &r.checkpoint])
@@ -723,6 +758,8 @@ fn resume_repaint_batch_preserves_siblings_and_exact_audio() {
             .success()
     );
     assert!(!dir.0.join("restored/take-001.wav").exists());
+    assert!(!dir.0.join("restored/take-002.wav").exists());
+    assert!(!file.with_added_extension("bak").exists());
     let p = Project::open(&path).unwrap();
     assert!(p.recoveries().unwrap().is_empty());
     assert_eq!(p.info().head, Some(2));

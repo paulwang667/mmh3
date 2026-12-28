@@ -159,6 +159,7 @@ pub struct ProjectRecovery {
     pub candidate: usize,
     pub total_takes: usize,
     pub completed_versions: Vec<u64>,
+    pub from_backup: bool,
     pub dit_evaluations: usize,
     pub latent_frames: usize,
     pub audio_frames: usize,
@@ -572,7 +573,7 @@ impl Project {
 
     pub fn recovery(&self, id: &str) -> Result<Recovery> {
         let path = self.checkpoint_path(id)?;
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if !Recovery::exists(&path) {
             if self
                 .info
                 .versions
@@ -627,11 +628,8 @@ impl Project {
     /// Only offer complete, idle checkpoints. Active leases stay with their writers.
     pub fn recoveries(&self) -> Result<Vec<ProjectRecovery>> {
         let mut items = Vec::new();
-        for entry in fs::read_dir(&self.dir).map_err(io)? {
-            let name = entry.map_err(io)?.file_name();
-            if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".ace-resume"))
-                && let Ok(r) = self.recovery(id)
-            {
+        for id in Recovery::checkpoint_ids(&self.dir).map_err(io)? {
+            if let Ok(r) = self.recovery(&id) {
                 let origin = r.origin().unwrap();
                 let completed_versions = self
                     .info
@@ -644,6 +642,7 @@ impl Project {
                     .collect();
                 let render = r.saved_audio()?;
                 items.push(ProjectRecovery {
+                    from_backup: r.from_backup(),
                     dit_evaluations: render.dit_evaluations,
                     latent_frames: render.latent_frames,
                     audio_frames: render.audio_frames,

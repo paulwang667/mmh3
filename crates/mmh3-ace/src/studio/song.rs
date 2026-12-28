@@ -314,8 +314,93 @@ mod tests {
         assert!(Recovery::open(&link).is_err());
         let mut bytes = fs::read(&path).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
-        fs::write(&path, bytes).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let backup = path.with_added_extension("bak");
+        let recovered = Recovery::open(&path).unwrap();
+        assert!(recovered.from_backup());
+        assert_eq!(recovered.music_seed(), 44);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
         assert!(Recovery::open(&path).is_err());
+        drop(recovered);
+        fs::write(&backup, b"broken").unwrap();
+        assert!(Recovery::open(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&backup).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn long_song_keeps_codes_through_repeated_missing_and_damaged_snapshots() {
+        let dir = Scratch::new();
+        let path = dir.0.join("long.ace-resume");
+        let backup = path.with_added_extension("bak");
+        let song = Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        }
+        .compose(None, Some(600.), 0)
+        .unwrap();
+        let mut r = Recovery::create(&song, 0, &path).unwrap();
+        let plan = serde_json::from_value(serde_json::json!({
+            "music_prefix_text":"test", "music_limit":15000, "plan":"instrumental",
+            "condition":{"caption":"test","lyrics":"","duration_seconds":600.0}
+        }))
+        .unwrap();
+        r.planned(&plan).unwrap();
+        // Exercise non-round window boundaries and a final partial window.
+        let mut saved = vec![];
+        for (i, end) in [256, 768, 1280, 4500, 7500, 14592, 15000]
+            .into_iter()
+            .enumerate()
+        {
+            for n in saved.len() + 1..=end {
+                saved.push(n as u64);
+                r.record(n, n as u64).unwrap();
+            }
+            r.flush_music().unwrap();
+            drop(r);
+            match i % 3 {
+                0 => fs::remove_file(&path).unwrap(),
+                1 => fs::write(&path, b"bad").unwrap(),
+                _ => fs::write(&backup, b"bad").unwrap(),
+            }
+            assert_eq!(Recovery::checkpoint_ids(&dir.0).unwrap().len(), 1);
+            r = Recovery::open(&path).unwrap();
+            assert_eq!(r.from_backup(), i % 3 != 2);
+            assert_eq!(r.saved().1, saved);
+            assert!(Recovery::open(&path).is_err());
+            r.flush_music().unwrap();
+            drop(r);
+            r = Recovery::open(&path).unwrap();
+            assert!(!r.from_backup());
+        }
+        r.discard().unwrap();
+        assert_eq!(dir.files(), 0);
+    }
+
+    #[test]
+    fn backups_are_bound_to_the_job_and_cannot_bypass_a_lease() {
+        let dir = Scratch::new();
+        let path = dir.0.join("first.ace-resume");
+        let backup = path.with_added_extension("bak");
+        let other = dir.0.join("other.ace-resume");
+        let song = Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        }
+        .compose(None, Some(8.), 0)
+        .unwrap();
+        let r = Recovery::create(&song, 0, &path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(Recovery::open(&path).is_err());
+        drop(r);
+        fs::copy(&backup, other.with_added_extension("bak")).unwrap();
+        assert!(Recovery::open(&other).is_err());
+        assert!(Recovery::open(&backup).is_err());
+        assert!(Recovery::create(&song, 0, &path).is_err());
+        let r = Recovery::open(&path).unwrap();
+        assert!(r.from_backup());
+        r.discard().unwrap();
+        assert!(!backup.exists());
     }
 
     #[test]

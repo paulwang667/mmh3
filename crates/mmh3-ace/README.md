@@ -361,14 +361,38 @@ music code, every 25 codes, at a fixed selection's end and on cancellation.
 The edit counter counts only the newly generated interval. For `generate`
 the target is a cap, and the model can finish earlier. The writer also
 commits the music prefix before handing each window to the renderer.
-Keep the original project assets available. The version and session checks protect against substituting
-a different base. Copy-only `arrange` and `replace` save finished versions
+Keep the original project assets available. The version and session checks
+protect against substituting a different base. Copy-only `arrange` and `replace` save finished versions
 without model checkpoints.
+
+#### Repeated interruption and damaged checkpoints
+
+Each save writes the primary `.ace-resume` snapshot first, then an
+independently checksummed `.ace-resume.bak` copy. Both contain private
+prompts, options, planning data and the confirmed music prefix. Keep them
+together under their original names. You can move the entire directory.
+
+- Use the same checkpoint ID after each restart. For a standalone song,
+  give `resume` the original primary path even if only the backup remains.
+  The CLI and HTTP recovery lists and resumed takes set `from_backup` when
+  the primary was missing, truncated or invalid and the backup was used.
+- Listing is read-only. Starting the renderer refreshes both snapshots.
+  A crash between the two writes can leave the backup one save behind.
+  The project manifest still determines which candidates have already
+  been published. The original candidate number, seed and parent are
+  preserved when resuming the remaining batch.
+- A running job keeps its exclusive lease. An invalid backup alone does
+  not prevent reading a healthy primary. If neither snapshot validates,
+  explicit resume fails and leaves the files untouched. Restore a known
+  good copy of the project to recover that job. Render data alone cannot
+  reconstruct the original request.
+- Older primary-only snapshots remain readable. New saves add a backup.
+  Completion or discard removes both copies and their render files.
 
 #### Audio render recovery
 
-Project jobs and recoverable standalone songs save three private files
-next to the checkpoint. Keep the `.ace-resume` file and its matching
+Project jobs and recoverable standalone songs save three private render files
+next to the snapshots. Keep the `.ace-resume` file and its matching
 `.ace-resume.<id>.*` files together. The CLI and HTTP recovery lists show
 the following counts for the current candidate.
 
@@ -387,6 +411,13 @@ decoder chunk runs again. Each stage checks its inputs and record checksums
 before reuse. A missing file, torn write or damaged tail triggers computation
 from the last usable record in that stage. Older checkpoints with no render
 records can still resume from their music codes.
+
+The list reports the contiguous verified prefix of each file. If a middle
+payload is damaged but its header, input and recomputed checksum match,
+the renderer repairs that record in place. It then checks each later record
+for reuse. The reuse count can exceed the initial prefix and excludes the
+recomputed chunk. A mismatched header or changed output invalidates the
+remaining records in that file.
 
 Allow about 22 MiB per minute of decoded audio for stereo float samples,
 plus latent frames and the current window's predictions. Finished or discarded
@@ -752,6 +783,7 @@ curl -fsS "$url/v1/compositions" --json '{"action":"resume","checkpoint":"TAKE_I
 cargo test --release -p mmh3-ace --bin serve recover_across_restarts_and_keep_creating -- --ignored --test-threads=1
 cargo test --release -p mmh3-ace --test compose resume_after_process_exit_matches_uninterrupted_song -- --ignored --test-threads=1
 cargo test --release -p mmh3-ace --test compose during_render -- --ignored --test-threads=1
+cargo test --release -p mmh3-ace --test compose resume_repaint_batch -- --ignored --test-threads=1
 ```
 
 ## Resident generation and early listening

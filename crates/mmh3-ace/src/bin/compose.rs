@@ -254,6 +254,7 @@ fn run() -> Result<()> {
         let seed = checkpoint.seed();
         let music_seed = checkpoint.music_seed();
         eprintln!("resuming {restored}/{total} music codes");
+        let from_backup = checkpoint.from_backup();
         let render = checkpoint.run_report(
             &mut Session::new(&root, false),
             &Cancellation::default(),
@@ -264,7 +265,7 @@ fn run() -> Result<()> {
             &mut batch,
             &path,
             serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored,
-                "restored_dit_evaluations":render.dit_evaluations,
+                "from_backup":from_backup,"restored_dit_evaluations":render.dit_evaluations,
                 "restored_latent_frames":render.latent_frames,"restored_audio_frames":render.audio_frames}),
         );
     }
