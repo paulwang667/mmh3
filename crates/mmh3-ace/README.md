@@ -324,6 +324,38 @@ in `base` follow. Send one JSON object per request.
   `melody_abc: None` and `melody_from: None` to `Section`, and
   `vocal: None` and `section_melody_abc: None` to `Creation` or use its default.
 
+### Changing the length of a passage
+
+Use `--seconds` on `repaint` for the **new** duration of the selected
+passage. The end position still refers to the original take. The following
+edit turns a 180-second take into a 182-second take.
+
+```sh
+target/release/compose repaint --base piano-song/take-001.wav \
+  --start 91 --end 93 --seconds 4 --caption "Gentle cello over felt piano" \
+  --out-dir longer
+```
+
+The corresponding HTTP request is
+
+```json
+{"action":"repaint","base":"A","start":91,"end":93,"seconds":4,"options":{"caption":"Gentle cello over felt piano"}}
+```
+
+- For a timed song select a single complete section, e.g. `"section":2`
+  in place of the two timestamps. The edit updates the duration and shifts
+  every following section. Its ABC score and lyrics carry over unless
+  changed. Use `--section-melody-file` if a different phrase fits better.
+- Both boundaries use the 40 ms grid. Fades and loudness changes stay
+  inside the new selection. The prefix and suffix retain their original
+  PCM and music codes. The final duration must be 0.08–600 seconds.
+- During generated edits the HTTP job's `progress.music_codes` and
+  `target_codes` describe just the new material. `audio_frames` and
+  `target_audio_frames` count stereo frames of the entire rendered take.
+  The pair is published after blending. In-progress WAV previews are
+  available for song jobs only. The Rust APIs are `Edit::resize` (in
+  codes) and `Composition::run_with_progress`.
+
 ## Full songs and in-progress listening
 
 Use `compose song` to request an exact running time. The existing
@@ -387,6 +419,65 @@ including each preview's agreement with final PCM.
 
 ```sh
 cargo test --release -p mmh3-ace --bin serve resident_song_previews -- --ignored --test-threads=1
+```
+
+### Recovering an interrupted song
+
+Opt in when starting an exact-duration song. Each started candidate has
+its own recovery file. Use a new output directory for a resumed take.
+
+```sh
+app=target/release/compose
+$app song --recoverable --duration 180 --caption "Gentle strings" --out-dir work
+# After interruption, resume the unfinished candidate
+$app resume --checkpoint work/take-001.ace-resume --out-dir continued
+```
+
+HTTP recovery uses the same local `--studio-dir` across service restarts.
+
+```sh
+url=http://127.0.0.1:8000
+job=$(curl -fsS "$url/v1/compositions" --json '{
+  "action":"song","duration":180,"recoverable":true,
+  "options":{"caption":"Gentle strings"}
+}' | jq -er .id)
+curl -fsS "$url/v1/compositions/$job" | jq '{status,checkpoint,progress}'
+# Cancel after generation has started, then wait for terminal status
+curl -fsS "$url/v1/compositions/$job/cancel" --json '{}'
+curl -fsS "$url/v1/recoveries"
+# Use the desired checkpoint ID from the list
+curl -fsS "$url/v1/compositions" --json '{"action":"resume","checkpoint":"TAKE_ID"}'
+```
+
+- Poll the returned **new** job ID. Old job IDs are in memory only.
+  The recovery list reports unlocked, valid files and their saved/target
+  code counts. A conflicting resume or discard returns 409.
+  To abandon a saved candidate, POST `{}` to
+  `/v1/recoveries/TAKE_ID/discard`.
+- The checkpoint contains prompts, lyrics, seeds, sampling options, the
+  completed plan and the confirmed code prefix. Store it privately.
+  A candidate starts with an empty checkpoint. The writer updates it
+  after planning, at the first code, every 25 codes, at the last code
+  and on cooperative interruption. A forced exit can lose work since
+  the last complete update. Planning restarts if interrupted mid-plan.
+- Resume uses the same model files and settings. Completed sections
+  reuse their codes. A partial section replays the saved tokens to rebuild
+  the recurrent state and advance the sampler. DiT and the decoder render
+  from the beginning. The temporary WAV is never used as model input.
+  Use the same model revision and device when checking reproducibility.
+- A successful publication removes the recovery file. Cancellation or
+  failure keeps it available. Existing finished candidates remain intact.
+  Resume covers one started song candidate, not pending candidates,
+  natural-length generation or edits. Recovery supports up to 128 diffusion
+  evaluations. A hard exit may leave orphaned `.part` or `.tmp` files.
+  Ignore them when resuming. Only use trusted local checkpoints.
+- For Rust use `Recovery::create` or `Recovery::open`, then `Recovery::run`.
+  An open recovery holds an exclusive file lock. To run the model-backed
+  checks with local weights, set `MMH3_ACE_MODELS` and run
+
+```sh
+cargo test --release -p mmh3-ace --bin serve recover_across_restarts_and_keep_creating -- --ignored --test-threads=1
+cargo test --release -p mmh3-ace --test compose resume_after_process_exit_matches_uninterrupted_song -- --ignored --test-threads=1
 ```
 
 ## Resident generation and early listening

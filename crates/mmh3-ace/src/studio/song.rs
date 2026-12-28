@@ -174,6 +174,18 @@ impl Composition<'_> {
         path: &Path,
         progress: impl Fn(SongProgress) + Sync,
     ) -> Result<()> {
+        self.write_inner(session, cancel, index, path, None, progress)
+    }
+
+    pub(super) fn write_inner(
+        &self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        index: usize,
+        path: &Path,
+        recovery: Option<&Recovery>,
+        progress: impl Fn(SongProgress) + Sync,
+    ) -> Result<()> {
         let codes = self.song_codes()?;
         if index >= self.takes {
             return Err("invalid take index".into());
@@ -193,6 +205,7 @@ impl Composition<'_> {
             cancel,
             Selection::Song {
                 codes,
+                recovery,
                 progress: &|n| progress(SongProgress::MusicCodes(n)),
             },
             |tokens| {
@@ -256,6 +269,55 @@ mod tests {
         }))
         .unwrap()
     }
+    #[test]
+    fn recovery_is_exclusive_checked_and_survives_output_failure() {
+        let dir = Scratch::new();
+        let path = dir.0.join("a.ace-resume");
+        let song = Creation {
+            caption: Some("piano".into()),
+            takes: Some(2),
+            ..Default::default()
+        }
+        .compose(None, Some(2.), 0)
+        .unwrap();
+        let r = Recovery::create(&song, 1, &path).unwrap();
+        assert_eq!(r.music_seed(), 44);
+        assert!(Recovery::open(&path).is_err());
+        assert!(Recovery::create(&song, 0, &path).is_err());
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert!(
+            r.run(
+                &mut Session::new(&dir.0, true),
+                &cancel,
+                &dir.path(),
+                |_| {}
+            )
+            .is_err()
+        );
+        let r = Recovery::open(&path).unwrap();
+        assert_eq!(r.saved_codes(), 0);
+        assert_eq!(r.target_codes(), 50);
+        fs::write(dir.path(), b"existing").unwrap();
+        assert!(
+            r.run(
+                &mut Session::new(&dir.0, true),
+                &Cancellation::default(),
+                &dir.path(),
+                |_| {}
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(dir.path()).unwrap(), b"existing");
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(Recovery::open(&link).is_err());
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(Recovery::open(&path).is_err());
+    }
+
     #[test]
     fn duration_must_be_exact_and_explicit() {
         let job = |duration| {

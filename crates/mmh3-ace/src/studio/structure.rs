@@ -122,6 +122,7 @@ impl Take {
             range: start..start + len,
             matching: true,
             insertion: Some((pos, section)),
+            replaced: None,
         })
     }
 
@@ -156,6 +157,43 @@ mod tests {
         .unwrap();
         let pcm = (1..=6).flat_map(|i| [i, -i].repeat(STRIDE / 2)).collect();
         Take { info, pcm }
+    }
+
+    #[test]
+    fn resized_section_shifts_suffix_and_preserves_its_melody() {
+        let base = fixture();
+        for count in [1, 5, 30] {
+            let edit = base.repaint(2..5).unwrap().resize(count).unwrap();
+            let mut pcm = vec![333; (3 + count) * STRIDE];
+            edit.blend(&mut pcm, 960).unwrap();
+            assert!(pcm[..2 * STRIDE] == base.pcm()[..2 * STRIDE]);
+            assert!(pcm[(2 + count) * STRIDE..] == base.pcm()[5 * STRIDE..]);
+            let codes = edit.assemble(&vec![12; count]);
+            assert_eq!(codes.len(), 3 + count);
+            assert_eq!(&codes[..2], &[1, 2]);
+            assert_eq!(codes.last(), Some(&6));
+            assert_eq!(edit.seconds(), (3 + count) as f64 / 25.);
+            let job = Creation {
+                lyrics: Some("new words".into()),
+                ..Default::default()
+            }
+            .compose(Some(edit), None, 960)
+            .unwrap();
+            job.validate_take().unwrap();
+            let timeline = job.options.arrangement.unwrap();
+            assert_eq!(timeline.sections[1].seconds, count as f64 / 25.);
+            assert_eq!(
+                timeline.sections[1].melody_abc,
+                base.arrangement().unwrap().sections[1].melody_abc
+            );
+            assert_eq!(timeline.ranges().unwrap()[2], 2 + count..3 + count);
+            assert!(job.options.lyrics.contains("new words"));
+        }
+        for count in [0, 15000, usize::MAX] {
+            assert!(base.repaint(2..5).unwrap().resize(count).is_err());
+        }
+        assert!(base.repaint(2..4).unwrap().resize(5).is_err());
+        assert!(base.extend(5).unwrap().resize(2).is_err());
     }
 
     #[test]

@@ -1068,7 +1068,7 @@ impl LmMetal {
     pub(crate) fn prepare_music_prefix(&mut self, prefix: &[u64]) -> MR<()> {
         self.reuse_music_prefill = true;
         self.generate_inner(prefix, 1, Stage::Music, 0, &Sampling::defaults(Stage::Music),
-            None, None, None, Generation::Prepare)?;
+            None, None, None, Generation::Prepare, &[])?;
         Ok(())
     }
 
@@ -1084,18 +1084,29 @@ impl LmMetal {
         drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
         on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
     ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
-        self.generate_inner(prefix_ids, cap, stage, seed, sampling, marker, drafter, on_music, Generation::Standard)
+        self.generate_inner(prefix_ids, cap, stage, seed, sampling, marker, drafter, on_music, Generation::Standard, &[])
     }
 
     // Edits must occupy the entire selection without moving the suffix.
     pub(crate) fn fill_music(
         &mut self, prefix: &[u64], count: usize, seed: u64, sampling: &Sampling,
-        emit: Option<&mut dyn FnMut(u64) -> MR<()>>,
+        saved: &[u64], mut emit: Option<&mut dyn FnMut(u64) -> MR<()>>,
     ) -> MR<Vec<u64>> {
-        let (ids, _, _) = self.generate_inner(
-            prefix, count, Stage::Music, seed, sampling, None, None, emit, Generation::FixedMusic,
-        )?;
         let (lo, hi) = self.music_range();
+        if saved.len() > count || saved.iter().any(|&c| c > hi-lo) {
+            return Err("invalid saved music codes".into());
+        }
+        // A completed section can flow directly into DiT without opening
+        // a new recurrent sequence or sampling another candidate.
+        if saved.len() == count {
+            for &code in saved {
+                if let Some(send) = &mut emit { send(lo + code)?; }
+            }
+            return Ok(saved.to_vec());
+        }
+        let (ids, _, _) = self.generate_inner(
+            prefix, count, Stage::Music, seed, sampling, None, None, emit, Generation::FixedMusic, saved,
+        )?;
         if ids.len() != count || ids.iter().any(|id| !(lo..=hi).contains(id)) {
             return Err("incomplete fixed-length music".into());
         }
@@ -1114,6 +1125,7 @@ impl LmMetal {
         mut drafter: Option<&mut crate::drafter_metal::DrafterMetal>,
         mut on_music: Option<&mut dyn FnMut(u64) -> MR<()>>,
         mode: Generation,
+        saved: &[u64],
     ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
         const TAPS: &[usize] = &[1, 6, 23, 26, 29];
         let mut stats = crate::engine::SpecStats::default();
@@ -1221,7 +1233,7 @@ impl LmMetal {
                 rng,
             ))
         };
-        let mut pending = if cap > 0 {
+        let mut pending = if cap > 0 && saved.is_empty() {
             Some(sample(&mut first_scores, &ids, &mut rng)?)
         } else {
             None
@@ -1232,9 +1244,16 @@ impl LmMetal {
         let mut serial = Vec::with_capacity(2);
         while ids.len() < cap {
             crate::pipeline::check_cancelled()?;
-            let local = match pending.take() {
-                Some(verified) => verified,
-                None => sample(&mut self.stage_logits(&hidden, offset)?, &ids, &mut rng)?,
+            // Rebuild partial-section KV/GDN state in the original token
+            // order. Each fixed music draw consumes one random number.
+            let local = if let Some(&code) = saved.get(ids.len()) {
+                rng.next_f64();
+                window.bounds.0 + code
+            } else {
+                match pending.take() {
+                    Some(verified) => verified,
+                    None => sample(&mut self.stage_logits(&hidden, offset)?, &ids, &mut rng)?,
+                }
             };
             ids.push(local);
             let token = local + window.offset;

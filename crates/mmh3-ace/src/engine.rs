@@ -23,7 +23,7 @@ pub(crate) const HOP: usize = 512;
 pub(crate) const WINDOW_FRAMES: usize = 768;
 pub(crate) const REDO: usize = 16;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SongOptions {
     pub arrangement: Option<crate::studio::Arrangement>,
     pub caption: String,
@@ -286,12 +286,15 @@ pub fn generate_tokens(
 
 // A completed plan contains no mutable inference state or sampled music.
 // It can be reused for another take with the same planning inputs.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedPlan {
+    pub(crate) music_prefix_text: String,
+    #[serde(skip)]
     pub(crate) prefix_ids: Vec<u64>,
     music_limit: usize,
     pub(crate) plan: String,
     abc: Option<String>,
-    condition: Condition,
+    pub(crate) condition: Condition,
 }
 
 pub(crate) fn prepare_plan(
@@ -441,7 +444,7 @@ pub(crate) fn prepare_plan(
 
     // ---- music tokens ----
     let prefix_ids: Vec<u64> = tok.encode(&music_prefix_text).iter().map(|&i| i as u64).collect();
-    Ok(PreparedPlan { prefix_ids, music_limit, plan, abc: abc_text, condition })
+    Ok(PreparedPlan { music_prefix_text, prefix_ids, music_limit, plan, abc: abc_text, condition })
 }
 
 fn music_sampling(opts: &SongOptions) -> crate::generate::Sampling {
@@ -470,6 +473,7 @@ fn fill_selection(
     opts: &SongOptions,
     plan: &PreparedPlan,
     left: &[u64],
+    saved: &[u64],
     count: usize,
     seed: u64,
     mut emit: Option<&mut dyn FnMut(u64) -> MR<()>>,
@@ -479,7 +483,7 @@ fn fill_selection(
     let Some(a) = opts.arrangement.as_ref().filter(|a| !a.sections.is_empty()) else {
         let mut prefix = plan.prefix_ids.clone();
         prefix.extend(left.iter().map(|&code| first + code));
-        return lm.fill_music(&prefix, count, seed, &sampling, emit);
+        return lm.fill_music(&prefix, count, seed, &sampling, saved, emit);
     };
     let mut codes = Vec::with_capacity(count);
     let mut send = |id| match &mut emit {
@@ -499,7 +503,9 @@ fn fill_selection(
         let mut prefix: Vec<u64> = tok.encode(&text).into_iter().map(u64::from).collect();
         prefix.extend(left.iter().chain(&codes).map(|&code| first + code));
         let section_seed = seed.wrapping_add((i as u64).wrapping_mul(COT_RETRY_SEED_STRIDE));
-        codes.extend(lm.fill_music(&prefix, end - start, section_seed, &sampling, Some(&mut send))?);
+        let prior = saved.get(codes.len()..).unwrap_or_default();
+        let prior = &prior[..prior.len().min(end - start)];
+        codes.extend(lm.fill_music(&prefix, end - start, section_seed, &sampling, prior, Some(&mut send))?);
     }
     if codes.len() != count {
         return Err("timeline does not cover the selected music".into());
@@ -512,6 +518,7 @@ pub(crate) fn full_song(
     tok: &Tokenizer,
     opts: &SongOptions,
     plan: &PreparedPlan,
+    saved: &[u64],
     count: usize,
     seed: u64,
     mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
@@ -523,7 +530,7 @@ pub(crate) fn full_song(
         }
         Ok(())
     };
-    let codes = fill_selection(lm, tok, opts, plan, &[], count, seed, Some(&mut send))?;
+    let codes = fill_selection(lm, tok, opts, plan, &[], saved, count, seed, Some(&mut send))?;
     Ok(SongTokens {
         codes, plan: plan.plan.clone(), abc: plan.abc.clone(), condition: plan.condition.clone(),
     })
@@ -535,10 +542,19 @@ pub(crate) fn edit_music(
     opts: &SongOptions,
     plan: &PreparedPlan,
     edit: &crate::studio::Edit<'_>,
+    progress: &dyn Fn(usize),
     seed: u64,
     mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
-    let replacement = fill_selection(lm, tok, opts, plan, edit.left(), edit.code_count(), seed, None)?;
+    let mut generated = 0;
+    let mut report = |_| {
+        generated += 1;
+        if generated == 1 || generated % 25 == 0 || generated == edit.code_count() {
+            progress(generated);
+        }
+        Ok(())
+    };
+    let replacement = fill_selection(lm, tok, opts, plan, edit.left(), &[], edit.code_count(), seed, Some(&mut report))?;
     let codes = edit.assemble(&replacement);
     // Render both sides for DiT context. The studio restores the original
     // samples outside the selection after the decoder has crossed each seam.

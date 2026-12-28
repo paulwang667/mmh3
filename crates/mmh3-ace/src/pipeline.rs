@@ -88,10 +88,11 @@ pub(crate) fn check_cancelled() -> MR<()> {
 #[derive(Clone, Copy)]
 pub(crate) enum Selection<'a> {
     Natural,
-    Edit(&'a crate::studio::Edit<'a>),
+    Edit(&'a crate::studio::Edit<'a>, &'a dyn Fn(usize)),
     Song {
         codes: usize,
         progress: &'a dyn Fn(usize),
+        recovery: Option<&'a crate::studio::Recovery>,
     },
 }
 
@@ -149,25 +150,47 @@ impl Planner {
         selection: Selection<'_>,
         emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
     ) -> MR<SongTokens> {
-        self.plan(opts)?;
-        if let Selection::Song { codes, .. } = selection {
+        if let Selection::Song {
+            codes, recovery, ..
+        } = selection
+        {
+            let (mut restored, saved) = recovery.map(|r| r.saved()).unwrap_or_default();
+            let plan = if let Some(plan) = &mut restored {
+                plan.prefix_ids = self
+                    .tokenizer
+                    .encode(&plan.music_prefix_text)
+                    .into_iter()
+                    .map(u64::from)
+                    .collect();
+                &*plan
+            } else {
+                self.plan(opts)?;
+                let plan = &self.last.as_ref().unwrap().1;
+                if let Some(r) = recovery {
+                    r.planned(plan)?;
+                }
+                plan
+            };
             return crate::engine::full_song(
                 &mut self.lm,
                 &self.tokenizer,
                 opts,
-                &self.last.as_ref().unwrap().1,
+                plan,
+                &saved,
                 codes,
                 music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
                 emit,
             );
         }
-        if let Selection::Edit(edit) = selection {
+        self.plan(opts)?;
+        if let Selection::Edit(edit, progress) = selection {
             return crate::engine::edit_music(
                 &mut self.lm,
                 &self.tokenizer,
                 opts,
                 &self.last.as_ref().unwrap().1,
                 edit,
+                progress,
                 music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
                 emit,
             );
@@ -812,7 +835,7 @@ impl Session {
         let (signal, first_pcm) = sync_channel(1);
         let signal = preview.then_some(signal);
         let first_pcm = preview.then_some(first_pcm);
-        std::thread::scope(|scope| {
+        let outcome = std::thread::scope(|scope| {
             let render_job = scope.spawn(move || {
                 let r = cancel.enter(|| {
                     render(
@@ -880,10 +903,22 @@ impl Session {
                         }
                         batch.push(code);
                         count += 1;
-                        if let Selection::Song { codes, progress } = selection
-                            && (count == 1 || count.is_multiple_of(25) || count == codes)
+                        if let Selection::Song {
+                            codes,
+                            progress,
+                            recovery,
+                        } = selection
                         {
-                            progress(count);
+                            if let Some(r) = recovery {
+                                r.record(count, code)?;
+                            }
+                            if recovery.is_some()
+                                || count == 1
+                                || count.is_multiple_of(25)
+                                || count == codes
+                            {
+                                progress(count);
+                            }
                         }
                         if count > CONTEXT && count != next && count.is_multiple_of(CONTEXT / 2) {
                             mark(start, format_args!("LM checkpoint {count}"));
@@ -933,7 +968,15 @@ impl Session {
             rendered?;
             result?;
             Ok(latent)
-        })
+        });
+        // A failed GPU worker can leave mutable state in any of the three
+        // queues. Never carry that state into a subsequent resident request.
+        if outcome.is_err() && !cancel.cancelled() {
+            self.planner.take();
+            self.renderer.take();
+            self.decoder.take();
+        }
+        outcome
     }
 }
 

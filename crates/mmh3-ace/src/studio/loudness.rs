@@ -45,7 +45,12 @@ pub(super) fn apply(
     } else {
         insert.len()
     };
-    let reference_lufs = level(&measure(&original[original.len() - len..], Mode::I)?)?;
+    let reference = if extending {
+        &original[original.len() - len..]
+    } else {
+        original
+    };
+    let reference_lufs = level(&measure(reference, Mode::I)?)?;
     let input = measure(insert, Mode::I | Mode::TRUE_PEAK)?;
     let input_lufs = if len == insert.len() {
         level(&input)?

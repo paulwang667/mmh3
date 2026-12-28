@@ -214,7 +214,12 @@ impl State {
             match self.session.try_lock() {
                 Ok(session) => return Ok(session),
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
-                Err(_) => return Err("generation worker failed".into()),
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    let mut session = error.into_inner();
+                    *session = pipeline::Session::new(&self.root, self.resident);
+                    self.session.clear_poison();
+                    return Ok(session);
+                }
             }
         }
     }

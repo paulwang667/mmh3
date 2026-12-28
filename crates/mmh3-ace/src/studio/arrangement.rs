@@ -225,9 +225,12 @@ impl Arrangement {
         }
         let local = vocal.is_some() || section_score.is_some();
         if !change.sections.is_empty() {
-            if lyrics.is_some() || local || edit.is_some_and(|e| e.insertion.is_some()) {
+            if lyrics.is_some()
+                || local
+                || edit.is_some_and(|e| e.insertion.is_some() || e.replaced.is_some())
+            {
                 return Err(
-                    "put section settings inside the timeline and omit the timeline for insertion"
+                    "put section settings inside the timeline and omit the timeline for insertion or resize"
                         .into(),
                 );
             }
@@ -248,6 +251,14 @@ impl Arrangement {
             let selected = if let Some((pos, section)) = &e.insertion {
                 a.sections.insert(*pos, section.clone());
                 Some(*pos)
+            } else if let Some(old) = &e.replaced {
+                let index = a
+                    .ranges()?
+                    .iter()
+                    .position(|r| r == old)
+                    .ok_or("invalid section to resize")?;
+                a.sections[index].seconds = e.code_count() as f64 / MUSIC_TOKEN_RATE_HZ;
+                Some(index)
             } else if e.range.start == e.base.codes().len() {
                 a.sections.push(Section {
                     name: "Continuation".into(),

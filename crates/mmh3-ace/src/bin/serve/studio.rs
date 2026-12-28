@@ -4,8 +4,8 @@ use super::{State, make_id, write_http};
 use mmh3_ace::{
     pipeline::Cancellation,
     studio::{
-        Composition, Creation, Edit, Loudness, Section, SongPreview, SongProgress, StructureOp,
-        Take, code_index,
+        Composition, Creation, Edit, Loudness, Recovery, Section, SongPreview, SongProgress,
+        StructureOp, Take, code_index,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,12 @@ enum Request {
         #[serde(default)]
         options: Creation,
     },
+    Resume {
+        checkpoint: String,
+    },
     Song {
+        #[serde(default)]
+        recoverable: bool,
         duration: f64,
         options: Creation,
     },
@@ -80,6 +85,7 @@ enum Request {
         options: Creation,
     },
     Repaint {
+        seconds: Option<f64>,
         base: String,
         start: Option<f64>,
         end: Option<f64>,
@@ -125,6 +131,9 @@ impl Selection {
 }
 
 struct Work {
+    resume: Option<(String, Recovery)>,
+    recoverable: bool,
+    resize: Option<usize>,
     structure: Option<(Take, Vec<StructureOp>)>,
     song_codes: Option<usize>,
     options: Creation,
@@ -139,6 +148,9 @@ impl Work {
     fn prepare(studio: &Studio, req: Request) -> Result<Self> {
         let pos = |time| code_index(time).map_err(invalid);
         let mut work = Self {
+            resume: None,
+            recoverable: false,
+            resize: None,
             structure: None,
             song_codes: None,
             options: Creation::default(),
@@ -187,7 +199,18 @@ impl Work {
                     match_loudness,
                 )
             }
-            Request::Song { duration, options } => {
+            Request::Resume { checkpoint } => {
+                let recovery = studio.recovery(&checkpoint)?;
+                work.song_codes = Some(recovery.target_codes());
+                work.resume = Some((checkpoint, recovery));
+                return Ok(work);
+            }
+            Request::Song {
+                duration,
+                options,
+                recoverable,
+            } => {
+                work.recoverable = recoverable;
                 work.options = options;
                 work.duration = Some(duration);
                 work.song_codes = Some(work.composition()?.song_codes().map_err(invalid)?);
@@ -215,6 +238,7 @@ impl Work {
                 )
             }
             Request::Repaint {
+                seconds,
                 base,
                 start,
                 end,
@@ -223,6 +247,7 @@ impl Work {
                 fade_ms,
                 match_loudness,
             } => {
+                work.resize = seconds.map(pos).transpose()?;
                 work.options = options;
                 (
                     base,
@@ -277,6 +302,11 @@ impl Work {
             Selection::Section(n) => base.section_range(*n).and_then(|r| base.repaint(r)),
         }
         .map_err(invalid)?;
+        let edit = if let Some(count) = self.resize {
+            edit.resize(count).map_err(invalid)?
+        } else {
+            edit
+        };
         Ok(Some(edit.match_loudness(self.matching)))
     }
 
@@ -295,7 +325,7 @@ impl Work {
         Ok(job)
     }
 
-    fn run(&self, state: &State, job: &Shared) -> std::result::Result<(), String> {
+    fn run(&mut self, state: &State, job: &Shared) -> std::result::Result<(), String> {
         let cancel = job.lock().unwrap().cancel.clone();
         let publish = |take: Take| {
             if cancel.cancelled() {
@@ -332,21 +362,60 @@ impl Work {
         }
         let mut session = state.acquire(&cancel)?;
         job.lock().unwrap().status = Status::Running;
+        let store = state.studio.as_ref().unwrap();
+        let progress = |event| {
+            if let Some(p) = &mut job.lock().unwrap().progress {
+                p.record(event);
+            }
+        };
+        if let Some((_, checkpoint)) = self.resume.take() {
+            let id = make_id("take");
+            let seed = checkpoint.seed();
+            let music_seed = checkpoint.music_seed();
+            let duration = checkpoint.target_codes() as f64 / 25.;
+            checkpoint.run(
+                &mut session,
+                &cancel,
+                &store.dir.join(format!("{id}.wav")),
+                progress,
+            )?;
+            let mut j = job.lock().unwrap();
+            j.checkpoint = None;
+            j.published(&id, duration, seed, music_seed, None);
+            return Ok(());
+        }
         let composition = self.composition().map_err(|e| e.1)?;
         let Some(codes) = self.song_codes else {
-            return composition.run(&mut session, &cancel, publish);
+            return composition.run_with_progress(
+                &mut session,
+                &cancel,
+                |p| {
+                    job.lock().unwrap().progress = Some(Progress {
+                        take: p.take,
+                        total_takes: p.total_takes,
+                        target_codes: p.target_codes,
+                        music_codes: p.music_codes,
+                        audio_frames: p.audio_frames,
+                        target_audio_frames: Some(p.target_audio_frames),
+                        preview: None,
+                    });
+                },
+                publish,
+            );
         };
-        let store = state.studio.as_ref().unwrap();
         for index in 0..composition.takes {
             let id = make_id("take");
             let path = store.dir.join(format!("{id}.wav"));
             job.lock().unwrap().progress = Some(Progress::new(index + 1, composition.takes, codes));
-            composition.write_song(&mut session, &cancel, index, &path, |event| {
-                let mut job = job.lock().unwrap();
-                if let Some(progress) = &mut job.progress {
-                    progress.record(event);
-                }
-            })?;
+            if self.recoverable {
+                let file = store.dir.join(format!("{id}.ace-resume"));
+                let checkpoint = Recovery::create(&composition, index, &file)?;
+                job.lock().unwrap().checkpoint = Some(id.clone());
+                checkpoint.run(&mut session, &cancel, &path, progress)?;
+                job.lock().unwrap().checkpoint = None;
+            } else {
+                composition.write_song(&mut session, &cancel, index, &path, progress)?;
+            }
             job.lock().unwrap().published(
                 &id,
                 codes as f64 / 25.,
@@ -375,6 +444,8 @@ struct Progress {
     target_codes: usize,
     music_codes: usize,
     audio_frames: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_audio_frames: Option<usize>,
     #[serde(skip)]
     preview: Option<SongPreview>,
 }
@@ -387,12 +458,13 @@ impl Progress {
             target_codes,
             music_codes: 0,
             audio_frames: 0,
+            target_audio_frames: None,
             preview: None,
         }
     }
     fn record(&mut self, event: SongProgress) {
         match event {
-            SongProgress::MusicCodes(n) => self.music_codes = n,
+            SongProgress::MusicCodes(n) => self.music_codes = self.music_codes.max(n),
             SongProgress::Audio(prefix) => {
                 self.audio_frames = prefix.frames();
                 self.preview = Some(prefix);
@@ -403,6 +475,8 @@ impl Progress {
 
 #[derive(Serialize)]
 struct Job {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<Progress>,
     id: String,
@@ -451,8 +525,7 @@ impl Studio {
         })
     }
 
-    // Only flat, complete ACE pairs under the explicitly configured root.
-    fn pair(&self, id: &str) -> Result<(PathBuf, PathBuf)> {
+    fn valid_id(id: &str) -> Result<()> {
         if id.is_empty()
             || id.len() > 128
             || !id
@@ -461,6 +534,39 @@ impl Studio {
         {
             return Err(invalid("invalid take id".into()));
         }
+        Ok(())
+    }
+    fn recovery(&self, id: &str) -> Result<Recovery> {
+        Self::valid_id(id)?;
+        let path = self.dir.join(format!("{id}.ace-resume"));
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err((404, "unknown recovery".into()));
+        }
+        Recovery::open(&path).map_err(|e| {
+            if e == "recovery already in use" {
+                (409, e)
+            } else {
+                invalid(e)
+            }
+        })
+    }
+    fn recoveries(&self) -> Result<Value> {
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(internal)? {
+            let name = entry.map_err(internal)?.file_name();
+            if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".ace-resume"))
+                && let Ok(r) = self.recovery(id)
+            {
+                items.push(json!({"checkpoint":id,"music_codes":r.saved_codes(),"target_codes":r.target_codes()}));
+            }
+        }
+        items.sort_by_key(|x| x["checkpoint"].as_str().unwrap().to_owned());
+        Ok(json!({"recoveries":items}))
+    }
+
+    // Only flat, complete ACE pairs under the explicitly configured root.
+    fn pair(&self, id: &str) -> Result<(PathBuf, PathBuf)> {
+        Self::valid_id(id)?;
         let wav = self.dir.join(format!("{id}.wav"));
         let session = self.dir.join(format!("{id}.wav.session.json"));
         for p in [&wav, &session] {
@@ -504,7 +610,7 @@ impl Studio {
         {
             return Err((429, "studio queue full".into()));
         }
-        let work = Work::prepare(self, request)?;
+        let mut work = Work::prepare(self, request)?;
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.len() >= 128
             && let Some(i) = jobs.iter().position(|j| !j.lock().unwrap().active())
@@ -512,9 +618,14 @@ impl Studio {
             jobs.remove(i);
         }
         let job = Job {
-            progress: work
-                .song_codes
-                .map(|codes| Progress::new(1, work.options.takes.unwrap_or(1), codes)),
+            checkpoint: work.resume.as_ref().map(|(id, _)| id.clone()),
+            progress: work.song_codes.map(|codes| {
+                let mut p = Progress::new(1, work.options.takes.unwrap_or(1), codes);
+                if let Some((_, r)) = &work.resume {
+                    p.music_codes = r.saved_codes();
+                }
+                p
+            }),
             id: make_id("composition"),
             takes: Vec::new(),
             status: Status::Queued,
@@ -529,6 +640,8 @@ impl Studio {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 work.run(&state, &shared)
             }));
+            // Drop a queued resume lease before publishing a terminal status.
+            work.resume.take();
             let mut job = shared.lock().unwrap();
             if let Some(progress) = &mut job.progress {
                 progress.preview = None;
@@ -591,6 +704,19 @@ impl Studio {
     ) -> bool {
         let (status, result) = if method == "POST" && path == "/v1/compositions" {
             (202, self.submit(state, body))
+        } else if method == "GET" && path == "/v1/recoveries" {
+            (200, self.recoveries())
+        } else if method == "POST"
+            && let Some(id) = path
+                .strip_prefix("/v1/recoveries/")
+                .and_then(|s| s.strip_suffix("/discard"))
+        {
+            (
+                200,
+                self.recovery(id)
+                    .and_then(|r| r.discard().map_err(invalid))
+                    .map(|_| json!({"discarded":id})),
+            )
         } else if method == "GET" && path == "/v1/takes" {
             (200, self.list())
         } else if method == "GET"

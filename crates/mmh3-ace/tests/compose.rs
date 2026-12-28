@@ -338,6 +338,92 @@ fn batch_rejects_invalid_settings_or_cancellation_before_inference() {
 }
 
 #[test]
+#[ignore = "interrupts a child compose process, requires local ACE weights and Metal"]
+fn resume_after_process_exit_matches_uninterrupted_song() {
+    use mmh3_ace::studio::Recovery;
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    let dir = Scratch::new();
+    let root = std::env::var_os("MMH3_ACE_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ace-music/models"));
+    let command = |mode: &str, out: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_compose"));
+        cmd.current_dir(&dir.0)
+            .arg(mode)
+            .arg("--models-root")
+            .arg(&root)
+            .args(["--out-dir", out]);
+        cmd
+    };
+    let args = [
+        "--caption",
+        "Quiet acoustic piano",
+        "--duration",
+        "4",
+        "--seed",
+        "88",
+        "--music-seed",
+        "199",
+        "--bpm",
+        "120",
+        "--timesignature",
+        "4",
+        "--keyscale",
+        "C major",
+    ];
+    let mut child = command("song", "unfinished")
+        .args(args)
+        .arg("--recoverable")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stream = BufReader::new(child.stderr.take().unwrap());
+    for line in stream.lines() {
+        let line = line.unwrap();
+        if line.contains("music 50/100") {
+            child.kill().unwrap();
+            break;
+        }
+    }
+    assert!(!child.wait().unwrap().success());
+    let file = dir.0.join("unfinished/take-001.ace-resume");
+    assert!(!dir.0.join("unfinished/take-001.wav").exists());
+    let saved = Recovery::open(&file).unwrap().saved_codes();
+    assert!((50..100).contains(&saved));
+    let output = command("resume", "continued")
+        .arg("--checkpoint")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["restored_codes"],
+        saved
+    );
+    assert!(!file.exists());
+    assert!(
+        command("song", "whole")
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let load = |p: &str| Take::load(&dir.0.join(p).join("take-001.wav")).unwrap();
+    let original = load("whole");
+    let resumed = load("continued");
+    assert_eq!(resumed.codes(), original.codes());
+    assert!(resumed.pcm() == original.pcm());
+    assert_eq!(resumed.condition(), original.condition());
+}
+
+#[test]
 #[ignore = "runs the full LM, DiT and decoder on Metal with local ACE weights"]
 fn model_workflow() {
     let dir = Scratch::new();

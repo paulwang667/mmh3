@@ -1,6 +1,8 @@
 //! Non-destructive ACE composition. See `compose --help`.
 use mmh3_ace::pipeline::{Cancellation, Session};
-use mmh3_ace::studio::{Arrangement, Creation, SongProgress, StructureOp, Take, code_index};
+use mmh3_ace::studio::{
+    Arrangement, Creation, Recovery, SongProgress, StructureOp, Take, code_index,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -10,7 +12,8 @@ use std::{
 
 const USAGE: &str = "\
 compose generate --caption TEXT [--duration SECONDS] [--takes N] --out-dir NEW_DIR
-compose song --caption TEXT --duration SECONDS [--takes N] --out-dir NEW_DIR
+compose song --caption TEXT --duration SECONDS [--takes N] [--recoverable] --out-dir NEW_DIR
+compose resume --checkpoint TAKE.ace-resume [--models-root DIR] --out-dir NEW_DIR
 compose arrange --base BASE.wav --operations-file OPS.json --out-dir NEW_DIR
 compose insert --base BASE.wav --at N --section-file SECTION.json --out-dir NEW_DIR
 compose reprise --base BASE.wav --section N --at N [--lyrics TEXT] --out-dir NEW_DIR
@@ -28,6 +31,7 @@ Song fills the full duration on the 0.04 s grid. Generation commands
 --keyscale KEY, --timesignature METER, --nfe N and --models-root DIR.
 Use --style TEXT, --language CODE, --melody-file SCORE.abc or
 --arrangement-file FILE.json. Timed sections require song mode.
+Use --seconds SEC on repaint to resize the interval (whole section for timed takes).
 For repaint or replace, --section N (1-based) can replace --start and --end.
 Timed edits accept --vocal TEXT and --section-melody-file SCORE.abc.
 Arrange applies move, copy and delete operations without inference.
@@ -43,7 +47,10 @@ impl Args {
             if !key.starts_with("--") {
                 return Err(format!("expected option, got {key}"));
             }
-            let val = if matches!(key.as_str(), "--abc" | "--no-match-loudness") {
+            let val = if matches!(
+                key.as_str(),
+                "--abc" | "--recoverable" | "--no-match-loudness"
+            ) {
                 String::new()
             } else {
                 iter.next()
@@ -99,6 +106,19 @@ fn read_json<T: serde::de::DeserializeOwned>(file: String) -> Result<T> {
         .map_err(|e| format!("{file}: {e}"))
 }
 
+fn report(number: usize, codes: usize, event: SongProgress) {
+    match event {
+        SongProgress::MusicCodes(n) if n == 1 || n % 25 == 0 || n == codes => {
+            eprintln!("take {number} music {n}/{codes}")
+        }
+        SongProgress::Audio(preview) => eprintln!(
+            "take {number} audio {:.2}s",
+            preview.frames() as f64 / 48000.
+        ),
+        _ => {}
+    }
+}
+
 fn run() -> Result<()> {
     let mut iter = std::env::args().skip(1);
     let command = iter.next().unwrap_or_default();
@@ -108,7 +128,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         "generate" | "song" | "extend" | "repaint" | "replace" | "arrange" | "insert"
-        | "reprise" => {}
+        | "reprise" | "resume" => {}
         _ => return Err(format!("unknown command {command}\n{USAGE}")),
     }
     let mut args = Args::parse(iter)?;
@@ -132,6 +152,33 @@ fn run() -> Result<()> {
         fs::create_dir(&out)
             .map_err(|e| format!("cannot create new directory {}: {e}", out.display()))
     };
+    let recoverable = command == "song" && args.take("--recoverable").is_some();
+    if command == "resume" {
+        let checkpoint = Recovery::open(Path::new(&args.required("--checkpoint")?))?;
+        let root = PathBuf::from(
+            args.take("--models-root")
+                .unwrap_or_else(|| "ace-music/models".into()),
+        );
+        args.finish()?;
+        let path = out.join("take-001.wav");
+        let total = checkpoint.target_codes();
+        let restored = checkpoint.saved_codes();
+        let seed = checkpoint.seed();
+        let music_seed = checkpoint.music_seed();
+        create()?;
+        eprintln!("resuming {restored}/{total} music codes");
+        checkpoint.run(
+            &mut Session::new(&root, false),
+            &Cancellation::default(),
+            &path,
+            |event| report(1, total, event),
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored})
+        );
+        return Ok(());
+    }
     let base = if matches!(command.as_str(), "generate" | "song") {
         None
     } else {
@@ -166,7 +213,14 @@ fn run() -> Result<()> {
                 Some(n) => t.section_range(n)?,
                 None => args.time("--start")?..args.time("--end")?,
             };
-            Some(t.repaint(range)?)
+            let edit = t.repaint(range)?;
+            Some(
+                if command == "repaint" && args.0.contains_key("--seconds") {
+                    edit.resize(args.time("--seconds")?)?
+                } else {
+                    edit
+                },
+            )
         }
     }
     .map(|e| e.match_loudness(args.take("--no-match-loudness").is_none()));
@@ -241,18 +295,15 @@ fn run() -> Result<()> {
         for index in 0..job.takes {
             let number = index + 1;
             let path = out.join(format!("take-{number:03}.wav"));
-            job.write_song(&mut session, &cancel, index, &path, |event| match event {
-                SongProgress::MusicCodes(n) if n % 250 == 0 || n == codes => {
-                    eprintln!("take {number} music {n}/{codes}")
-                }
-                SongProgress::Audio(preview) => {
-                    eprintln!(
-                        "take {number} audio {:.2}s",
-                        preview.frames() as f64 / 48000.
-                    )
-                }
-                _ => {}
-            })?;
+            let progress = |event| report(number, codes, event);
+            if recoverable {
+                let file = path.with_extension("ace-resume");
+                let checkpoint = Recovery::create(&job, index, &file)?;
+                eprintln!("recovery {}", file.display());
+                checkpoint.run(&mut session, &cancel, &path, progress)?;
+            } else {
+                job.write_song(&mut session, &cancel, index, &path, progress)?;
+            }
             println!(
                 "{}",
                 serde_json::json!({"take":number,"wav":path,"duration":codes as f64/25.,"seed":job.options.seed,"music_seed":job.first_music_seed+index as u64})
@@ -261,13 +312,30 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let mut index = 0;
-    job.run(&mut session, &Cancellation::default(), |take| {
-        if index == 0 {
-            create()?;
-        }
-        index += 1;
-        publish(&out, index, take)
-    })
+    job.run_with_progress(
+        &mut session,
+        &Cancellation::default(),
+        |p| {
+            if p.audio_frames == 0 {
+                eprintln!(
+                    "take {} edit music {}/{}",
+                    p.take, p.music_codes, p.target_codes
+                );
+            } else {
+                eprintln!(
+                    "take {} audio frames {}/{}",
+                    p.take, p.audio_frames, p.target_audio_frames
+                );
+            }
+        },
+        |take| {
+            if index == 0 {
+                create()?;
+            }
+            index += 1;
+            publish(&out, index, take)
+        },
+    )
 }
 
 fn main() {

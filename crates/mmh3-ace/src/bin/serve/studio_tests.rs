@@ -258,6 +258,64 @@ fn queue_cancel_and_replace_work_while_chat_holds_the_model() {
     );
 }
 
+#[test]
+fn queued_resume_is_exclusive_and_can_be_discarded_after_restart() {
+    use mmh3_ace::studio::{Creation, Recovery};
+    let dir = Fixture::new();
+    let state = dir.state();
+    let song = Creation {
+        caption: Some("solo".into()),
+        ..Default::default()
+    }
+    .compose(None, Some(4.), 0)
+    .unwrap();
+    let file = dir.0.join("saved.ace-resume");
+    drop(Recovery::create(&song, 0, &file).unwrap());
+    let list = "/v1/recoveries";
+    let discard = "/v1/recoveries/saved/discard";
+    let resume = json!({"action":"resume","checkpoint":"saved"});
+    assert_eq!(
+        json_request(&state, list, None, 200)["recoveries"][0]["target_codes"],
+        100
+    );
+    let _busy = state.session.lock().unwrap();
+    let path = submit(&state, resume.clone());
+    request(&state, JOBS, Some(resume.clone()), 409);
+    request(
+        &state,
+        JOBS,
+        Some(json!({"action":"resume","checkpoint":"../saved"})),
+        400,
+    );
+    request(&state, discard, Some(json!({})), 409);
+    request(&state, &format!("{path}/cancel"), Some(json!({})), 200);
+    wait(&state, &path, "cancelled");
+    let restarted = dir.state();
+    assert_eq!(
+        json_request(&restarted, list, None, 200)["recoveries"][0]["checkpoint"],
+        "saved"
+    );
+    request(&restarted, discard, Some(json!({})), 200);
+    request(&restarted, JOBS, Some(resume), 404);
+    assert!(!file.exists());
+}
+
+#[test]
+fn poisoned_session_can_be_replaced_without_restarting_server() {
+    let state = http_state(true);
+    let busy = state.clone();
+    assert!(
+        std::thread::spawn(move || {
+            let _lock = busy.session.lock().unwrap();
+            panic!("simulated worker panic");
+        })
+        .join()
+        .is_err()
+    );
+    assert!(state.acquire(&pipeline::Cancellation::default()).is_ok());
+    assert!(!state.session.is_poisoned());
+}
+
 fn resident_state(dir: &Fixture) -> Arc<State> {
     let root = std::env::var_os("MMH3_ACE_MODELS")
         .map(PathBuf::from)
@@ -271,6 +329,106 @@ fn resident_state(dir: &Fixture) -> Arc<State> {
         root,
         active: Mutex::new(HashMap::new()),
     })
+}
+
+#[test]
+#[ignore = "requires local ACE weights and Metal"]
+fn recover_across_restarts_and_keep_creating() {
+    let dir = Fixture::new();
+    let body = json!({"action":"song","duration":8,"recoverable":true,"options":{
+        "caption":"Warm piano solo", "bpm":"120", "keyscale":"C major", "timesignature":"4",
+        "arrangement":{"sections":[{"name":"A","seconds":4,"melody_abc":"K:C\nE2G2|ABc2|]"},
+        {"name":"B","seconds":4,"melody_from":1}]}
+    }});
+    let run = |state: &Arc<State>, input: Value, stop: Option<u64>| {
+        let path = submit(state, input);
+        let started = std::time::Instant::now();
+        let mut cancelled = false;
+        let mut n = 0;
+        loop {
+            let job = json_request(state, &path, None, 200);
+            assert!(started.elapsed() < Duration::from_secs(900), "{job}");
+            let count = job["progress"]["music_codes"].as_u64().unwrap_or(0);
+            assert!(count >= n);
+            n = count;
+            match job["status"].as_str().unwrap() {
+                "completed" => {
+                    assert!(stop.is_none());
+                    assert!(job["checkpoint"].is_null());
+                    return job;
+                }
+                "cancelled" => {
+                    assert!(cancelled);
+                    assert_eq!(job["takes"], json!([]));
+                    return job;
+                }
+                "running" if !cancelled && stop.is_some_and(|limit| n >= limit) => {
+                    request(state, &format!("{path}/cancel"), Some(json!({})), 200);
+                    cancelled = true;
+                }
+                "queued" | "running" => {}
+                _ => panic!("{job}"),
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let state = resident_state(&dir);
+    let failed = run(&state, body.clone(), Some(125));
+    let id = failed["checkpoint"].clone();
+    assert!(id.is_string());
+    assert!(failed["progress"]["music_codes"].as_u64().unwrap() < 200);
+    drop(state);
+    let state = resident_state(&dir);
+    let saved = json_request(&state, "/v1/recoveries", None, 200);
+    assert_eq!(saved["recoveries"][0]["checkpoint"], id);
+    assert_eq!(
+        saved["recoveries"][0]["music_codes"],
+        failed["progress"]["music_codes"]
+    );
+    let resume = json!({"action":"resume","checkpoint":id});
+    let rendered = run(&state, resume.clone(), Some(200));
+    assert_eq!(rendered["checkpoint"], id);
+    drop(state);
+    let state = resident_state(&dir);
+    let resumed = run(&state, resume, None);
+    assert_eq!(
+        json_request(&state, "/v1/recoveries", None, 200)["recoveries"],
+        json!([])
+    );
+    let original = run(&state, body, None);
+    let read = |job: &Value, field: &str| {
+        request(&state, job["takes"][0][field].as_str().unwrap(), None, 200)
+    };
+    assert!(
+        read(&resumed, "session") == read(&original, "session"),
+        "session mismatch"
+    );
+    assert!(
+        read(&resumed, "wav") == read(&original, "wav"),
+        "PCM mismatch"
+    );
+    let edit = run(
+        &state,
+        json!({"action":"repaint","base":resumed["takes"][0]["id"],"section":1,
+        "seconds":2,"options":{"arrangement":{"style":"strings"}}}),
+        None,
+    );
+    let wav = read(&edit, "wav");
+    assert_eq!(edit["progress"]["target_codes"], 50);
+    assert_eq!(edit["progress"]["music_codes"], 50);
+    assert_eq!(edit["progress"]["target_audio_frames"], 288000);
+    assert_eq!(edit["progress"]["audio_frames"], 288000);
+    assert_eq!(wav.len(), 44 + 6 * 192000);
+    assert!(wav[44 + 2 * 192000..] == read(&original, "wav")[44 + 4 * 192000..]);
+    let meta: Value = serde_json::from_slice(&read(&edit, "session")).unwrap();
+    assert_eq!(meta["arrangement"]["sections"][0]["seconds"], 2.);
+    assert!(
+        std::fs::read_dir(&dir.0).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part"))
+    );
 }
 
 #[test]

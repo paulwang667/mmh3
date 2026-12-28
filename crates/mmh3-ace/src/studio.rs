@@ -4,6 +4,8 @@
 mod arrangement;
 pub use arrangement::{Arrangement, Section};
 mod loudness;
+mod recovery;
+pub use recovery::Recovery;
 mod song;
 mod structure;
 pub use loudness::Loudness;
@@ -189,6 +191,7 @@ impl Take {
             base: self,
             range,
             matching: true,
+            replaced: None,
             insertion: None,
         })
     }
@@ -202,6 +205,7 @@ impl Take {
             base: self,
             range: start..start + count,
             matching: true,
+            replaced: None,
             insertion: None,
         })
     }
@@ -212,6 +216,7 @@ pub struct Edit<'a> {
     range: Range<usize>,
     matching: bool,
     insertion: Option<(usize, Section)>,
+    replaced: Option<Range<usize>>,
 }
 
 impl Edit<'_> {
@@ -226,8 +231,32 @@ impl Edit<'_> {
             / MUSIC_TOKEN_RATE_HZ
     }
 
+    /// Change the generated length, leaving the original suffix intact.
+    /// Timed songs require an exact section selection.
+    pub fn resize(mut self, count: usize) -> Result<Self> {
+        if self.insertion.is_some() || self.range.start >= self.base.codes().len() {
+            return Err("resize requires a repaint selection".into());
+        }
+        let old = self.replaced.clone().unwrap_or_else(|| self.range.clone());
+        let outside = self.base.codes().len() - old.len();
+        if count == 0 || count > MAX_CODES - outside || outside + count < 2 {
+            return Err("resized selection must be positive and total 0.08..600 seconds".into());
+        }
+        if let Some(a) = self.base.arrangement()
+            && !a.sections.is_empty()
+            && !a.ranges()?.contains(&old)
+        {
+            return Err("select a complete section to change duration".into());
+        }
+        self.range.end = self.range.start + count;
+        self.replaced = (count != old.len()).then_some(old);
+        Ok(self)
+    }
+
     fn suffix_start(&self) -> usize {
-        if self.insertion.is_some() {
+        if let Some(old) = &self.replaced {
+            old.end
+        } else if self.insertion.is_some() {
             self.range.start
         } else {
             self.range.end.min(self.base.codes().len())
@@ -264,7 +293,7 @@ impl Edit<'_> {
             } else if extending || inserting {
                 &original[..start]
             } else {
-                &original[start..end]
+                &original[start..suffix]
             };
             Some(loudness::apply(
                 reference,
@@ -286,7 +315,8 @@ impl Edit<'_> {
             for (ch, offset) in delta.iter().enumerate() {
                 if start > 0 {
                     let p = start + 2 * i + ch;
-                    pcm[p] = if (extending && self.matching) || inserting {
+                    pcm[p] = if (extending && self.matching) || inserting || self.replaced.is_some()
+                    {
                         mix(original[start - 2 + ch], pcm[p])
                     } else if extending {
                         (pcm[p] as f64 + dry * offset).round() as i16
@@ -296,7 +326,11 @@ impl Edit<'_> {
                 }
                 if suffix < original.len() {
                     let p = end - 2 * (i + 1) + ch;
-                    let anchor = if inserting { suffix + ch } else { p };
+                    let anchor = if inserting || self.replaced.is_some() {
+                        suffix + ch
+                    } else {
+                        p
+                    };
                     pcm[p] = mix(original[anchor], pcm[p]);
                 }
             }
@@ -319,6 +353,9 @@ impl Edit<'_> {
     ) -> Result<Take> {
         if cancel.cancelled() {
             return Err("generation cancelled".into());
+        }
+        if self.replaced.is_some() {
+            return Err("replacement requires an equal length selection".into());
         }
         if self.insertion.is_some() {
             return Err(
@@ -445,6 +482,18 @@ impl Creation {
     }
 }
 
+/// Progress for a generated edit. Music counts refer to the new selection,
+/// audio counts to the entire rendered take, including retained material.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct EditProgress {
+    pub take: usize,
+    pub total_takes: usize,
+    pub target_codes: usize,
+    pub music_codes: usize,
+    pub target_audio_frames: usize,
+    pub audio_frames: usize,
+}
+
 pub struct Composition<'a> {
     pub options: SongOptions,
     pub edit: Option<Edit<'a>>,
@@ -513,6 +562,16 @@ impl Composition<'_> {
         &self,
         session: &mut Session,
         cancel: &Cancellation,
+        publish: impl FnMut(Take) -> Result<()>,
+    ) -> Result<()> {
+        self.run_with_progress(session, cancel, |_| {}, publish)
+    }
+
+    pub fn run_with_progress(
+        &self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        progress: impl Fn(EditProgress) + Sync,
         mut publish: impl FnMut(Take) -> Result<()>,
     ) -> Result<()> {
         self.validate_take()?;
@@ -524,6 +583,22 @@ impl Composition<'_> {
             let music_seed = self.first_music_seed + index as u64;
             let mut info = None;
             let mut pcm = Vec::new();
+            let edit_progress = self.edit.as_ref().map(|edit| EditProgress {
+                take: index + 1,
+                total_takes: self.takes,
+                target_codes: edit.code_count(),
+                music_codes: 0,
+                target_audio_frames: (edit.range.end + edit.base.codes().len()
+                    - edit.suffix_start())
+                    * FRAMES_PER_CODE,
+                audio_frames: 0,
+            });
+            let music = |music_codes| {
+                if let Some(p) = edit_progress {
+                    progress(EditProgress { music_codes, ..p });
+                }
+            };
+            music(0);
             session.run_selection(
                 &opts,
                 false,
@@ -531,10 +606,11 @@ impl Composition<'_> {
                 Some(music_seed),
                 Playback::Wav,
                 cancel,
-                self.edit.as_ref().map_or(
-                    crate::pipeline::Selection::Natural,
-                    crate::pipeline::Selection::Edit,
-                ),
+                self.edit
+                    .as_ref()
+                    .map_or(crate::pipeline::Selection::Natural, |edit| {
+                        crate::pipeline::Selection::Edit(edit, &music)
+                    }),
                 |tokens| {
                     info = Some(Checkpoint {
                         arrangement: opts.arrangement.clone(),
@@ -551,11 +627,21 @@ impl Composition<'_> {
                     Ok(())
                 },
                 |samples| {
+                    if samples.iter().any(|v| !v.is_finite()) {
+                        return Err("non-finite take audio".into());
+                    }
                     pcm.extend(
                         samples
                             .iter()
                             .map(|v| (v.clamp(-1., 1.) * 32767.).round() as i16),
                     );
+                    if let Some(p) = edit_progress {
+                        progress(EditProgress {
+                            music_codes: p.target_codes,
+                            audio_frames: pcm.len() / 2,
+                            ..p
+                        });
+                    }
                     Ok(())
                 },
             )?;
