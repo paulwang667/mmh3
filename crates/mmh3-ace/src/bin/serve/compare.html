@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>版本对比试听 · ACE</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#121519;color:#f1f3ee;font:16px/1.5 system-ui,sans-serif}
+main{margin:auto;max-width:790px;padding:clamp(24px,7vw,70px) 20px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{color:#aab8b8;letter-spacing:.1em;font-size:13px}
+h1{font-size:clamp(26px,5vw,40px);margin:10px 0 28px;overflow-wrap:anywhere}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+section{border:1px solid #3b4247;border-radius:16px;background:#1e2329;padding:16px;min-width:0}
+button,select,input{font:inherit;color:inherit;background:#292f37;border:1px solid #454f5b;border-radius:9px;padding:10px}
+select{width:100%;margin-top:12px;text-overflow:ellipsis}
+button{cursor:pointer;min-width:88px;font-weight:650}
+button:hover{border-color:#b2c4cb}
+button:disabled{opacity:.45;cursor:default}
+.pair button{width:100%;font-size:24px}
+button[aria-pressed=true],#play{background:#abefd5;color:#132720;border-color:transparent}
+#b[aria-pressed=true]{background:#f6c481}
+.transport{margin-top:16px}
+#seek{width:100%;margin:24px 0;padding:0;accent-color:#abefd5}
+label,output,p{color:#bbc5cb;font-size:14px}
+input[type=number]{width:92px;padding:7px}
+input[type=checkbox]{accent-color:#abefd5}
+output,input,small{font-variant-numeric:tabular-nums}
+small{display:block;color:#aab8b8;margin-top:8px}
+@media(max-width:540px){.pair{grid-template-columns:1fr}section{padding:12px}}
+</style>
+<main>
+<header><strong>ACE MUSIC</strong><span>版本对比试听</span></header>
+<h1 id="name">载入工程…</h1>
+<div class="pair">
+<section><button id="a" aria-pressed="true">A</button><select id="left" aria-label="版本 A"></select><small id="am"></small></section>
+<section><button id="b" aria-pressed="false">B</button><select id="right" aria-label="版本 B"></select><small id="bm"></small></section>
+</div>
+<section class="transport">
+<div class="row"><button id="play" disabled>播放</button><output id="clock">0.00 s</output><label><input id="loop" type="checkbox" checked> 循环试听</label></div>
+<input id="seek" type="range" min="0" max="0" step="0.01" value="0" aria-label="播放位置" disabled>
+<div class="row">
+<label>起点（秒） <input id="start" type="number" min="0" step="0.04" value="0"></label>
+<label>终点（秒） <input id="end" type="number" min="0" step="0.04"></label>
+<button id="save" disabled>导出 A/B</button>
+</div>
+</section>
+<p role="status" id="status"></p>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const root = location.pathname.slice(0,-'/compare'.length);
+const sides = [$('a'),$('b')], choices = [$('left'),$('right')];
+const play = $('play'), seek = $('seek'), save = $('save'), statusLine = $('status');
+const tip = '点击按钮或按 A / B 键原位切换。导出时先播放 A，间隔 0.25 秒后播放 B。';
+const operations = {resume:'断点恢复',song:'歌曲生成',render:'草稿生成',generate:'生成',repaint:'局部重绘',
+  replace:'片段替换',arrange:'段落编辑',extend:'续写',insert:'插入段落',reprise:'段落复用',save:'导入'};
+let versions = [], buffers, ctx, nodes = [], side = 0, epoch = 0, offset = 0, started = 0;
+let lo = 0, hi = 0;
+async function get(url, options) {
+  const res = await fetch(url, options);
+  if (!res.ok) throw Error('读取失败，请检查工程中的版本文件。');
+  return res;
+}
+function position() {
+  if (!nodes.length) return offset;
+  const t = offset + Math.max(0,ctx.currentTime-started);
+  return $('loop').checked ? lo + (t-lo)%(hi-lo) : Math.min(t,hi);
+}
+function stop() {
+  offset = position();
+  for (const {source,gain} of nodes) { source.stop(); source.disconnect(); gain.disconnect(); }
+  nodes = [];
+  play.textContent = '播放';
+}
+function select(i) {
+  side = i;
+  sides.forEach((b,n)=>b.setAttribute('aria-pressed',String(n===side)));
+  for (const [n,{gain}] of nodes.entries())
+    gain.gain.setTargetAtTime(n===side ? 1 : 0,ctx.currentTime,0.004);
+}
+function start() {
+  if (offset>=hi || offset<lo) offset = lo;
+  started = ctx.currentTime + 0.02;
+  nodes = buffers.map((buffer,i)=>{
+    const source = ctx.createBufferSource(), gain = ctx.createGain();
+    source.buffer = buffer;
+    source.loop = $('loop').checked;
+    source.loopStart = lo;
+    source.loopEnd = hi;
+    gain.gain.value = i===side ? 1 : 0;
+    source.connect(gain).connect(ctx.destination);
+    source.start(started,offset);
+    if (!source.loop) source.stop(started+hi-offset);
+    return {source,gain};
+  });
+  play.textContent = '暂停';
+}
+function display() {
+  const t = position();
+  if (nodes.length && t>=hi) stop();
+  seek.value = t;
+  $('clock').textContent = t.toFixed(2)+' / '+hi.toFixed(2)+' s';
+  requestAnimationFrame(display);
+}
+function range() {
+  epoch++;
+  stop();
+  lo = $('start').valueAsNumber;
+  hi = $('end').valueAsNumber;
+  const valid = lo>=0 && hi>lo && hi<=Number($('end').max)
+    && [lo,hi].every(t=>Math.abs(t*25-Math.round(t*25))<1e-6);
+  play.disabled = seek.disabled = save.disabled = !valid;
+  statusLine.textContent = valid ? tip : '请选择两版共有的非空区间，时间以 0.04 秒为单位。';
+  if (!valid) return;
+  seek.min = lo; seek.max = hi; offset = lo;
+}
+function change() {
+  stop(); buffers = null; offset = 0;
+  const pair = choices.map((s,i)=>{
+    const v = versions[s.selectedIndex];
+    $(i?'bm':'am').textContent = v.duration.toFixed(2)+' 秒 · '+(operations[v.operation] || v.operation);
+    return v;
+  });
+  const limit = Math.min(...pair.map(v=>v.duration));
+  $('start').max = $('end').max = limit;
+  $('start').value = 0; $('end').value = limit;
+  range();
+  if (pair[0]===pair[1]) {
+    play.disabled = seek.disabled = save.disabled = true;
+    statusLine.textContent = '请选择两个不同版本。';
+  }
+}
+play.onclick = async ()=>{
+  if (nodes.length) return stop();
+  const token = epoch;
+  play.disabled = true;
+  try {
+    ctx ??= new AudioContext({sampleRate:48000});
+    await ctx.resume();
+    if (token!==epoch) return;
+    if (!buffers) {
+      statusLine.textContent = '正在载入两版音频…';
+      const decoded = await Promise.all(choices.map(async s=>{
+        const v = versions[s.selectedIndex];
+        return ctx.decodeAudioData(await (await get(root+'/versions/'+v.id+'.wav')).arrayBuffer());
+      }));
+      if (token!==epoch) return;
+      buffers = decoded;
+    }
+    if (save.disabled) return;
+    statusLine.textContent = tip;
+    start();
+  } catch (e) { if(token===epoch) statusLine.textContent = e.message; }
+  finally { if(token===epoch) play.disabled = save.disabled; }
+};
+seek.oninput = ()=>{
+  const t = +seek.value, resume = nodes.length;
+  stop(); offset = t; if (resume) start();
+};
+$('loop').onchange = ()=>{
+  if (nodes.length) { stop(); offset = +seek.value; start(); }
+};
+choices.forEach(s=>s.onchange = change);
+sides.forEach((b,i)=>b.onclick = ()=>select(i));
+document.addEventListener('keydown',event=>{
+  if (event.altKey || event.ctrlKey || event.metaKey || /INPUT|SELECT/.test(event.target.tagName)) return;
+  const key = event.key.toLowerCase();
+  if (key==='a' || key==='b') select(key==='a' ? 0 : 1);
+});
+save.onclick = async ()=>{
+  const [a,b] = choices.map(s=>Number(s.value));
+  try {
+    const res = await get(root+'/compare.wav',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({a,b,start:lo,end:hi})});
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = 'ACE-'+a+'-'+b+'.wav'; link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+  } catch(e) { statusLine.textContent = e.message; }
+};
+(async()=>{
+  const p = await (await get(root)).json();
+  $('name').textContent = p.name;
+  versions = p.versions.filter(v=>v.kind==='take').reverse();
+  if (versions.length<2) throw Error('工程需要至少两个音频版本才能对比试听。');
+  for (const s of choices) for (const v of versions) s.add(new Option('V'+v.id+' · '+v.label,v.id));
+  const head = Math.max(0,versions.findIndex(v=>v.id===p.head));
+  choices[0].selectedIndex = head; choices[1].selectedIndex = head===0?1:0;
+  for (const id of ['start','end']) $(id).onchange = changeRange;
+  function changeRange() { if (choices[0].value!==choices[1].value) range(); }
+  change(); display();
+})().catch(e=>statusLine.textContent = e.message);
+</script>
+</html>

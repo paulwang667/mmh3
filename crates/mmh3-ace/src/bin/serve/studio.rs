@@ -206,7 +206,12 @@ impl Work {
                 )
             }
             Request::Resume { checkpoint } => {
-                let recovery = studio.recovery(&checkpoint)?;
+                let recovery = match project {
+                    Some(p) if checkpoint.starts_with("song-") => {
+                        p.recovery(&checkpoint).map_err(projects::error)?
+                    }
+                    _ => studio.recovery(&checkpoint)?,
+                };
                 work.song_codes = Some(recovery.target_codes());
                 work.resume = Some((checkpoint, recovery));
                 return Ok(work);
@@ -339,10 +344,16 @@ impl Work {
     ) -> std::result::Result<(), String> {
         let store = state.studio.as_ref().unwrap();
         // Retain the standalone take even on a stale project revision.
-        let mut record = |id: &str| -> std::result::Result<(), String> {
-            if let Some(batch) = &mut batch {
+        let record = |batch: &mut Option<ProjectBatch>,
+                      id: &str,
+                      checkpoint: Option<Recovery>|
+         -> std::result::Result<(), String> {
+            if let Some(batch) = batch {
                 let take = store.load(id).map_err(|e| e.1)?;
-                let version = batch.record(&take)?;
+                let version = match checkpoint {
+                    Some(r) => batch.record_song(&take, r)?,
+                    None => batch.record(&take)?,
+                };
                 job.lock().unwrap().takes.last_mut().unwrap()["version"] = json!(version);
             }
             Ok(())
@@ -367,7 +378,7 @@ impl Work {
                 take.loudness(),
             );
             drop(_writing);
-            record(&id)
+            record(&mut batch, &id, None)
         };
         if let Some((base, operations)) = &self.structure {
             job.lock().unwrap().status = Status::Running;
@@ -393,17 +404,20 @@ impl Work {
             let seed = checkpoint.seed();
             let music_seed = checkpoint.music_seed();
             let duration = checkpoint.target_codes() as f64 / 25.;
-            checkpoint.run(
-                &mut session,
-                &cancel,
-                &store.dir.join(format!("{id}.wav")),
-                progress,
-            )?;
-            let mut j = job.lock().unwrap();
-            j.checkpoint = None;
-            j.published(&id, duration, seed, music_seed, None);
-            drop(j);
-            return record(&id);
+            let path = store.dir.join(format!("{id}.wav"));
+            let held = if checkpoint.checkpoint_id().is_some() {
+                checkpoint.render(&mut session, &cancel, &path, progress)?;
+                Some(checkpoint)
+            } else {
+                checkpoint.run(&mut session, &cancel, &path, progress)?;
+                None
+            };
+            job.lock()
+                .unwrap()
+                .published(&id, duration, seed, music_seed, None);
+            record(&mut batch, &id, held)?;
+            job.lock().unwrap().checkpoint = None;
+            return Ok(());
         }
         let composition = self.composition().map_err(|e| e.1)?;
         let Some(codes) = self.song_codes else {
@@ -428,15 +442,21 @@ impl Work {
             let id = make_id("take");
             let path = store.dir.join(format!("{id}.wav"));
             job.lock().unwrap().progress = Some(Progress::new(index + 1, composition.takes, codes));
-            if self.recoverable {
+            let held = if let Some(b) = &batch {
+                let checkpoint = b.start_song(&composition, index)?;
+                job.lock().unwrap().checkpoint = checkpoint.checkpoint_id();
+                checkpoint.render(&mut session, &cancel, &path, progress)?;
+                Some(checkpoint)
+            } else if self.recoverable {
                 let file = store.dir.join(format!("{id}.ace-resume"));
                 let checkpoint = Recovery::create(&composition, index, &file)?;
                 job.lock().unwrap().checkpoint = Some(id.clone());
                 checkpoint.run(&mut session, &cancel, &path, progress)?;
-                job.lock().unwrap().checkpoint = None;
+                None
             } else {
                 composition.write_song(&mut session, &cancel, index, &path, progress)?;
-            }
+                None
+            };
             job.lock().unwrap().published(
                 &id,
                 codes as f64 / 25.,
@@ -444,7 +464,8 @@ impl Work {
                 composition.first_music_seed + index as u64,
                 None,
             );
-            record(&id)?;
+            record(&mut batch, &id, held)?;
+            job.lock().unwrap().checkpoint = None;
         }
         Ok(())
     }
@@ -741,7 +762,34 @@ impl Studio {
             .strip_prefix("/v1/projects/")
             .or_else(|| (path == "/v1/projects").then_some(""))
         {
-            if method == "GET"
+            if let Some(id) = route.strip_suffix("/compare")
+                && method == "GET"
+            {
+                match self.project(id) {
+                    Ok(_) => {
+                        write_http(
+                            stream,
+                            200,
+                            "text/html; charset=utf-8",
+                            include_bytes!("compare.html"),
+                        );
+                        return true;
+                    }
+                    Err(e) => (e.0, Err(e)),
+                }
+            } else if let Some(id) = route.strip_suffix("/compare.wav")
+                && method == "POST"
+            {
+                match self.comparison(id, body) {
+                    Ok(wav) => {
+                        if file_header(stream, "audio/wav", wav.len() as u64).is_ok() {
+                            let _ = stream.write_all(&wav);
+                        }
+                        return true;
+                    }
+                    Err(e) => (e.0, Err(e)),
+                }
+            } else if method == "GET"
                 && let Some((id, name)) = route.split_once("/versions/")
             {
                 match self.project_file(id, name).and_then(|(file, mime)| {

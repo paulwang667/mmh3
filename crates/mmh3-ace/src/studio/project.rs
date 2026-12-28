@@ -1,5 +1,6 @@
 //! A portable project is a directory of immutable versions and a single
 //! atomically replaced manifest. Only publication holds the writer lock.
+use super::recovery::Origin;
 use super::*;
 use std::{
     collections::BTreeMap,
@@ -42,8 +43,20 @@ pub struct Version {
     pub label: String,
     pub operation: String,
     pub created_ms: u64,
+    // A committed checkpoint must not be offered again after a crash before unlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
     #[serde(flatten)]
     pub data: VersionData,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Autosave {
+    pub parent: Option<u64>,
+    pub updated_ms: u64,
+    pub draft: ProjectDraft,
+    // A running candidate can be published across autosaves alone.
+    since_revision: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +69,8 @@ pub struct ProjectInfo {
     pub redo: Vec<u64>,
     pub updated_ms: u64,
     pub versions: Vec<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autosave: Option<Autosave>,
 }
 
 fn now() -> u64 {
@@ -103,6 +118,12 @@ impl ProjectInfo {
         if self.head.is_some_and(|id| !seen.contains_key(&id)) {
             return Err("unknown current version".into());
         }
+        if let Some(save) = &self.autosave
+            && (save.parent.is_some_and(|id| !seen.contains_key(&id))
+                || save.since_revision > self.revision)
+        {
+            return Err("invalid project autosave".into());
+        }
         let mut parent = self.head;
         for &child in self.redo.iter().rev() {
             if seen.get(&child) != Some(&parent) {
@@ -119,6 +140,25 @@ impl ProjectInfo {
             .map(|i| &self.versions[i])
             .map_err(|_| "unknown version".into())
     }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Comparison {
+    pub a: u64,
+    pub b: u64,
+    #[serde(default)]
+    pub start: f64,
+    pub end: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct ProjectRecovery {
+    pub checkpoint: String,
+    pub parent: Option<u64>,
+    pub label: String,
+    pub music_codes: usize,
+    pub target_codes: usize,
 }
 
 /// Reopen the project to refresh a stale view after a revision conflict.
@@ -141,6 +181,7 @@ impl Project {
                 redo: vec![],
                 updated_ms: now(),
                 versions: vec![],
+                autosave: None,
             },
         };
         let lock = dir.join(".lock");
@@ -204,18 +245,43 @@ impl Project {
         result
     }
 
-    fn commit(&mut self, mut next: ProjectInfo, take: Option<&Take>) -> Result<()> {
+    fn commit(&mut self, next: ProjectInfo, take: Option<&Take>) -> Result<()> {
+        self.write_change(next, take, false)
+    }
+
+    fn write_change(
+        &mut self,
+        mut next: ProjectInfo,
+        take: Option<&Take>,
+        autosaving: bool,
+    ) -> Result<()> {
         let lock = self.dir.join(".lock");
         regular(&lock)?;
         let writer = fs::OpenOptions::new().write(true).open(lock).map_err(io)?;
         writer.lock().map_err(io)?;
-        Self::open(&self.dir)?.check_revision(self.info.revision)?;
-        next.revision = self
-            .info
+        let current = Self::open(&self.dir)?.info;
+        if current.revision != self.info.revision {
+            // Never overwrite a newer working draft while publishing a finished take.
+            if take.is_some()
+                && self.info.revision < current.revision
+                && current
+                    .autosave
+                    .as_ref()
+                    .is_some_and(|s| s.since_revision <= self.info.revision)
+            {
+                next.autosave = current.autosave;
+            } else {
+                return Err("project revision conflict".into());
+            }
+        }
+        next.revision = current
             .revision
             .checked_add(1)
             .ok_or("project revision exhausted")?;
         next.updated_ms = now();
+        if !autosaving && let Some(save) = &mut next.autosave {
+            save.since_revision = next.revision;
+        }
         next.validate()?;
         if let Some(take) = take {
             let path = self.path(next.versions.last().ok_or("missing version")?.id);
@@ -300,6 +366,7 @@ impl Project {
         op: &str,
         data: VersionData,
         take: Option<&Take>,
+        checkpoint: Option<String>,
     ) -> Result<u64> {
         let mut next = self.info.clone();
         let mut id = next.versions.last().map_or(0, |v| v.id);
@@ -311,7 +378,16 @@ impl Project {
                 break;
             }
         }
+        if let VersionData::Draft { draft } = &data
+            && let Some(save) = &next.autosave
+            && save.parent == parent
+            && serde_json::to_value(draft).map_err(|e| e.to_string())?
+                == serde_json::to_value(&save.draft).map_err(|e| e.to_string())?
+        {
+            next.autosave = None;
+        }
         next.versions.push(Version {
+            checkpoint,
             id,
             parent,
             label: name.into(),
@@ -327,6 +403,47 @@ impl Project {
         Ok(id)
     }
 
+    /// Replace the single working draft without changing head, redo or versions.
+    pub fn autosave(&mut self, draft: ProjectDraft) -> Result<()> {
+        draft.composition()?;
+        let mut next = self.info.clone();
+        if let Some(save) = &next.autosave
+            && save.parent != next.head
+        {
+            return Err("autosave belongs to another version".into());
+        }
+        next.autosave = Some(Autosave {
+            parent: next.head,
+            updated_ms: now(),
+            draft,
+            since_revision: next
+                .autosave
+                .as_ref()
+                .map_or(next.revision, |s| s.since_revision),
+        });
+        self.write_change(next, None, true)
+    }
+
+    pub fn recover_draft(&mut self, name: &str) -> Result<u64> {
+        let save = self.info.autosave.clone().ok_or("no autosave")?;
+        save.draft.composition()?;
+        self.append(
+            save.parent,
+            true,
+            name,
+            "recover",
+            VersionData::Draft { draft: save.draft },
+            None,
+            None,
+        )
+    }
+
+    pub fn discard_autosave(&mut self) -> Result<()> {
+        let mut next = self.info.clone();
+        next.autosave.take().ok_or("no autosave")?;
+        self.commit(next, None)
+    }
+
     pub fn save_draft(&mut self, draft: ProjectDraft, name: &str) -> Result<u64> {
         draft.composition()?;
         self.append(
@@ -335,6 +452,7 @@ impl Project {
             name,
             "draft",
             VersionData::Draft { draft },
+            None,
             None,
         )
     }
@@ -347,6 +465,7 @@ impl Project {
             "save",
             take_data(take),
             Some(take),
+            None,
         )
     }
 
@@ -400,7 +519,97 @@ impl Project {
         self.commit(next, None)
     }
 
+    /// Both excerpts use the same sample boundaries. Leave the original levels intact.
+    pub fn compare(&self, request: Comparison) -> Result<Vec<u8>> {
+        if request.a == request.b {
+            return Err("choose two different versions".into());
+        }
+        let duration = |id| match self.info.version(id)?.data {
+            VersionData::Take { duration, .. } => code_index(duration),
+            _ => Err("select a rendered version".into()),
+        };
+        let limit = duration(request.a)?.min(duration(request.b)?);
+        let start = code_index(request.start)?;
+        let end = request.end.map(code_index).transpose()?.unwrap_or(limit);
+        if start >= end || end > limit {
+            return Err("choose a nonempty range inside both versions".into());
+        }
+        const GAP: usize = 48000 * 4 / 4; // 250 ms of PCM16 stereo
+        let bytes = (end - start) * STRIDE * 2;
+        let mut wav = header((2 * bytes + GAP) as u32);
+        wav.reserve(2 * bytes + GAP);
+        for id in [request.a, request.b] {
+            if id == request.b {
+                wav.resize(wav.len() + GAP, 0);
+            }
+            let take = self.load(Some(id))?;
+            let samples = take
+                .pcm()
+                .get(start * STRIDE..end * STRIDE)
+                .ok_or("version duration mismatch")?;
+            wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        }
+        Ok(wav)
+    }
+
+    fn checkpoint_path(&self, id: &str) -> Result<PathBuf> {
+        if !id.starts_with("song-")
+            || id.len() > 96
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("invalid project checkpoint".into());
+        }
+        if self
+            .info
+            .versions
+            .iter()
+            .any(|v| v.checkpoint.as_deref() == Some(id))
+        {
+            return Err("checkpoint already published".into());
+        }
+        Ok(self.dir.join(format!("{id}.ace-resume")))
+    }
+
+    pub fn recovery(&self, id: &str) -> Result<Recovery> {
+        let path = self.checkpoint_path(id)?;
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err("unknown project checkpoint".into());
+        }
+        let checkpoint = Recovery::open(&path)?;
+        let origin = checkpoint.origin().ok_or("missing project origin")?;
+        if origin.id != id {
+            return Err("project checkpoint ID mismatch".into());
+        }
+        if let Some(parent) = origin.parent {
+            self.info.version(parent)?;
+        }
+        Ok(checkpoint)
+    }
+
+    /// Only offer complete, idle checkpoints. Active leases stay with their writers.
+    pub fn recoveries(&self) -> Result<Vec<ProjectRecovery>> {
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(io)? {
+            let name = entry.map_err(io)?.file_name();
+            if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".ace-resume"))
+                && let Ok(r) = self.recovery(id)
+            {
+                let origin = r.origin().unwrap();
+                items.push(ProjectRecovery {
+                    checkpoint: origin.id,
+                    parent: origin.parent,
+                    label: origin.label,
+                    music_codes: r.saved_codes(),
+                    target_codes: r.target_codes(),
+                });
+            }
+        }
+        items.sort_by(|a, b| a.checkpoint.cmp(&b.checkpoint));
+        Ok(items)
+    }
+
     pub fn batch(self, operation: &str, name: Option<&str>) -> Result<ProjectBatch> {
+        let use_original_label = name.is_none() && operation == "resume";
         let name = name.unwrap_or(operation);
         label(name)?;
         label(operation)?;
@@ -409,6 +618,7 @@ impl Project {
             project: self,
             name: name.into(),
             operation: operation.into(),
+            use_original_label,
             first: true,
         })
     }
@@ -429,9 +639,64 @@ pub struct ProjectBatch {
     parent: Option<u64>,
     name: String,
     operation: String,
+    use_original_label: bool,
     first: bool,
 }
 impl ProjectBatch {
+    pub fn start_song(&self, song: &Composition<'_>, index: usize) -> Result<Recovery> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let id = format!("song-{nonce}-{}-{index}", std::process::id());
+        let path = self.project.checkpoint_path(&id)?;
+        Recovery::start(
+            song,
+            index,
+            &path,
+            Some(Origin {
+                id,
+                parent: self.parent,
+                label: self.name.clone(),
+                first: self.first,
+            }),
+        )
+    }
+
+    pub fn recovery(&self, id: &str) -> Result<Recovery> {
+        self.project.recovery(id)
+    }
+
+    /// Keep the original parent, even when the user switched branches after a crash.
+    pub fn record_song(&mut self, take: &Take, checkpoint: Recovery) -> Result<u64> {
+        let origin = checkpoint.origin().ok_or("missing project origin")?;
+        if !checkpoint.belongs_to(&self.project.checkpoint_path(&origin.id)?)
+            || take.seed() != checkpoint.seed()
+            || take.music_seed() != checkpoint.music_seed()
+            || take.codes().len() != checkpoint.target_codes()
+            || take.codes() != checkpoint.saved().1
+        {
+            return Err("take does not match project checkpoint".into());
+        }
+        let name = if self.use_original_label {
+            &origin.label
+        } else {
+            &self.name
+        };
+        let id = self.project.append(
+            origin.parent,
+            origin.first && self.project.info.head == origin.parent,
+            name,
+            &self.operation,
+            take_data(take),
+            Some(take),
+            Some(origin.id),
+        )?;
+        self.first = false;
+        checkpoint.cleanup();
+        Ok(id)
+    }
+
     pub fn record(&mut self, take: &Take) -> Result<u64> {
         let id = self.project.append(
             self.parent,
@@ -440,6 +705,7 @@ impl ProjectBatch {
             &self.operation,
             take_data(take),
             Some(take),
+            None,
         )?;
         self.first = false;
         Ok(id)

@@ -170,6 +170,47 @@ fn project_cli_keeps_branches_after_moving_the_directory() {
 }
 
 #[test]
+fn autosave_keeps_redo_and_recovers_under_the_original_parent() {
+    use mmh3_ace::studio::{Creation, Project, ProjectDraft};
+    let dir = Scratch::new();
+    let path = dir.0.join("work");
+    let draft = ProjectDraft {
+        duration: 4.,
+        options: Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        },
+    };
+    let mut p = Project::create(&path, "Branches").unwrap();
+    p.save_draft(draft.clone(), "first").unwrap();
+    p.save_draft(draft.clone(), "next").unwrap();
+    p.undo().unwrap();
+    p.autosave(draft.clone()).unwrap();
+    let mut p = Project::open(&path).unwrap();
+    assert_eq!(p.info().redo, vec![2]);
+    p.redo(None).unwrap();
+    assert!(p.autosave(draft.clone()).is_err());
+    assert!(p.recover_draft("").is_err());
+    assert!(p.info().autosave.is_some());
+    assert_eq!(p.recover_draft("Recovered").unwrap(), 3);
+    assert_eq!(p.info().version(3).unwrap().parent, Some(1));
+    assert!(p.info().autosave.is_none());
+    let take = dir.fixture("a.wav", 1);
+    let mut batch = Project::open(&path)
+        .unwrap()
+        .batch("generate", None)
+        .unwrap();
+    p.autosave(draft.clone()).unwrap();
+    p.autosave(draft.clone()).unwrap();
+    assert_eq!(batch.record(&take).unwrap(), 4);
+    let mut p = Project::open(&path).unwrap();
+    assert_eq!(p.info().autosave.as_ref().unwrap().parent, Some(3));
+    p.undo().unwrap();
+    p.save_draft(draft, "Explicit save").unwrap();
+    assert!(p.info().autosave.is_none());
+}
+
+#[test]
 fn project_rejects_stale_writes_missing_assets_and_corrupt_history() {
     use mmh3_ace::studio::Project;
     let dir = Scratch::new();
@@ -518,7 +559,17 @@ fn batch_rejects_invalid_settings_or_cancellation_before_inference() {
 #[test]
 #[ignore = "interrupts a child compose process, requires local ACE weights and Metal"]
 fn resume_after_process_exit_matches_uninterrupted_song() {
-    use mmh3_ace::studio::Recovery;
+    verify_interrupted_song(false);
+}
+
+#[test]
+#[ignore = "interrupts a project render, requires local ACE weights and Metal"]
+fn project_crash_recovers_once_and_keeps_the_original_branch() {
+    verify_interrupted_song(true);
+}
+
+fn verify_interrupted_song(project: bool) {
+    use mmh3_ace::studio::{Project, Recovery};
     use std::{
         io::{BufRead, BufReader},
         process::Stdio,
@@ -552,12 +603,16 @@ fn resume_after_process_exit_matches_uninterrupted_song() {
         "--keyscale",
         "C major",
     ];
-    let mut child = command("song", "unfinished")
-        .args(args)
-        .arg("--recoverable")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let path = dir.0.join("work");
+    let mut start = command("song", "unfinished");
+    start.args(args);
+    if project {
+        Project::create(&path, "Project").unwrap();
+        start.args(["--project", "work", "--label", "Interrupted"]);
+    } else {
+        start.arg("--recoverable");
+    }
+    let mut child = start.stderr(Stdio::piped()).spawn().unwrap();
     let stream = BufReader::new(child.stderr.take().unwrap());
     for line in stream.lines() {
         let line = line.unwrap();
@@ -567,15 +622,27 @@ fn resume_after_process_exit_matches_uninterrupted_song() {
         }
     }
     assert!(!child.wait().unwrap().success());
-    let file = dir.0.join("unfinished/take-001.ace-resume");
+    let mut resume = command("resume", "continued");
+    let file = if project {
+        let mut p = Project::open(&path).unwrap();
+        let pending = p.recoveries().unwrap();
+        assert_eq!(pending.len(), 1);
+        let id = &pending[0].checkpoint;
+        assert_eq!(pending[0].label, "Interrupted");
+        p.save(&dir.fixture("other.wav", 7), "Another branch")
+            .unwrap();
+        resume.args(["--project", "work", "--checkpoint", id]);
+        path.join(format!("{id}.ace-resume"))
+    } else {
+        let file = dir.0.join("unfinished/take-001.ace-resume");
+        resume.arg("--checkpoint").arg(&file);
+        file
+    };
+    let interrupted_bytes = fs::read(&file).unwrap();
     assert!(!dir.0.join("unfinished/take-001.wav").exists());
     let saved = Recovery::open(&file).unwrap().saved_codes();
     assert!((50..100).contains(&saved));
-    let output = command("resume", "continued")
-        .arg("--checkpoint")
-        .arg(&file)
-        .output()
-        .unwrap();
+    let output = resume.output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -599,6 +666,18 @@ fn resume_after_process_exit_matches_uninterrupted_song() {
     assert_eq!(resumed.codes(), original.codes());
     assert!(resumed.pcm() == original.pcm());
     assert_eq!(resumed.condition(), original.condition());
+    if project {
+        let p = Project::open(&path).unwrap();
+        assert_eq!(p.info().head, Some(1));
+        let version = p.info().version(2).unwrap();
+        assert_eq!(version.parent, None);
+        assert_eq!(version.label, "Interrupted");
+        assert!(p.load(Some(2)).unwrap().pcm() == original.pcm());
+        // Simulate a process killed after manifest publication but before cleanup.
+        fs::write(file, interrupted_bytes).unwrap();
+        assert!(p.recoveries().unwrap().is_empty());
+        assert!(p.recovery(version.checkpoint.as_ref().unwrap()).is_err());
+    }
 }
 
 #[test]

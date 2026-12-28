@@ -22,7 +22,86 @@ pub(super) fn run(mut iter: impl Iterator<Item = String>) -> Result<()> {
     }
     let mut project = open(&mut args)?;
     match action.as_str() {
-        "show" => args.finish()?,
+        "show" => {
+            args.finish()?;
+            let mut info = serde_json::json!(project.info());
+            info["recoveries"] = serde_json::json!(project.recoveries()?);
+            println!("{info}");
+            return Ok(());
+        }
+        "autosave" => {
+            let file = args.required("--draft-file")?;
+            let watch = args.take("--watch").is_some();
+            args.finish()?;
+            let mut previous = None;
+            loop {
+                let bytes = fs::read(&file).map_err(|e| format!("{file}: {e}"));
+                if previous.as_ref() != Some(&bytes) {
+                    let draft = bytes
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|b| {
+                            serde_json::from_slice::<mmh3_ace::studio::ProjectDraft>(b)
+                                .map_err(|e| e.to_string())
+                        })
+                        .and_then(|draft| {
+                            if watch {
+                                draft.composition()?;
+                            }
+                            Ok(draft)
+                        });
+                    match draft {
+                        Ok(draft) => {
+                            project.autosave(draft)?;
+                            if !watch {
+                                break;
+                            }
+                            eprintln!("autosaved revision {}", project.info().revision);
+                        }
+                        Err(e) if watch => eprintln!("skipped invalid draft: {e}"),
+                        Err(e) => return Err(e),
+                    }
+                    previous = Some(bytes);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        "recover" => {
+            let label = args.take("--label");
+            args.finish()?;
+            project.recover_draft(label.as_deref().unwrap_or("Recovered draft"))?;
+        }
+        "discard" => {
+            let id = args.take("--checkpoint");
+            args.finish()?;
+            if let Some(id) = id {
+                project.recovery(&id)?.discard()?;
+            } else {
+                project.discard_autosave()?;
+            }
+        }
+        "compare" => {
+            let request = mmh3_ace::studio::Comparison {
+                a: args.number("--a")?.ok_or("--a is required")?,
+                b: args.number("--b")?.ok_or("--b is required")?,
+                start: args.number("--start")?.unwrap_or(0.),
+                end: args.number("--end")?,
+            };
+            let out = args.required("--out")?;
+            args.finish()?;
+            let audio = project.compare(request)?;
+            use std::io::Write;
+            let mut file = fs::File::create_new(&out).map_err(|e| e.to_string())?;
+            if let Err(e) = file.write_all(&audio) {
+                let _ = fs::remove_file(&out);
+                return Err(e.to_string());
+            }
+            println!(
+                "{}",
+                serde_json::json!({"wav":out,"a":request.a,"b":request.b})
+            );
+            return Ok(());
+        }
         "save" => {
             let path = args.required("--base")?;
             let label = args.required("--label")?;
@@ -71,14 +150,17 @@ pub(super) fn run(mut iter: impl Iterator<Item = String>) -> Result<()> {
 
 pub(super) fn record(
     batch: &mut Option<ProjectBatch>,
+    checkpoint: Option<Recovery>,
     path: &Path,
     mut report: serde_json::Value,
 ) -> Result<()> {
     if let Some(batch) = batch {
         let take = Take::load(path)?;
-        let version = batch
-            .record(&take)
-            .map_err(|e| format!("{} saved, project unchanged: {e}", path.display()))?;
+        let version = match checkpoint {
+            Some(r) => batch.record_song(&take, r),
+            None => batch.record(&take),
+        }
+        .map_err(|e| format!("{} saved, project unchanged: {e}", path.display()))?;
         report["version"] = version.into();
     }
     println!("{report}");

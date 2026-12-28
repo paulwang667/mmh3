@@ -11,8 +11,18 @@ use std::{
 const LIMIT: u64 = 64 * 1024 * 1024;
 const MAGIC: &[u8] = b"ACE-R1\n";
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Origin {
+    pub id: String,
+    pub parent: Option<u64>,
+    pub label: String,
+    pub first: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     options: SongOptions,
     music_seed: u64,
     nfe: usize,
@@ -62,11 +72,21 @@ fn io(e: std::io::Error) -> String {
 
 impl Recovery {
     pub fn create(song: &Composition<'_>, index: usize, path: &Path) -> Result<Self> {
+        Self::start(song, index, path, None)
+    }
+
+    pub(super) fn start(
+        song: &Composition<'_>,
+        index: usize,
+        path: &Path,
+        origin: Option<Origin>,
+    ) -> Result<Self> {
         let total = song.song_codes()?;
         if index >= song.takes {
             return Err("invalid take index".into());
         }
         let state = State {
+            origin,
             options: song.options.clone(),
             music_seed: song.first_music_seed + index as u64,
             nfe: song.nfe,
@@ -176,6 +196,18 @@ impl Recovery {
         result
     }
 
+    pub(super) fn origin(&self) -> Option<Origin> {
+        self.state.borrow().origin.clone()
+    }
+
+    pub(super) fn belongs_to(&self, path: &Path) -> bool {
+        self.path == path
+    }
+
+    pub fn checkpoint_id(&self) -> Option<String> {
+        self.origin().map(|o| o.id)
+    }
+
     pub fn target_codes(&self) -> usize {
         self.total
     }
@@ -229,16 +261,35 @@ impl Recovery {
         path: &Path,
         progress: impl Fn(SongProgress) + Sync,
     ) -> Result<()> {
+        if self.origin().is_some() {
+            return Err("resume this checkpoint through its project".into());
+        }
+        self.render(session, cancel, path, progress)?;
+        self.cleanup();
+        Ok(())
+    }
+
+    /// Keep the lease until the caller has also committed the project version.
+    pub fn render(
+        &self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        path: &Path,
+        progress: impl Fn(SongProgress) + Sync,
+    ) -> Result<()> {
         let song = self.state.borrow().composition();
-        let result = song.write_inner(session, cancel, 0, path, Some(&self), progress);
+        let result = song.write_inner(session, cancel, 0, path, Some(self), progress);
         if let Err(e) = result {
             self.commit(false).map_err(|err| format!("{e} ({err})"))?;
             return Err(e);
         }
+        Ok(())
+    }
+
+    pub(super) fn cleanup(self) {
         // A published WAV/session pair remains a success if cleanup fails.
         if let Err(e) = self.discard() {
             eprintln!("song published but recovery cleanup failed: {e}");
         }
-        Ok(())
     }
 }

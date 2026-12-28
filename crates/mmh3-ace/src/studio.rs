@@ -5,7 +5,10 @@ mod arrangement;
 pub use arrangement::{Arrangement, Section};
 mod loudness;
 mod project;
-pub use project::{Project, ProjectBatch, ProjectDraft, ProjectInfo, Version, VersionData};
+pub use project::{
+    Autosave, Comparison, Project, ProjectBatch, ProjectDraft, ProjectInfo, ProjectRecovery,
+    Version, VersionData,
+};
 mod recovery;
 pub use recovery::Recovery;
 mod song;

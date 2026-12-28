@@ -14,15 +14,24 @@ enum Change {
     Save { take: String, label: String },
     Draft { draft: ProjectDraft, label: String },
     Rename { version: Option<u64>, name: String },
+    Autosave { draft: ProjectDraft },
+    Recover { label: Option<String> },
+    Discard { checkpoint: Option<String> },
     Undo {},
     Redo { version: Option<u64> },
     Checkout { version: u64 },
 }
 
-fn error(e: String) -> Failure {
+pub(super) fn error(e: String) -> Failure {
     match e.as_str() {
-        "project revision conflict" | "nothing to redo" | "no current version" => (409, e),
-        "unknown version" => (404, e),
+        "recovery already in use"
+        | "checkpoint already published"
+        | "no autosave"
+        | "autosave belongs to another version"
+        | "project revision conflict"
+        | "nothing to redo"
+        | "no current version" => (409, e),
+        "unknown project checkpoint" | "unknown version" => (404, e),
         _ if e.starts_with("project storage:") => (500, "project storage error".into()),
         _ => invalid(e),
     }
@@ -45,6 +54,7 @@ fn check(p: &Project, body: &mut Value) -> Result<()> {
 fn describe(id: &str, project: &Project) -> Value {
     let mut data = json!(project.info());
     data["id"] = json!(id);
+    data["compare"] = json!(format!("/v1/projects/{id}/compare"));
     for v in data["versions"].as_array_mut().unwrap() {
         if v["kind"] == "take" {
             let prefix = format!("/v1/projects/{id}/versions/{}", v["id"]);
@@ -56,7 +66,12 @@ fn describe(id: &str, project: &Project) -> Value {
 }
 
 impl Studio {
-    fn project(&self, id: &str) -> Result<Project> {
+    pub(super) fn comparison(&self, id: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let request = serde_json::from_slice(body).map_err(|e| invalid(e.to_string()))?;
+        self.project(id)?.compare(request).map_err(error)
+    }
+
+    pub(super) fn project(&self, id: &str) -> Result<Project> {
         Self::valid_id(id)?;
         let path = self.dir.join(format!("{id}.ace-project"));
         if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -91,7 +106,7 @@ impl Studio {
                     {
                         let info = p.info();
                         projects.push(json!({"id":id,"name":info.name,"head":info.head,"revision":info.revision,
-                            "version_count":info.versions.len(),"updated_ms":info.updated_ms}));
+                            "has_autosave":info.autosave.is_some(),"version_count":info.versions.len(),"updated_ms":info.updated_ms}));
                     }
                 }
                 projects.sort_by(|a, b| {
@@ -102,24 +117,43 @@ impl Studio {
                 });
                 Ok(json!({"projects":projects}))
             }
-            ("GET", [id]) => Ok(describe(id, &self.project(id)?)),
+            ("GET", [id]) => {
+                let p = self.project(id)?;
+                let mut data = describe(id, &p);
+                data["recoveries"] = json!(p.recoveries().map_err(error)?);
+                Ok(data)
+            }
             ("POST", [id]) => {
                 let mut p = self.project(id)?;
                 let mut body = decode()?;
                 check(&p, &mut body)?;
-                match parse(body)? {
+                let change = parse(body)?;
+                if let Change::Draft { draft, .. } | Change::Autosave { draft } = &change
+                    && (draft.options.takes.is_some_and(|n| n > 16)
+                        || draft.options.nfe.is_some_and(|n| n > 128))
+                {
+                    return Err(invalid(
+                        "HTTP limits are 16 takes and 128 evaluations".into(),
+                    ));
+                }
+                match change {
                     Change::Save { take, label } => {
                         p.save(&self.load(&take)?, &label).map_err(error)?;
                     }
                     Change::Draft { draft, label } => {
-                        if draft.options.takes.is_some_and(|n| n > 16)
-                            || draft.options.nfe.is_some_and(|n| n > 128)
-                        {
-                            return Err(invalid(
-                                "HTTP limits are 16 takes and 128 evaluations".into(),
-                            ));
-                        }
                         p.save_draft(draft, &label).map_err(error)?;
+                    }
+                    Change::Autosave { draft } => p.autosave(draft).map_err(error)?,
+                    Change::Recover { label } => {
+                        p.recover_draft(label.as_deref().unwrap_or("Recovered draft"))
+                            .map_err(error)?;
+                    }
+                    Change::Discard { checkpoint } => {
+                        if let Some(id) = checkpoint {
+                            p.recovery(&id).map_err(error)?.discard().map_err(error)?;
+                        } else {
+                            p.discard_autosave().map_err(error)?;
+                        }
                     }
                     Change::Undo {} => p.undo().map_err(error)?,
                     Change::Redo { version } => p.redo(version).map_err(error)?,

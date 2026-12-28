@@ -89,6 +89,147 @@ fn new_project(state: &Arc<State>) -> String {
 }
 
 #[test]
+fn autosaved_draft_survives_a_restart_and_conflicting_writes() {
+    let dir = Fixture::new();
+    let state = dir.state();
+    let url = new_project(&state);
+    let save = |revision, caption: &str| {
+        json!({"action":"autosave","revision":revision,
+        "draft":{"duration":4,"options":{"caption":caption}}})
+    };
+    request(&state, &url, Some(save(0, "one")), 200);
+    request(&state, &url, Some(save(1, "two")), 200);
+    request(&state, &url, Some(save(1, "stale")), 409);
+    let mut invalid = save(2, "oversized");
+    invalid["draft"]["options"]["nfe"] = json!(129);
+    request(&state, &url, Some(invalid), 400);
+    drop(state);
+    let state = dir.state();
+    let p = json_request(&state, &url, None, 200);
+    assert_eq!(p["autosave"]["draft"]["options"]["caption"], "two");
+    assert_eq!(p["versions"], json!([]));
+    assert_eq!(p["revision"], 2);
+    assert_eq!(
+        json_request(&state, "/v1/projects", None, 200)["projects"][0]["has_autosave"],
+        true
+    );
+    let r = json_request(
+        &state,
+        &url,
+        Some(json!({"action":"recover","label":"Recovered","revision":2})),
+        200,
+    );
+    assert!(r["autosave"].is_null());
+    assert_eq!(r["versions"][0]["draft"], p["autosave"]["draft"]);
+    request(&state, &url, Some(json!({"action":"recover"})), 409);
+    request(&state, &url, Some(save(3, "discard me")), 200);
+    let done = json_request(
+        &state,
+        &url,
+        Some(json!({"action":"discard","revision":4})),
+        200,
+    );
+    assert_eq!(done["head"], 1);
+    assert!(done["autosave"].is_null());
+}
+
+#[test]
+fn project_comparison_uses_identical_ranges_and_preserves_history() {
+    let dir = Fixture::new();
+    dir.tone("a", 2000., 3);
+    dir.tone("b", 5000., 7);
+    let state = dir.state();
+    let url = new_project(&state);
+    for id in ["a", "b"] {
+        request(
+            &state,
+            &url,
+            Some(json!({"action":"save","take":id,"label":id})),
+            200,
+        );
+    }
+    request(&state, &url, Some(json!({"action":"undo"})), 200);
+    let before = json_request(&state, &url, None, 200);
+    let html = request(&state, before["compare"].as_str().unwrap(), None, 200);
+    assert!(String::from_utf8(html).unwrap().contains("AudioContext"));
+    let endpoint = format!("{url}/compare.wav");
+    let wav = request(
+        &state,
+        &endpoint,
+        Some(json!({"a":1,"b":2,"start":0.2,"end":0.6})),
+        200,
+    );
+    let mut expected = wav_header(2 * 76800 + 48000);
+    for id in ["a", "b"] {
+        if id == "b" {
+            expected.resize(expected.len() + 48000, 0);
+        }
+        let data = request(&state, &format!("/v1/takes/{id}.wav"), None, 200);
+        expected.extend(&data[44 + 38400..44 + 115200]);
+    }
+    assert!(wav == expected);
+    for body in [
+        json!({"a":1,"b":1}),
+        json!({"a":1,"b":2,"start":0.11}),
+        json!({"a":1,"b":2,"end":1.04}),
+        json!({"a":1,"b":2,"end":0.}),
+    ] {
+        request(&state, &endpoint, Some(body), 400);
+    }
+    request(&state, &endpoint, Some(json!({"a":2,"b":99})), 404);
+    assert_eq!(json_request(&state, &url, None, 200), before);
+}
+
+#[test]
+fn project_checkpoint_lease_is_private_and_survives_queued_cancellation() {
+    use mmh3_ace::studio::{Creation, Project};
+    let dir = Fixture::new();
+    let state = dir.state();
+    let url = new_project(&state);
+    let id = url.split('/').next_back().unwrap();
+    let p = Project::open(&dir.0.join(format!("{id}.ace-project"))).unwrap();
+    let batch = p.batch("song", Some("pending")).unwrap();
+    let song = Creation {
+        caption: Some("piano".into()),
+        ..Default::default()
+    }
+    .compose(None, Some(4.), 0)
+    .unwrap();
+    let pending = batch.start_song(&song, 0).unwrap();
+    let key = pending.checkpoint_id().unwrap();
+    let resume = json!({"action":"resume","checkpoint":key});
+    let jobs = format!("{url}/compositions");
+    request(&state, &jobs, Some(resume.clone()), 409);
+    assert_eq!(
+        json_request(&state, &url, None, 200)["recoveries"],
+        json!([])
+    );
+    drop(pending);
+    let state = dir.state();
+    let info = json_request(&state, &url, None, 200);
+    assert_eq!(info["recoveries"][0]["checkpoint"], key);
+    request(
+        &state,
+        &format!("{}/compositions", new_project(&state)),
+        Some(resume.clone()),
+        404,
+    );
+    request(&state, JOBS, Some(resume.clone()), 404);
+    let _busy = state.session.lock().unwrap();
+    let job = json_request(&state, &jobs, Some(resume), 202);
+    let path = format!("{JOBS}/{}", job["id"].as_str().unwrap());
+    let discard = json!({"action":"discard","checkpoint":key});
+    request(&state, &url, Some(discard.clone()), 409);
+    request(&state, &format!("{path}/cancel"), Some(json!({})), 200);
+    wait(&state, &path, "cancelled");
+    request(&state, &url, Some(discard), 200);
+    assert_eq!(
+        json_request(&state, &url, None, 200)["recoveries"],
+        json!([])
+    );
+}
+
+#[test]
 fn project_history_survives_restart_and_branches_without_models() {
     let dir = Fixture::new();
     let state = dir.state();

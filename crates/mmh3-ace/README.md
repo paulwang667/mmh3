@@ -308,6 +308,99 @@ Rust callers can use `studio::Project::create` and `Project::open`,
 `save_draft`, `draft`, `save`, `load`, `undo`, `redo` and `checkout`.
 Use `Project::batch` and `ProjectBatch::record` for sibling candidates.
 
+### Autosave and crash recovery
+
+Each project has one working draft in `project.json`. The CLI can watch a
+draft JSON file while you edit it. Run this in a separate terminal and
+stop it with Ctrl-C before recovering or discarding the draft.
+
+```sh
+app=target/release/compose
+p=Sketch.ace-project
+$app project create --project "$p" --name Sketch
+cp crates/mmh3-ace/examples/project-draft.json working.json
+$app project autosave --project "$p" --draft-file working.json --watch
+```
+
+The watcher checks for changes every 500 ms. Only valid, complete drafts
+replace the last save. Temporary parse errors are reported and retried on
+the next change. A revision conflict or storage failure stops the watcher.
+Omit `--watch` to save once. Each write advances the revision and preserves
+the selected version, undo history and redo stack. A running take can still
+publish across draft autosaves alone. Other competing changes cause a
+revision conflict.
+
+```sh
+$app project show --project "$p" | jq '{autosave,recoveries,revision}'
+$app project recover --project "$p" --label "Recovered sketch"
+$app render --project "$p" --out-dir rendered
+```
+
+Recovery creates and selects a draft version under the original parent.
+Saving the identical draft explicitly under that parent also clears the
+working copy. A draft on another parent cannot overwrite the pending
+autosave. Use `project discard --project "$p"` to remove only the working
+copy. After a restart, check for a pending save before starting a new watcher.
+
+Project `song` and `render` automatically checkpoint the active candidate
+inside the project before planning, after planning, at music code 1, every
+25 codes and at the final code. On cancellation or process exit, reopen
+the project and pick an idle checkpoint from `recoveries`. A fresh output
+directory is required. Previously published candidates remain in history.
+The remaining unstarted candidates are not queued again. Short generation
+and edit jobs only save completed takes.
+
+```sh
+$app project show --project "$p" | jq '.recoveries'
+# Use an ID from the list for either resume or discard.
+$app resume --project "$p" --checkpoint "$id" --out-dir continued
+# To abandon a pending candidate instead
+$app project discard --project "$p" --checkpoint "$id"
+```
+
+Resuming reconstructs the saved music prefix and renders fresh audio.
+The result keeps its original parent. The first candidate becomes current
+only if that parent is still selected. A project checkpoint stays locked
+until publication and is removed after the version is committed. If the
+process exits between these steps, the recorded ID prevents duplicate
+recovery. Keep the whole project directory together, including any
+`song-*.ace-resume` files. Only open trusted project files.
+
+HTTP clients should send a valid draft after edits, including the most
+recent revision. The server only sees edits sent to it. Read
+`GET /v1/projects/{id}` for `autosave`, idle `recoveries` and the comparison URL.
+The project list flags entries with `has_autosave`. The following requests
+use `$project` from the HTTP example above. Choose the action appropriate
+to the pending work.
+
+```sh
+jq --argjson rev "$revision" '{action:"autosave",draft:.,revision:$rev}' working.json |
+  curl -fsS "$project" --json @-
+curl -fsS "$project" --json '{"action":"recover","label":"Recovered sketch"}'
+curl -fsS "$project" --json '{"action":"discard"}'
+curl -fsS "$project/compositions" --json '{"action":"resume","checkpoint":"CHECKPOINT_ID"}'
+curl -fsS "$project" --json '{"action":"discard","checkpoint":"CHECKPOINT_ID"}'
+```
+
+### Compare rendered versions
+
+Open `/v1/projects/{id}/compare` on the local studio server. Choose two
+audio versions, set an optional interval and press play. The A and B
+buttons or keyboard keys switch between two synchronized audio sources.
+Use the shared playhead to seek, loop a section, or download a comparison.
+The browser loads both recordings into memory. No model or checkout is
+needed, and the current version and redo history stay unchanged.
+
+```sh
+$app project compare --project River.ace-project --a 2 --b 4 --start 0 --end 4 --out AB.wav
+curl -fsS "$project/compare.wav" --json '{"a":2,"b":4,"start":0,"end":4}' -o AB-http.wav
+```
+
+Export uses the original 48 kHz stereo PCM of A, 250 ms of silence, then
+the same interval of B at the original level. Times are seconds on the
+0.04 s grid. The default interval starts at zero and ends at the shorter
+duration. Invalid ranges, drafts and identical version IDs are rejected.
+
 ## Melody, lyrics and timed sections
 
 The [example arrangement](examples/arrangement.json) has a four-second piano
@@ -530,7 +623,8 @@ cargo test --release -p mmh3-ace --bin serve resident_song_previews -- --ignored
 
 ### Recovering an interrupted song
 
-Opt in when starting an exact-duration song. Each started candidate has
+For a standalone exact-duration song, opt in at submission. Projects enable
+this automatically as described above. Each started candidate has
 its own recovery file. Use a new output directory for a resumed take.
 
 ```sh

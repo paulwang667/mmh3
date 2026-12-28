@@ -17,6 +17,11 @@ compose project create --project NEW_DIR --name NAME
 compose project show|undo|redo|checkout --project DIR [--version N]
 compose project save --project DIR --base TAKE.wav --label NAME
 compose project draft --project DIR --draft-file FILE.json --label NAME
+compose project autosave --project DIR --draft-file FILE.json [--watch]
+compose project recover --project DIR [--label NAME]
+compose project discard --project DIR [--checkpoint ID]
+compose project compare --project DIR --a N --b N [--start SEC] [--end SEC] --out FILE.wav
+compose resume --project DIR --checkpoint ID [--models-root DIR] --out-dir NEW_DIR
 compose project rename --project DIR --name NAME [--version N]
 compose project export --project DIR [--version N] --out-dir NEW_DIR
 compose render --project DIR --out-dir NEW_DIR [--recoverable]
@@ -60,7 +65,7 @@ impl Args {
             }
             let val = if matches!(
                 key.as_str(),
-                "--abc" | "--recoverable" | "--no-match-loudness"
+                "--watch" | "--abc" | "--recoverable" | "--no-match-loudness"
             ) {
                 String::new()
             } else {
@@ -111,6 +116,7 @@ fn publish(
     take.save(&path)?;
     project::record(
         batch,
+        None,
         &path,
         serde_json::json!({"take":number,"wav":path,"seed":take.seed(),
         "music_seed":take.music_seed(),"duration":take.seconds(),"loudness":take.loudness()}),
@@ -198,7 +204,17 @@ fn run() -> Result<()> {
     let recoverable =
         matches!(command.as_str(), "song" | "render") && args.take("--recoverable").is_some();
     if command == "resume" {
-        let checkpoint = Recovery::open(Path::new(&args.required("--checkpoint")?))?;
+        let id = args.required("--checkpoint")?;
+        let checkpoint = match &batch {
+            Some(b) if id.starts_with("song-") && !id.contains('.') => b.recovery(&id)?,
+            _ => {
+                let r = Recovery::open(Path::new(&id))?;
+                if r.checkpoint_id().is_some() {
+                    return Err("resume with --project and its checkpoint ID".into());
+                }
+                r
+            }
+        };
         let root = PathBuf::from(
             args.take("--models-root")
                 .unwrap_or_else(|| "ace-music/models".into()),
@@ -211,14 +227,19 @@ fn run() -> Result<()> {
         let music_seed = checkpoint.music_seed();
         create()?;
         eprintln!("resuming {restored}/{total} music codes");
-        checkpoint.run(
-            &mut Session::new(&root, false),
-            &Cancellation::default(),
-            &path,
-            |event| report(1, total, event),
-        )?;
+        let mut session = Session::new(&root, false);
+        let cancel = Cancellation::default();
+        let progress = |event| report(1, total, event);
+        let held = if checkpoint.checkpoint_id().is_some() {
+            checkpoint.render(&mut session, &cancel, &path, progress)?;
+            Some(checkpoint)
+        } else {
+            checkpoint.run(&mut session, &cancel, &path, progress)?;
+            None
+        };
         return project::record(
             &mut batch,
+            held,
             &path,
             serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored}),
         );
@@ -339,16 +360,24 @@ fn run() -> Result<()> {
             let number = index + 1;
             let path = out.join(format!("take-{number:03}.wav"));
             let progress = |event| report(number, codes, event);
-            if recoverable {
+            let held = if let Some(b) = &batch {
+                let checkpoint = b.start_song(&job, index)?;
+                eprintln!("project checkpoint {}", checkpoint.checkpoint_id().unwrap());
+                checkpoint.render(&mut session, &cancel, &path, progress)?;
+                Some(checkpoint)
+            } else if recoverable {
                 let file = path.with_extension("ace-resume");
                 let checkpoint = Recovery::create(&job, index, &file)?;
                 eprintln!("recovery {}", file.display());
                 checkpoint.run(&mut session, &cancel, &path, progress)?;
+                None
             } else {
                 job.write_song(&mut session, &cancel, index, &path, progress)?;
-            }
+                None
+            };
             project::record(
                 &mut batch,
+                held,
                 &path,
                 serde_json::json!({"take":number,"wav":path,"duration":codes as f64/25.,"seed":job.options.seed,"music_seed":job.first_music_seed+index as u64}),
             )?;
