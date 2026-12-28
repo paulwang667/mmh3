@@ -230,6 +230,68 @@ fn project_checkpoint_lease_is_private_and_survives_queued_cancellation() {
 }
 
 #[test]
+fn queued_project_edits_survive_cancellation_before_planning() {
+    let dir = Fixture::new();
+    dir.tone("base", 1500., 7);
+    let state = dir.state();
+    let url = new_project(&state);
+    request(
+        &state,
+        &url,
+        Some(json!({"action":"save","take":"base","label":"Base"})),
+        200,
+    );
+    let jobs = format!("{url}/compositions");
+    for (action, mut body, codes) in [
+        ("repaint", json!({"start":0.2,"end":0.8,"seconds":1.2}), 30),
+        ("extend", json!({"seconds":2}), 50),
+        ("song", json!({"duration":4}), 100),
+        ("generate", json!({"duration":4}), 100),
+    ] {
+        body["action"] = json!(action);
+        body["options"] = json!({"caption":"instrumental","takes":3,"music_seed":91});
+        let state = dir.state();
+        let busy = state.session.lock().unwrap();
+        let queued = json_request(&state, &jobs, Some(body), 202);
+        let id = queued["checkpoint"].as_str().unwrap();
+        let path = format!("{JOBS}/{}", queued["id"].as_str().unwrap());
+        assert_eq!(queued["progress"]["total_takes"], 3);
+        assert_eq!(queued["progress"]["target_codes"], codes);
+        request(
+            &state,
+            &jobs,
+            Some(json!({"action":"resume","checkpoint":id})),
+            409,
+        );
+        request(&state, &format!("{path}/cancel"), Some(json!({})), 200);
+        wait(&state, &path, "cancelled");
+        drop(busy);
+        drop(state);
+        let state = dir.state();
+        let p = json_request(&state, &url, None, 200);
+        let r = &p["recoveries"][0];
+        assert_eq!(r["checkpoint"], id);
+        assert_eq!(r["operation"], action);
+        assert_eq!(r["parent"], 1);
+        assert_eq!(r["candidate"], 1);
+        assert_eq!(r["total_takes"], 3);
+        assert_eq!(r["music_codes"], 0);
+        assert_eq!(r["target_codes"], codes);
+        assert_eq!(r["music_seed"], 91);
+        request(
+            &state,
+            &url,
+            Some(json!({"action":"discard","checkpoint":id})),
+            200,
+        );
+        assert_eq!(
+            json_request(&state, &url, None, 200)["recoveries"],
+            json!([])
+        );
+    }
+}
+
+#[test]
 fn project_history_survives_restart_and_branches_without_models() {
     let dir = Fixture::new();
     let state = dir.state();

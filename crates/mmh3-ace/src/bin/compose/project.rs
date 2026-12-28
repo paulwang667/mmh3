@@ -148,19 +148,56 @@ pub(super) fn run(mut iter: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn run_pending(
+    mut batch: ProjectBatch,
+    mut checkpoint: Recovery,
+    root: &Path,
+    out: &Path,
+) -> Result<()> {
+    let total = checkpoint.total_takes();
+    let mut session = Session::new(root, total > 1);
+    let cancel = Cancellation::default();
+    eprintln!("project checkpoint {}", checkpoint.checkpoint_id().unwrap());
+    loop {
+        let number = checkpoint.candidate();
+        let restored = checkpoint.saved_codes();
+        let codes = checkpoint.target_codes();
+        let path = out.join(format!("take-{number:03}.wav"));
+        eprintln!("candidate {number}/{total}, restored {restored}/{codes} music codes");
+        let take = batch.render_candidate(
+            &checkpoint,
+            &mut session,
+            &cancel,
+            &path,
+            |event| report(number, codes, event),
+            report_edit,
+        )?;
+        let (version, next) = batch
+            .record_candidate(&take, checkpoint)
+            .map_err(|e| format!("{} saved, project publication: {e}", path.display()))?;
+        println!(
+            "{}",
+            serde_json::json!({"take":number,"total_takes":total,"version":version,
+            "wav":path,"duration":take.seconds(),"seed":take.seed(),"music_seed":take.music_seed(),
+            "loudness":take.loudness(),"restored_codes":restored})
+        );
+        match next {
+            Some(r) => checkpoint = r,
+            None => return Ok(()),
+        }
+    }
+}
+
 pub(super) fn record(
     batch: &mut Option<ProjectBatch>,
-    checkpoint: Option<Recovery>,
     path: &Path,
     mut report: serde_json::Value,
 ) -> Result<()> {
     if let Some(batch) = batch {
         let take = Take::load(path)?;
-        let version = match checkpoint {
-            Some(r) => batch.record_song(&take, r),
-            None => batch.record(&take),
-        }
-        .map_err(|e| format!("{} saved, project unchanged: {e}", path.display()))?;
+        let version = batch
+            .record(&take)
+            .map_err(|e| format!("{} saved, project unchanged: {e}", path.display()))?;
         report["version"] = version.into();
     }
     println!("{report}");

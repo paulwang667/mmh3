@@ -281,7 +281,7 @@ pub fn generate_tokens(
     opts: &SongOptions,
 ) -> MR<SongTokens> {
     let plan = prepare_plan(lm, tok, opts)?;
-    sample_music(lm, drafter, bounds, opts, &plan, None, None)
+    sample_music(lm, drafter, bounds, opts, &plan, &[], None, None)
 }
 
 // A completed plan contains no mutable inference state or sampled music.
@@ -291,7 +291,7 @@ pub(crate) struct PreparedPlan {
     pub(crate) music_prefix_text: String,
     #[serde(skip)]
     pub(crate) prefix_ids: Vec<u64>,
-    music_limit: usize,
+    pub(crate) music_limit: usize,
     pub(crate) plan: String,
     abc: Option<String>,
     pub(crate) condition: Condition,
@@ -542,19 +542,25 @@ pub(crate) fn edit_music(
     opts: &SongOptions,
     plan: &PreparedPlan,
     edit: &crate::studio::Edit<'_>,
+    saved: &[u64],
+    recovery: Option<&crate::studio::Recovery>,
     progress: &dyn Fn(usize),
     seed: u64,
     mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
     let mut generated = 0;
-    let mut report = |_| {
+    let first = lm.music_range().0;
+    let mut report = |token| {
         generated += 1;
+        if let Some(r) = recovery {
+            r.record(generated, token - first)?;
+        }
         if generated == 1 || generated % 25 == 0 || generated == edit.code_count() {
             progress(generated);
         }
         Ok(())
     };
-    let replacement = fill_selection(lm, tok, opts, plan, edit.left(), &[], edit.code_count(), seed, Some(&mut report))?;
+    let replacement = fill_selection(lm, tok, opts, plan, edit.left(), saved, edit.code_count(), seed, Some(&mut report))?;
     let codes = edit.assemble(&replacement);
     // Render both sides for DiT context. The studio restores the original
     // samples outside the selection after the decoder has crossed each seam.
@@ -574,6 +580,7 @@ pub(crate) fn sample_music(
     bounds: (u64, u64),
     opts: &SongOptions,
     prepared: &PreparedPlan,
+    saved: &[u64],
     music_seed: Option<u64>,
     mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
@@ -596,16 +603,14 @@ pub(crate) fn sample_music(
         Ok(())
     };
     let report = drafter.is_some();
-    let (ids, _, stats) = lm.generate_ids(
-        &prepared.prefix_ids,
-        prepared.music_limit,
-        Stage::Music,
-        music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
-        &sampling,
-        None,
-        drafter,
-        if streaming { Some(&mut notify) } else { None },
-    )?;
+    let seed = music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1));
+    let send = if streaming { Some(&mut notify as &mut dyn FnMut(u64) -> MR<()>) } else { None };
+    let (ids, _, stats) = if saved.is_empty() {
+        lm.generate_ids(&prepared.prefix_ids, prepared.music_limit, Stage::Music, seed,
+            &sampling, None, drafter, send)?
+    } else {
+        lm.resume_music(&prepared.prefix_ids, prepared.music_limit, seed, &sampling, saved, send)?
+    };
     if report {
         eprintln!(
             "DSpark: {} rounds, {}/{} draft tokens accepted ({:.1}%)",

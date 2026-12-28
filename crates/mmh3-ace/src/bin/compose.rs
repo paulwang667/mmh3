@@ -116,7 +116,6 @@ fn publish(
     take.save(&path)?;
     project::record(
         batch,
-        None,
         &path,
         serde_json::json!({"take":number,"wav":path,"seed":take.seed(),
         "music_seed":take.music_seed(),"duration":take.seconds(),"loudness":take.loudness()}),
@@ -138,6 +137,31 @@ fn report(number: usize, codes: usize, event: SongProgress) {
             preview.frames() as f64 / 48000.
         ),
         _ => {}
+    }
+}
+
+fn report_edit(p: mmh3_ace::studio::EditProgress) {
+    if p.target_audio_frames == 0 {
+        // Free-length generation has a code cap but no fixed audio length.
+        if p.audio_frames > 0 {
+            eprintln!("take {} audio frames {}", p.take, p.audio_frames);
+        } else {
+            report(
+                p.take,
+                p.target_codes,
+                SongProgress::MusicCodes(p.music_codes),
+            );
+        }
+    } else if p.audio_frames == 0 {
+        eprintln!(
+            "take {} edit music {}/{}",
+            p.take, p.music_codes, p.target_codes
+        );
+    } else {
+        eprintln!(
+            "take {} audio frames {}/{}",
+            p.take, p.audio_frames, p.target_audio_frames
+        );
     }
 }
 
@@ -220,26 +244,24 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|| "ace-music/models".into()),
         );
         args.finish()?;
+        create()?;
+        if checkpoint.checkpoint_id().is_some() {
+            return project::run_pending(batch.unwrap(), checkpoint, &root, &out);
+        }
         let path = out.join("take-001.wav");
         let total = checkpoint.target_codes();
         let restored = checkpoint.saved_codes();
         let seed = checkpoint.seed();
         let music_seed = checkpoint.music_seed();
-        create()?;
         eprintln!("resuming {restored}/{total} music codes");
-        let mut session = Session::new(&root, false);
-        let cancel = Cancellation::default();
-        let progress = |event| report(1, total, event);
-        let held = if checkpoint.checkpoint_id().is_some() {
-            checkpoint.render(&mut session, &cancel, &path, progress)?;
-            Some(checkpoint)
-        } else {
-            checkpoint.run(&mut session, &cancel, &path, progress)?;
-            None
-        };
+        checkpoint.run(
+            &mut Session::new(&root, false),
+            &Cancellation::default(),
+            &path,
+            |event| report(1, total, event),
+        )?;
         return project::record(
             &mut batch,
-            held,
             &path,
             serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored}),
         );
@@ -351,6 +373,11 @@ fn run() -> Result<()> {
             .unwrap_or_else(|| "ace-music/models".into()),
     );
     args.finish()?;
+    if let Some(batch) = batch.take() {
+        let checkpoint = batch.start_job(&job)?;
+        create()?;
+        return project::run_pending(batch, checkpoint, &root, &out);
+    }
     let mut session = Session::new(&root, job.takes > 1);
     if matches!(command.as_str(), "song" | "render") {
         let codes = job.song_codes()?;
@@ -360,24 +387,16 @@ fn run() -> Result<()> {
             let number = index + 1;
             let path = out.join(format!("take-{number:03}.wav"));
             let progress = |event| report(number, codes, event);
-            let held = if let Some(b) = &batch {
-                let checkpoint = b.start_song(&job, index)?;
-                eprintln!("project checkpoint {}", checkpoint.checkpoint_id().unwrap());
-                checkpoint.render(&mut session, &cancel, &path, progress)?;
-                Some(checkpoint)
-            } else if recoverable {
+            if recoverable {
                 let file = path.with_extension("ace-resume");
                 let checkpoint = Recovery::create(&job, index, &file)?;
                 eprintln!("recovery {}", file.display());
                 checkpoint.run(&mut session, &cancel, &path, progress)?;
-                None
             } else {
                 job.write_song(&mut session, &cancel, index, &path, progress)?;
-                None
-            };
+            }
             project::record(
                 &mut batch,
-                held,
                 &path,
                 serde_json::json!({"take":number,"wav":path,"duration":codes as f64/25.,"seed":job.options.seed,"music_seed":job.first_music_seed+index as u64}),
             )?;
@@ -388,19 +407,7 @@ fn run() -> Result<()> {
     job.run_with_progress(
         &mut session,
         &Cancellation::default(),
-        |p| {
-            if p.audio_frames == 0 {
-                eprintln!(
-                    "take {} edit music {}/{}",
-                    p.take, p.music_codes, p.target_codes
-                );
-            } else {
-                eprintln!(
-                    "take {} audio frames {}/{}",
-                    p.take, p.audio_frames, p.target_audio_frames
-                );
-            }
-        },
+        report_edit,
         |take| {
             if index == 0 {
                 create()?;

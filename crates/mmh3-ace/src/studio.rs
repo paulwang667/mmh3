@@ -577,6 +577,17 @@ impl Composition<'_> {
         session: &mut Session,
         cancel: &Cancellation,
         progress: impl Fn(EditProgress) + Sync,
+        publish: impl FnMut(Take) -> Result<()>,
+    ) -> Result<()> {
+        self.run_inner(session, cancel, None, progress, publish)
+    }
+
+    fn run_inner(
+        &self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        recovery: Option<&Recovery>,
+        progress: impl Fn(EditProgress) + Sync,
         mut publish: impl FnMut(Take) -> Result<()>,
     ) -> Result<()> {
         self.validate_take()?;
@@ -598,9 +609,25 @@ impl Composition<'_> {
                     * FRAMES_PER_CODE,
                 audio_frames: 0,
             });
-            let music = |music_codes| {
+            let edit_progress = edit_progress.or_else(|| {
+                recovery.map(|r| EditProgress {
+                    take: 1,
+                    total_takes: 1,
+                    target_codes: r.target_codes(),
+                    music_codes: 0,
+                    target_audio_frames: 0,
+                    audio_frames: 0,
+                })
+            });
+            let saved = recovery.map_or(0, Recovery::saved_codes);
+            let produced = std::sync::atomic::AtomicUsize::new(saved);
+            let music = |music_codes: usize| {
+                produced.store(music_codes.max(saved), std::sync::atomic::Ordering::Relaxed);
                 if let Some(p) = edit_progress {
-                    progress(EditProgress { music_codes, ..p });
+                    progress(EditProgress {
+                        music_codes: music_codes.max(saved),
+                        ..p
+                    });
                 }
             };
             music(0);
@@ -611,11 +638,11 @@ impl Composition<'_> {
                 Some(music_seed),
                 Playback::Wav,
                 cancel,
-                self.edit
-                    .as_ref()
-                    .map_or(crate::pipeline::Selection::Natural, |edit| {
-                        crate::pipeline::Selection::Edit(edit, &music)
-                    }),
+                match (&self.edit, recovery) {
+                    (Some(edit), r) => crate::pipeline::Selection::Edit(edit, &music, r),
+                    (None, Some(r)) => crate::pipeline::Selection::Generate(r, &music),
+                    _ => crate::pipeline::Selection::Natural,
+                },
                 |tokens| {
                     info = Some(Checkpoint {
                         arrangement: opts.arrangement.clone(),
@@ -641,8 +668,13 @@ impl Composition<'_> {
                             .map(|v| (v.clamp(-1., 1.) * 32767.).round() as i16),
                     );
                     if let Some(p) = edit_progress {
+                        let count = if p.target_audio_frames == 0 {
+                            produced.load(std::sync::atomic::Ordering::Relaxed)
+                        } else {
+                            p.target_codes
+                        };
                         progress(EditProgress {
-                            music_codes: p.target_codes,
+                            music_codes: count,
                             audio_frames: pcm.len() / 2,
                             ..p
                         });

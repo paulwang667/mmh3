@@ -30,10 +30,14 @@ impl Scratch {
 
     // Original generate_song checkpoint, with a different value per channel and code.
     fn fixture(&self, name: &str, first: u16) -> Take {
+        self.fixture_len(name, first, 8)
+    }
+
+    fn fixture_len(&self, name: &str, first: u16, count: u16) -> Take {
         let path = self.0.join(name);
-        let codes: Vec<u16> = (first..first + 8).collect();
+        let codes: Vec<u16> = (first..first + count).collect();
         let meta = serde_json::json!({
-            "caption":"piano", "lyrics":"[Instrumental]", "seed":42, "duration_seconds":0.32, "codes":codes
+            "caption":"piano", "lyrics":"[Instrumental]", "seed":42, "duration_seconds":count as f64 / 25., "codes":codes
         });
         fs::write(
             self.0.join(format!("{name}.session.json")),
@@ -208,6 +212,84 @@ fn autosave_keeps_redo_and_recovers_under_the_original_parent() {
     p.undo().unwrap();
     p.save_draft(draft, "Explicit save").unwrap();
     assert!(p.info().autosave.is_none());
+}
+
+#[test]
+fn project_republishes_exact_loudness_values() {
+    use mmh3_ace::studio::Project;
+    let dir = Scratch::new();
+    dir.fixture("a.wav", 1);
+    let session = dir.0.join("a.wav.session.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    json["loudness"] = serde_json::json!({"reference_lufs":-21.860262871093628,"input_lufs":-23.205435719494506,"gain_db":1.3451728484008783,"peak_limited":false});
+    fs::write(&session, json.to_string()).unwrap();
+    let mut p = Project::create(&dir.0.join("work"), "Project").unwrap();
+    p.save(&Take::load(&dir.0.join("a.wav")).unwrap(), "First")
+        .unwrap();
+    let levels = p.load(None).unwrap().loudness().unwrap();
+    assert_eq!(levels.gain_db, 1.3451728484008783);
+    assert_eq!(levels.input_lufs, Some(-23.205435719494506));
+}
+
+#[test]
+fn batch_reconciles_a_stale_cursor_without_changing_the_manifest() {
+    use mmh3_ace::studio::{Creation, Project};
+    let dir = Scratch::new();
+    let path = dir.0.join("work");
+    let take = dir.fixture("source.wav", 10);
+    let mut p = Project::create(&path, "Batch").unwrap();
+    p.save(&take, "base").unwrap();
+    let batch = p.batch("extend", Some("Extend")).unwrap();
+    let song = Creation {
+        takes: Some(3),
+        music_seed: Some(97),
+        ..Default::default()
+    }
+    .compose(Some(take.extend(50).unwrap()), None, 120)
+    .unwrap();
+    let lease = batch.start_job(&song).unwrap();
+    let id = lease.checkpoint_id().unwrap();
+    let file = path.join(format!("{id}.ace-resume"));
+    let before = fs::read(&file).unwrap();
+    assert!(
+        Project::open(&path)
+            .unwrap()
+            .recoveries()
+            .unwrap()
+            .is_empty()
+    );
+    drop(lease);
+    let manifest = path.join("project.json");
+    // Simulate repeated crashes after publishing the version but before advancing the cursor.
+    for n in 1..=3 {
+        let mut p = Project::open(&path).unwrap();
+        let r = p.recovery(&id).unwrap();
+        assert_eq!(r.candidate(), n);
+        assert_eq!(r.music_seed(), 96 + n as u64);
+        assert_eq!(r.saved_codes(), 0);
+        assert_eq!(r.total_takes(), 3);
+        drop(r);
+        assert_eq!(
+            p.recoveries().unwrap()[0].completed_versions,
+            (2..=n as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        if n > 1 {
+            p.checkout(1).unwrap();
+        }
+        p.save(&take, "published").unwrap();
+        let mut info = serde_json::json!(p.info());
+        let key = if n == 1 {
+            id.clone()
+        } else {
+            format!("{id}:{n}")
+        };
+        info["versions"][n]["checkpoint"] = serde_json::json!(key);
+        fs::write(&manifest, info.to_string()).unwrap();
+    }
+    let p = Project::open(&path).unwrap();
+    assert!(p.recoveries().unwrap().is_empty());
+    assert!(p.recovery(&id).is_err());
 }
 
 #[test]
@@ -566,6 +648,101 @@ fn resume_after_process_exit_matches_uninterrupted_song() {
 #[ignore = "interrupts a project render, requires local ACE weights and Metal"]
 fn project_crash_recovers_once_and_keeps_the_original_branch() {
     verify_interrupted_song(true);
+}
+
+#[test]
+#[ignore = "interrupts a repaint batch, requires local ACE weights and Metal"]
+fn resume_repaint_batch_preserves_siblings_and_exact_audio() {
+    use mmh3_ace::studio::Project;
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    let dir = Scratch::new();
+    let path = dir.0.join("work");
+    let mut p = Project::create(&path, "Batch").unwrap();
+    p.save(&dir.fixture_len("base.wav", 11, 100), "Base")
+        .unwrap();
+    let root = std::env::var_os("MMH3_ACE_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ace-music/models"));
+    let command = |mode: &str, out: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_compose"));
+        cmd.current_dir(&dir.0)
+            .arg(mode)
+            .arg("--models-root")
+            .arg(&root)
+            .args(["--out-dir", out]);
+        cmd
+    };
+    let args = [
+        "--start",
+        "1",
+        "--end",
+        "3",
+        "--seconds",
+        "3",
+        "--takes",
+        "3",
+        "--music-seed",
+        "65",
+        "--bpm",
+        "120",
+        "--timesignature",
+        "4",
+        "--keyscale",
+        "C major",
+    ];
+    let mut child = command("repaint", "partial")
+        .args(args)
+        .args(["--project", "work"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        if line.unwrap().contains("take 2 edit music 25/75") {
+            child.kill().unwrap();
+            break;
+        }
+    }
+    assert!(!child.wait().unwrap().success());
+    let p = Project::open(&path).unwrap();
+    let pending = p.recoveries().unwrap();
+    let [r] = pending.as_slice() else {
+        panic!("expected one interrupted batch")
+    };
+    assert_eq!((r.candidate, r.total_takes, r.music_seed), (2, 3, 66));
+    assert!((25..75).contains(&r.music_codes));
+    assert_eq!(p.info().head, Some(2));
+    assert_eq!(r.completed_versions, vec![2]);
+    assert!(
+        command("resume", "restored")
+            .args(["--project", "work", "--checkpoint", &r.checkpoint])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!dir.0.join("restored/take-001.wav").exists());
+    let p = Project::open(&path).unwrap();
+    assert!(p.recoveries().unwrap().is_empty());
+    assert_eq!(p.info().head, Some(2));
+    assert_eq!(p.info().versions.len(), 4);
+    assert!(
+        command("repaint", "whole")
+            .args(args)
+            .args(["--base", "base.wav"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for n in 1..=3 {
+        assert_eq!(p.info().version(n + 1).unwrap().parent, Some(1));
+        let (wav, session) = p.files(Some(n + 1)).unwrap();
+        for (ext, file) in [("wav", wav), ("wav.session.json", session)] {
+            let reference = fs::read(dir.0.join(format!("whole/take-{n:03}.{ext}"))).unwrap();
+            assert!(reference == fs::read(file).unwrap(), "candidate {n} {ext}");
+        }
+    }
 }
 
 fn verify_interrupted_song(project: bool) {

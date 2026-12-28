@@ -342,13 +342,43 @@ working copy. A draft on another parent cannot overwrite the pending
 autosave. Use `project discard --project "$p"` to remove only the working
 copy. After a restart, check for a pending save before starting a new watcher.
 
-Project `song` and `render` automatically checkpoint the active candidate
-inside the project before planning, after planning, at music code 1, every
-25 codes and at the final code. On cancellation or process exit, reopen
-the project and pick an idle checkpoint from `recoveries`. A fresh output
-directory is required. Previously published candidates remain in history.
-The remaining unstarted candidates are not queued again. Short generation
-and edit jobs only save completed takes.
+### Resume project edits and candidate batches
+
+Every project-backed model request creates one checkpoint for the whole
+batch. The local HTTP studio persists it before returning the queued job.
+Standalone jobs keep their previous behavior. The following commands and
+matching project HTTP actions support recovery.
+
+| Operation | Saved work |
+| --- | --- |
+| `render`, `song` | Plan, timed sections and exact-length music prefix |
+| `generate` | Plan and music prefix with normal end-of-song sampling |
+| `repaint`, `extend` | Original version, selected interval, replacement length, partial replacement codes, fades and loudness settings |
+| `insert`, `reprise` | Insertion position, resolved section and melody, partial replacement codes and blend settings |
+
+The checkpoint is written before and after planning, after the first
+music code, every 25 codes, at a fixed selection's end and on cancellation.
+The edit counter counts only the newly generated interval. For `generate`
+the target is a cap, and the model can finish earlier. Audio rendering
+restarts from the saved plan and music codes. Keep the original project
+assets available. The version and session checks protect against substituting
+a different base. Copy-only `arrange` and `replace` save finished versions
+without model checkpoints.
+
+For example, use a fresh output directory to repaint a section of a
+rendered project with three candidates.
+
+```sh
+$app repaint --project "$p" --section 2 --seconds 3 --takes 3 \
+  --music-seed 170 --label "Theme variations" --out-dir variations
+```
+
+On cancellation or process exit, reopen the project. The `recoveries` list
+shows the batch ID in `checkpoint`, original `operation`, `parent`, `label`,
+one-based `candidate`, `total_takes`, current `music_seed`, `music_codes`
+and `target_codes`. `completed_versions` lists the version IDs already saved
+for that batch. Only idle batches are listed. Pick the desired batch
+and use a new output directory.
 
 ```sh
 $app project show --project "$p" | jq '.recoveries'
@@ -358,13 +388,22 @@ $app resume --project "$p" --checkpoint "$id" --out-dir continued
 $app project discard --project "$p" --checkpoint "$id"
 ```
 
-Resuming reconstructs the saved music prefix and renders fresh audio.
-The result keeps its original parent. The first candidate becomes current
-only if that parent is still selected. A project checkpoint stays locked
-until publication and is removed after the version is committed. If the
-process exits between these steps, the recorded ID prevents duplicate
-recovery. Keep the whole project directory together, including any
-`song-*.ace-resume` files. Only open trusted project files.
+If candidate 2 of 3 was interrupted, resume finishes candidate 2 and
+then starts 3. The fresh directory gets `take-002.wav`, `take-003.wav`
+and their session files. Candidate 1 remains in the project unchanged.
+CLI results and HTTP job takes report the original `take`, `restored_codes`
+and the newly published `version`. HTTP progress keeps the original
+`take` and `total_takes` even if only one candidate remains. A second
+interruption can be resumed using the same checkpoint ID.
+
+All results keep the original parent. Only the first candidate can
+become current, and only while that parent is selected. Each version is
+committed before the checkpoint advances. Reopening checks the version
+history to skip candidates committed just before an abrupt exit. The last
+publication removes the checkpoint. Discarding a batch abandons only
+unfinished work. Legacy single-song checkpoints still resume one take.
+Keep the whole project directory together, including `song-*.ace-resume`
+files. Only open trusted project files.
 
 HTTP clients should send a valid draft after edits, including the most
 recent revision. The server only sees edits sent to it. Read
@@ -374,6 +413,7 @@ use `$project` from the HTTP example above. Choose the action appropriate
 to the pending work.
 
 ```sh
+revision=$(curl -fsS "$project" | jq -er .revision)
 jq --argjson rev "$revision" '{action:"autosave",draft:.,revision:$rev}' working.json |
   curl -fsS "$project" --json @-
 curl -fsS "$project" --json '{"action":"recover","label":"Recovered sketch"}'

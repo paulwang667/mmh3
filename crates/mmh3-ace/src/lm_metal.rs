@@ -1087,6 +1087,20 @@ impl LmMetal {
         self.generate_inner(prefix_ids, cap, stage, seed, sampling, marker, drafter, on_music, Generation::Standard, &[])
     }
 
+    // Replay the prefix with normal EOS handling for free-length generation.
+    pub(crate) fn resume_music(
+        &mut self, prefix: &[u64], cap: usize, seed: u64, sampling: &Sampling,
+        saved: &[u64], emit: Option<&mut dyn FnMut(u64) -> MR<()>>,
+    ) -> MR<(Vec<u64>, String, crate::engine::SpecStats)> {
+        let (lo, hi) = self.music_range();
+        if saved.len() > cap || saved.iter().any(|&c| c > hi - lo) {
+            return Err("invalid saved music codes".into());
+        }
+        self.generate_inner(
+            prefix, cap, Stage::Music, seed, sampling, None, None, emit, Generation::Standard, saved,
+        )
+    }
+
     // Edits must occupy the entire selection without moving the suffix.
     pub(crate) fn fill_music(
         &mut self, prefix: &[u64], count: usize, seed: u64, sampling: &Sampling,

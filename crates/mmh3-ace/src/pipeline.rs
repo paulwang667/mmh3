@@ -88,7 +88,8 @@ pub(crate) fn check_cancelled() -> MR<()> {
 #[derive(Clone, Copy)]
 pub(crate) enum Selection<'a> {
     Natural,
-    Edit(&'a crate::studio::Edit<'a>, &'a dyn Fn(usize)),
+    Generate(&'a crate::studio::Recovery, &'a dyn Fn(usize)),
+    Edit(&'a crate::studio::Edit<'a>, &'a dyn Fn(usize), Option<&'a crate::studio::Recovery>),
     Song {
         codes: usize,
         progress: &'a dyn Fn(usize),
@@ -150,49 +151,33 @@ impl Planner {
         selection: Selection<'_>,
         emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
     ) -> MR<SongTokens> {
-        if let Selection::Song {
-            codes, recovery, ..
-        } = selection
-        {
-            let (mut restored, saved) = recovery.map(|r| r.saved()).unwrap_or_default();
-            let plan = if let Some(plan) = &mut restored {
-                plan.prefix_ids = self
-                    .tokenizer
-                    .encode(&plan.music_prefix_text)
-                    .into_iter()
-                    .map(u64::from)
-                    .collect();
-                &*plan
-            } else {
-                self.plan(opts)?;
-                let plan = &self.last.as_ref().unwrap().1;
-                if let Some(r) = recovery {
-                    r.planned(plan)?;
-                }
-                plan
-            };
+        let recovery = match selection {
+            Selection::Song { recovery, .. } | Selection::Edit(_, _, recovery) => recovery,
+            Selection::Generate(r, _) => Some(r),
+            Selection::Natural => None,
+        };
+        let (mut restored, saved) = recovery.map(|r| r.saved()).unwrap_or_default();
+        let plan = if let Some(plan) = &mut restored {
+            plan.prefix_ids = self.tokenizer.encode(&plan.music_prefix_text)
+                .into_iter().map(u64::from).collect();
+            &*plan
+        } else {
+            self.plan(opts)?;
+            let plan = &self.last.as_ref().unwrap().1;
+            if let Some(r) = recovery {
+                r.planned(plan)?;
+            }
+            plan
+        };
+        let seed = music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1));
+        if let Selection::Song { codes, .. } = selection {
             return crate::engine::full_song(
-                &mut self.lm,
-                &self.tokenizer,
-                opts,
-                plan,
-                &saved,
-                codes,
-                music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
-                emit,
+                &mut self.lm, &self.tokenizer, opts, plan, &saved, codes, seed, emit,
             );
         }
-        self.plan(opts)?;
-        if let Selection::Edit(edit, progress) = selection {
+        if let Selection::Edit(edit, progress, _) = selection {
             return crate::engine::edit_music(
-                &mut self.lm,
-                &self.tokenizer,
-                opts,
-                &self.last.as_ref().unwrap().1,
-                edit,
-                progress,
-                music_seed.unwrap_or_else(|| opts.seed.wrapping_add(1)),
-                emit,
+                &mut self.lm, &self.tokenizer, opts, plan, edit, &saved, recovery, progress, seed, emit,
             );
         }
         let mut drafter = if opts.dspark {
@@ -216,7 +201,8 @@ impl Planner {
             drafter.as_mut(),
             bounds,
             opts,
-            &self.last.as_ref().unwrap().1,
+            plan,
+            &saved,
             music_seed,
             emit,
         )
@@ -903,6 +889,10 @@ impl Session {
                         }
                         batch.push(code);
                         count += 1;
+                        if let Selection::Generate(r, progress) = selection {
+                            r.record(count, code)?;
+                            progress(count);
+                        }
                         if let Selection::Song {
                             codes,
                             progress,

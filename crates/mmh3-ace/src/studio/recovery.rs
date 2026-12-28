@@ -1,4 +1,4 @@
-//! Crash-safe per-take music checkpoints. WAV previews are disposable.
+//! Crash-safe song and project batch checkpoints. WAV previews are disposable.
 //! File locks follow the active inode across atomic replacements.
 use super::*;
 use crate::engine::PreparedPlan;
@@ -10,6 +10,65 @@ use std::{
 
 const LIMIT: u64 = 64 * 1024 * 1024;
 const MAGIC: &[u8] = b"ACE-R1\n";
+const BATCH_MAGIC: &[u8] = b"ACE-R2\n";
+
+fn one() -> usize {
+    1
+}
+fn song() -> String {
+    "song".into()
+}
+
+/// Store the resolved edit geometry, not a path or a second copy of the base PCM.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct SavedEdit {
+    pub session_crc32: u32,
+    start: usize,
+    suffix: usize,
+    count: usize,
+    insertion: Option<(usize, Section)>,
+    matching: bool,
+    fade_frames: usize,
+}
+
+impl SavedEdit {
+    pub fn new(edit: &Edit<'_>, fade_frames: usize, session_crc32: u32) -> Self {
+        Self {
+            session_crc32,
+            start: edit.range.start,
+            suffix: edit.suffix_start(),
+            count: edit.code_count(),
+            insertion: edit.insertion.clone(),
+            matching: edit.matching,
+            fade_frames,
+        }
+    }
+
+    pub fn restore<'a>(&self, base: &'a Take) -> Result<Edit<'a>> {
+        let edit = if let Some((pos, section)) = &self.insertion {
+            base.insert(
+                pos.checked_add(1).ok_or("invalid insert position")?,
+                section.clone(),
+            )?
+        } else if self.start == base.codes().len() {
+            base.extend(self.count)?
+        } else {
+            let edit = base.repaint(self.start..self.suffix)?;
+            if edit.code_count() == self.count {
+                edit
+            } else {
+                edit.resize(self.count)?
+            }
+        };
+        if edit.range.start != self.start
+            || edit.suffix_start() != self.suffix
+            || edit.code_count() != self.count
+        {
+            return Err("checkpoint edit does not match parent".into());
+        }
+        Ok(edit.match_loudness(self.matching))
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Origin {
@@ -17,6 +76,24 @@ pub(super) struct Origin {
     pub parent: Option<u64>,
     pub label: String,
     pub first: bool,
+    #[serde(default = "song")]
+    pub operation: String,
+    #[serde(default = "one")]
+    pub candidate: usize,
+    #[serde(default = "one")]
+    pub total_takes: usize,
+    #[serde(default)]
+    pub edit: Option<SavedEdit>,
+}
+
+impl Origin {
+    pub fn publication(&self) -> String {
+        if self.candidate == 1 {
+            self.id.clone()
+        } else {
+            format!("{}:{}", self.id, self.candidate)
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,7 +108,7 @@ struct State {
 }
 
 impl State {
-    fn composition(&self) -> Composition<'static> {
+    fn composition<'a>(&self) -> Composition<'a> {
         Composition {
             options: self.options.clone(),
             edit: None,
@@ -42,14 +119,59 @@ impl State {
         }
     }
     fn validate(&self) -> Result<usize> {
-        let total = self.composition().song_codes()?;
+        let origin = self.origin.as_ref();
+        if let Some(o) = origin
+            && (o.candidate == 0
+                || o.candidate > o.total_takes
+                || (o.candidate > 1 && o.first)
+                || self
+                    .music_seed
+                    .checked_add((o.total_takes - o.candidate) as u64)
+                    .is_none()
+                || self.options.dspark)
+        {
+            return Err("invalid candidate sequence".into());
+        }
+        let composition = self.composition();
+        let natural = origin.is_some_and(|o| o.operation == "generate");
+        let total = if let Some(Origin {
+            edit: Some(edit),
+            parent,
+            operation,
+            ..
+        }) = origin
+        {
+            composition.validate()?;
+            if edit.count == 0
+                || edit.count > MAX_CODES
+                || parent.is_none()
+                || !matches!(
+                    operation.as_str(),
+                    "extend" | "repaint" | "insert" | "reprise"
+                )
+            {
+                return Err("invalid edit checkpoint".into());
+            }
+            edit.count
+        } else if natural {
+            composition.validate_take()?;
+            self.options
+                .duration
+                .map_or(MAX_CODES, |d| (d * MUSIC_TOKEN_RATE_HZ).floor() as usize)
+        } else {
+            if origin.is_some_and(|o| !matches!(o.operation.as_str(), "song" | "render")) {
+                return Err("invalid checkpoint operation".into());
+            }
+            composition.song_codes()?
+        };
         if self.nfe > 128
             || self.codes.len() > total
             || self.codes.iter().any(|&c| c >= 32768)
             || (!self.codes.is_empty() && self.plan.is_none())
             || self.plan.as_ref().is_some_and(|p| {
                 p.music_prefix_text.is_empty()
-                    || Some(p.condition.duration_seconds) != self.options.duration
+                    || (!natural && Some(p.condition.duration_seconds) != self.options.duration)
+                    || (natural && (p.music_limit > MAX_CODES || p.music_limit < self.codes.len()))
             })
         {
             return Err("invalid recovery data".into());
@@ -81,19 +203,27 @@ impl Recovery {
         path: &Path,
         origin: Option<Origin>,
     ) -> Result<Self> {
-        let total = song.song_codes()?;
+        if origin.is_none() {
+            song.song_codes()?;
+        } else {
+            song.validate()?;
+        }
+        let mut options = song.options.clone();
+        if let Some(edit) = &song.edit {
+            options.duration = Some(edit.seconds());
+        }
         if index >= song.takes {
             return Err("invalid take index".into());
         }
         let state = State {
             origin,
-            options: song.options.clone(),
+            options,
             music_seed: song.first_music_seed + index as u64,
             nfe: song.nfe,
             plan: None,
             codes: Vec::new(),
         };
-        state.validate()?;
+        let total = state.validate()?;
         let checkpoint = Self {
             path: path.to_owned(),
             file: RefCell::new(None),
@@ -120,7 +250,9 @@ impl Recovery {
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(io)?;
-        if bytes.len() as u64 > LIMIT || !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 4
+        if bytes.len() as u64 > LIMIT
+            || !(bytes.starts_with(MAGIC) || bytes.starts_with(BATCH_MAGIC))
+            || bytes.len() < MAGIC.len() + 4
         {
             return Err("invalid recovery file".into());
         }
@@ -178,7 +310,12 @@ impl Recovery {
             .map_err(io)?;
         let result = (|| -> Result<()> {
             file.try_lock().map_err(|e| e.to_string())?;
-            file.write_all(MAGIC)
+            let magic = if self.state.borrow().origin.is_some() {
+                BATCH_MAGIC
+            } else {
+                MAGIC
+            };
+            file.write_all(magic)
                 .and_then(|_| file.write_all(&crc32fast::hash(&json).to_le_bytes()))
                 .and_then(|_| file.write_all(&json))
                 .and_then(|_| file.sync_all())
@@ -206,6 +343,40 @@ impl Recovery {
 
     pub fn checkpoint_id(&self) -> Option<String> {
         self.origin().map(|o| o.id)
+    }
+
+    pub fn candidate(&self) -> usize {
+        self.state
+            .borrow()
+            .origin
+            .as_ref()
+            .map_or(1, |o| o.candidate)
+    }
+
+    pub fn total_takes(&self) -> usize {
+        self.state
+            .borrow()
+            .origin
+            .as_ref()
+            .map_or(1, |o| o.total_takes)
+    }
+
+    /// The manifest is authoritative if publication preceded a process exit.
+    pub(super) fn advance(&self, persist: bool) -> Result<bool> {
+        let mut s = self.state.borrow_mut();
+        let o = s.origin.as_mut().ok_or("missing project origin")?;
+        if o.candidate == o.total_takes {
+            return Ok(false);
+        }
+        o.candidate += 1;
+        o.first = false;
+        s.music_seed = s.music_seed.checked_add(1).ok_or("music seed overflow")?;
+        s.codes.clear();
+        drop(s);
+        if persist {
+            self.commit(false)?;
+        }
+        Ok(true)
     }
 
     pub fn target_codes(&self) -> usize {
@@ -277,8 +448,50 @@ impl Recovery {
         path: &Path,
         progress: impl Fn(SongProgress) + Sync,
     ) -> Result<()> {
+        if self
+            .origin()
+            .is_some_and(|o| o.edit.is_some() || o.operation == "generate")
+        {
+            return Err("use the project to render this candidate".into());
+        }
         let song = self.state.borrow().composition();
         let result = song.write_inner(session, cancel, 0, path, Some(self), progress);
+        if let Err(e) = result {
+            self.commit(false).map_err(|err| format!("{e} ({err})"))?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(super) fn render_take(
+        &self,
+        base: Option<&Take>,
+        session: &mut Session,
+        cancel: &Cancellation,
+        path: &Path,
+        progress: impl Fn(EditProgress) + Sync,
+    ) -> Result<()> {
+        let origin = self.origin().ok_or("missing project origin")?;
+        let mut job = self.state.borrow().composition();
+        if let Some(spec) = &origin.edit {
+            let edit = spec.restore(base.ok_or("missing edit base")?)?;
+            if Some(edit.seconds()) != job.options.duration {
+                return Err("checkpoint duration mismatch".into());
+            }
+            job.edit = Some(edit);
+            job.fade_frames = spec.fade_frames;
+        }
+        let result = job.run_inner(
+            session,
+            cancel,
+            Some(self),
+            |mut p| {
+                p.take = origin.candidate;
+                p.total_takes = origin.total_takes;
+                progress(p)
+            },
+            |take| take.save(path),
+        );
         if let Err(e) = result {
             self.commit(false).map_err(|err| format!("{e} ({err})"))?;
             return Err(e);

@@ -160,6 +160,40 @@ mod tests {
     }
 
     #[test]
+    fn recovered_edit_reconstructs_the_original_range_and_blending() {
+        use crate::studio::recovery::SavedEdit;
+        let base = fixture();
+        let section =
+            serde_json::from_value(json!({"name":"Bridge","seconds":0.08,"melody_from":2}))
+                .unwrap();
+        for edit in [
+            base.repaint(1..4).unwrap(),
+            base.repaint(2..5).unwrap().resize(4).unwrap(),
+            base.extend(3).unwrap(),
+            base.insert(1, section).unwrap().match_loudness(false),
+            base.reprise(2, 2).unwrap(),
+            base.reprise(2, 4).unwrap(),
+        ] {
+            let wire = serde_json::to_vec(&SavedEdit::new(&edit, 960, 1)).unwrap();
+            let restored = serde_json::from_slice::<SavedEdit>(&wire)
+                .unwrap()
+                .restore(&base)
+                .unwrap();
+            assert_eq!(restored.range, edit.range);
+            assert_eq!(restored.replaced, edit.replaced);
+            assert_eq!(restored.insertion, edit.insertion);
+            assert_eq!(restored.matching, edit.matching);
+            let codes = vec![51; edit.code_count()];
+            assert_eq!(restored.assemble(&codes), edit.assemble(&codes));
+            let mut pcm = vec![521; edit.assemble(&codes).len() * STRIDE];
+            let mut other = pcm.clone();
+            edit.blend(&mut pcm, 960).unwrap();
+            restored.blend(&mut other, 960).unwrap();
+            assert!(pcm == other);
+        }
+    }
+
+    #[test]
     fn resized_section_shifts_suffix_and_preserves_its_melody() {
         let base = fixture();
         for count in [1, 5, 30] {

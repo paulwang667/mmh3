@@ -344,20 +344,15 @@ impl Work {
     ) -> std::result::Result<(), String> {
         let store = state.studio.as_ref().unwrap();
         // Retain the standalone take even on a stale project revision.
-        let record = |batch: &mut Option<ProjectBatch>,
-                      id: &str,
-                      checkpoint: Option<Recovery>|
-         -> std::result::Result<(), String> {
-            if let Some(batch) = batch {
-                let take = store.load(id).map_err(|e| e.1)?;
-                let version = match checkpoint {
-                    Some(r) => batch.record_song(&take, r)?,
-                    None => batch.record(&take)?,
-                };
-                job.lock().unwrap().takes.last_mut().unwrap()["version"] = json!(version);
-            }
-            Ok(())
-        };
+        let record =
+            |batch: &mut Option<ProjectBatch>, id: &str| -> std::result::Result<(), String> {
+                if let Some(batch) = batch {
+                    let take = store.load(id).map_err(|e| e.1)?;
+                    let version = batch.record(&take)?;
+                    job.lock().unwrap().takes.last_mut().unwrap()["version"] = json!(version);
+                }
+                Ok(())
+            };
         let cancel = job.lock().unwrap().cancel.clone();
         let mut publish = |take: Take| {
             if cancel.cancelled() {
@@ -378,7 +373,7 @@ impl Work {
                 take.loudness(),
             );
             drop(_writing);
-            record(&mut batch, &id, None)
+            record(&mut batch, &id)
         };
         if let Some((base, operations)) = &self.structure {
             job.lock().unwrap().status = Status::Running;
@@ -399,23 +394,72 @@ impl Work {
                 p.record(event);
             }
         };
-        if let Some((_, checkpoint)) = self.resume.take() {
+        if let Some((_, mut checkpoint)) = self.resume.take() {
+            if checkpoint.checkpoint_id().is_some() {
+                let batch = batch.as_mut().ok_or("missing project")?;
+                let total = checkpoint.total_takes();
+                loop {
+                    if cancel.cancelled() {
+                        return Err("generation cancelled".into());
+                    }
+                    let number = checkpoint.candidate();
+                    let restored = checkpoint.saved_codes();
+                    let mut p = Progress::new(number, total, checkpoint.target_codes());
+                    p.music_codes = restored;
+                    job.lock().unwrap().progress = Some(p);
+                    let id = make_id("take");
+                    let path = store.dir.join(format!("{id}.wav"));
+                    let take = batch.render_candidate(
+                        &checkpoint,
+                        &mut session,
+                        &cancel,
+                        &path,
+                        progress,
+                        |p| {
+                            let mut j = job.lock().unwrap();
+                            if let Some(current) = &mut j.progress {
+                                current.music_codes = current.music_codes.max(p.music_codes);
+                                current.audio_frames = current.audio_frames.max(p.audio_frames);
+                                current.target_audio_frames =
+                                    (p.target_audio_frames > 0).then_some(p.target_audio_frames);
+                            }
+                        },
+                    )?;
+                    {
+                        let mut j = job.lock().unwrap();
+                        j.published(
+                            &id,
+                            take.seconds(),
+                            take.seed(),
+                            take.music_seed(),
+                            take.loudness(),
+                        );
+                        let item = j.takes.last_mut().unwrap();
+                        item["take"] = json!(number);
+                        item["restored_codes"] = json!(restored);
+                    }
+                    let (version, next) = batch.record_candidate(&take, checkpoint)?;
+                    let mut j = job.lock().unwrap();
+                    j.takes.last_mut().unwrap()["version"] = json!(version);
+                    match next {
+                        Some(r) => checkpoint = r,
+                        None => {
+                            j.checkpoint = None;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let id = make_id("take");
             let seed = checkpoint.seed();
             let music_seed = checkpoint.music_seed();
             let duration = checkpoint.target_codes() as f64 / 25.;
             let path = store.dir.join(format!("{id}.wav"));
-            let held = if checkpoint.checkpoint_id().is_some() {
-                checkpoint.render(&mut session, &cancel, &path, progress)?;
-                Some(checkpoint)
-            } else {
-                checkpoint.run(&mut session, &cancel, &path, progress)?;
-                None
-            };
+            checkpoint.run(&mut session, &cancel, &path, progress)?;
             job.lock()
                 .unwrap()
                 .published(&id, duration, seed, music_seed, None);
-            record(&mut batch, &id, held)?;
+            record(&mut batch, &id)?;
             job.lock().unwrap().checkpoint = None;
             return Ok(());
         }
@@ -442,21 +486,14 @@ impl Work {
             let id = make_id("take");
             let path = store.dir.join(format!("{id}.wav"));
             job.lock().unwrap().progress = Some(Progress::new(index + 1, composition.takes, codes));
-            let held = if let Some(b) = &batch {
-                let checkpoint = b.start_song(&composition, index)?;
-                job.lock().unwrap().checkpoint = checkpoint.checkpoint_id();
-                checkpoint.render(&mut session, &cancel, &path, progress)?;
-                Some(checkpoint)
-            } else if self.recoverable {
+            if self.recoverable {
                 let file = store.dir.join(format!("{id}.ace-resume"));
                 let checkpoint = Recovery::create(&composition, index, &file)?;
                 job.lock().unwrap().checkpoint = Some(id.clone());
                 checkpoint.run(&mut session, &cancel, &path, progress)?;
-                None
             } else {
                 composition.write_song(&mut session, &cancel, index, &path, progress)?;
-                None
-            };
+            }
             job.lock().unwrap().published(
                 &id,
                 codes as f64 / 25.,
@@ -464,7 +501,7 @@ impl Work {
                 composition.first_music_seed + index as u64,
                 None,
             );
-            record(&mut batch, &id, held)?;
+            record(&mut batch, &id)?;
             job.lock().unwrap().checkpoint = None;
         }
         Ok(())
@@ -667,6 +704,23 @@ impl Studio {
             .map(|(p, op, name)| p.batch(&op, name.as_deref()))
             .transpose()
             .map_err(invalid)?;
+        if let Some(b) = &batch
+            && work.resume.is_none()
+            && work.donor.is_none()
+            && work.structure.is_none()
+        {
+            // Persist the full request before acknowledging it, even if the GPU is busy.
+            let r = b.start_job(&work.composition()?).map_err(projects::error)?;
+            work.resume = Some((r.checkpoint_id().unwrap(), r));
+        }
+        let mut remaining = work.options.takes.unwrap_or(1);
+        if let Some((_, r)) = &work.resume {
+            remaining = r.total_takes() - r.candidate() + 1;
+            if remaining > 16 {
+                return Err(invalid("HTTP limit is 16 remaining takes".into()));
+            }
+            work.song_codes = Some(r.target_codes());
+        }
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.len() >= 128
             && let Some(i) = jobs.iter().position(|j| !j.lock().unwrap().active())
@@ -678,6 +732,8 @@ impl Studio {
             progress: work.song_codes.map(|codes| {
                 let mut p = Progress::new(1, work.options.takes.unwrap_or(1), codes);
                 if let Some((_, r)) = &work.resume {
+                    p.take = r.candidate();
+                    p.total_takes = r.total_takes();
                     p.music_codes = r.saved_codes();
                 }
                 p
@@ -702,18 +758,17 @@ impl Studio {
             if let Some(progress) = &mut job.progress {
                 progress.preview = None;
             }
-            job.status =
-                if job.cancel.cancelled() && job.takes.len() < work.options.takes.unwrap_or(1) {
-                    Status::Cancelled
-                } else {
-                    match outcome.unwrap_or_else(|_| Err("composition worker failed".into())) {
-                        Ok(()) => Status::Completed,
-                        Err(message) => {
-                            job.error = Some(message);
-                            Status::Failed
-                        }
+            job.status = if job.cancel.cancelled() && job.takes.len() < remaining {
+                Status::Cancelled
+            } else {
+                match outcome.unwrap_or_else(|_| Err("composition worker failed".into())) {
+                    Ok(()) => Status::Completed,
+                    Err(message) => {
+                        job.error = Some(message);
+                        Status::Failed
                     }
-                };
+                }
+            };
         });
         Ok(response)
     }

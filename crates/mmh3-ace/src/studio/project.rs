@@ -1,6 +1,6 @@
 //! A portable project is a directory of immutable versions and a single
 //! atomically replaced manifest. Only publication holds the writer lock.
-use super::recovery::Origin;
+use super::recovery::{Origin, SavedEdit};
 use super::*;
 use std::{
     collections::BTreeMap,
@@ -155,6 +155,11 @@ pub struct Comparison {
 #[derive(Serialize)]
 pub struct ProjectRecovery {
     pub checkpoint: String,
+    pub operation: String,
+    pub candidate: usize,
+    pub total_takes: usize,
+    pub completed_versions: Vec<u64>,
+    pub music_seed: u64,
     pub parent: Option<u64>,
     pub label: String,
     pub music_codes: usize,
@@ -559,20 +564,20 @@ impl Project {
         {
             return Err("invalid project checkpoint".into());
         }
-        if self
-            .info
-            .versions
-            .iter()
-            .any(|v| v.checkpoint.as_deref() == Some(id))
-        {
-            return Err("checkpoint already published".into());
-        }
         Ok(self.dir.join(format!("{id}.ace-resume")))
     }
 
     pub fn recovery(&self, id: &str) -> Result<Recovery> {
         let path = self.checkpoint_path(id)?;
         if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            if self
+                .info
+                .versions
+                .iter()
+                .any(|v| v.checkpoint.as_deref() == Some(id))
+            {
+                return Err("checkpoint already published".into());
+            }
             return Err("unknown project checkpoint".into());
         }
         let checkpoint = Recovery::open(&path)?;
@@ -583,7 +588,37 @@ impl Project {
         if let Some(parent) = origin.parent {
             self.info.version(parent)?;
         }
+        if let Some(spec) = &origin.edit
+            && self.session_crc(origin.parent)? != spec.session_crc32
+        {
+            return Err("checkpoint parent session mismatch".into());
+        }
+        // A killed worker may have committed a version before rotating its checkpoint.
+        // Only advance the in-memory lease here. Listing must never rewrite files.
+        let mut current = origin;
+        loop {
+            let key = current.publication();
+            if !self
+                .info
+                .versions
+                .iter()
+                .any(|v| v.checkpoint.as_ref() == Some(&key))
+            {
+                break;
+            }
+            if !checkpoint.advance(false)? {
+                return Err("checkpoint already published".into());
+            }
+            current = checkpoint.origin().unwrap();
+        }
         Ok(checkpoint)
+    }
+
+    fn session_crc(&self, id: Option<u64>) -> Result<u32> {
+        match self.info.version(id.ok_or("missing edit parent")?)?.data {
+            VersionData::Take { session_crc32, .. } => Ok(session_crc32),
+            _ => Err("expected a rendered parent".into()),
+        }
     }
 
     /// Only offer complete, idle checkpoints. Active leases stay with their writers.
@@ -595,7 +630,21 @@ impl Project {
                 && let Ok(r) = self.recovery(id)
             {
                 let origin = r.origin().unwrap();
+                let completed_versions = self
+                    .info
+                    .versions
+                    .iter()
+                    .filter_map(|v| {
+                        let batch_id = v.checkpoint.as_deref()?.split(':').next()?;
+                        (batch_id == id).then_some(v.id)
+                    })
+                    .collect();
                 items.push(ProjectRecovery {
+                    completed_versions,
+                    operation: origin.operation,
+                    candidate: origin.candidate,
+                    total_takes: origin.total_takes,
+                    music_seed: r.music_seed(),
                     checkpoint: origin.id,
                     parent: origin.parent,
                     label: origin.label,
@@ -643,7 +692,34 @@ pub struct ProjectBatch {
     first: bool,
 }
 impl ProjectBatch {
+    /// Create one lease covering the current and all unstarted candidates.
+    pub fn start_job(&self, job: &Composition<'_>) -> Result<Recovery> {
+        let edit = if let Some(edit) = &job.edit {
+            let crc = self.project.session_crc(self.parent)?;
+            let base = self.project.load(self.parent)?;
+            if base.codes() != edit.base.codes() || base.pcm() != edit.base.pcm() {
+                return Err("edit base differs from project parent".into());
+            }
+            Some(SavedEdit::new(edit, job.fade_frames, crc))
+        } else {
+            None
+        };
+        self.start(job, 0, job.takes, self.operation.clone(), edit)
+    }
+
     pub fn start_song(&self, song: &Composition<'_>, index: usize) -> Result<Recovery> {
+        song.song_codes()?;
+        self.start(song, index, 1, "song".into(), None)
+    }
+
+    fn start(
+        &self,
+        song: &Composition<'_>,
+        index: usize,
+        total_takes: usize,
+        operation: String,
+        edit: Option<SavedEdit>,
+    ) -> Result<Recovery> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -659,6 +735,10 @@ impl ProjectBatch {
                 parent: self.parent,
                 label: self.name.clone(),
                 first: self.first,
+                candidate: 1,
+                total_takes,
+                operation,
+                edit,
             }),
         )
     }
@@ -667,14 +747,67 @@ impl ProjectBatch {
         self.project.recovery(id)
     }
 
-    /// Keep the original parent, even when the user switched branches after a crash.
-    pub fn record_song(&mut self, take: &Take, checkpoint: Recovery) -> Result<u64> {
+    pub fn render_candidate(
+        &self,
+        checkpoint: &Recovery,
+        session: &mut Session,
+        cancel: &Cancellation,
+        path: &Path,
+        song_progress: impl Fn(SongProgress) + Sync,
+        edit_progress: impl Fn(EditProgress) + Sync,
+    ) -> Result<Take> {
         let origin = checkpoint.origin().ok_or("missing project origin")?;
+        if !checkpoint.belongs_to(&self.project.checkpoint_path(&origin.id)?) {
+            return Err("checkpoint belongs to another project".into());
+        }
+        if let Some(spec) = origin.edit {
+            if self.project.session_crc(origin.parent)? != spec.session_crc32 {
+                return Err("checkpoint parent session mismatch".into());
+            }
+            let base = self.project.load(origin.parent)?;
+            checkpoint.render_take(Some(&base), session, cancel, path, edit_progress)?;
+        } else if origin.operation == "generate" {
+            checkpoint.render_take(None, session, cancel, path, edit_progress)?;
+        } else {
+            checkpoint.render(session, cancel, path, song_progress)?;
+        }
+        Take::load(path)
+    }
+
+    pub fn record_song(&mut self, take: &Take, checkpoint: Recovery) -> Result<u64> {
+        if checkpoint.total_takes() != 1 {
+            return Err("use record_candidate for a batch".into());
+        }
+        self.record_candidate(take, checkpoint).map(|r| r.0)
+    }
+
+    /// Commit the version first. A stale on-disk cursor is repaired from the manifest on reopen.
+    pub fn record_candidate(
+        &mut self,
+        take: &Take,
+        checkpoint: Recovery,
+    ) -> Result<(u64, Option<Recovery>)> {
+        let origin = checkpoint.origin().ok_or("missing project origin")?;
+        let saved = checkpoint.saved().1;
+        let expected = if let Some(spec) = &origin.edit {
+            let base = self.project.load(origin.parent)?;
+            spec.restore(&base)?.assemble(&saved)
+        } else {
+            saved
+        };
+        let key = origin.publication();
         if !checkpoint.belongs_to(&self.project.checkpoint_path(&origin.id)?)
+            || self
+                .project
+                .info
+                .versions
+                .iter()
+                .any(|v| v.checkpoint.as_ref() == Some(&key))
             || take.seed() != checkpoint.seed()
             || take.music_seed() != checkpoint.music_seed()
-            || take.codes().len() != checkpoint.target_codes()
-            || take.codes() != checkpoint.saved().1
+            || (origin.operation != "generate"
+                && checkpoint.saved_codes() != checkpoint.target_codes())
+            || take.codes() != expected
         {
             return Err("take does not match project checkpoint".into());
         }
@@ -690,11 +823,15 @@ impl ProjectBatch {
             &self.operation,
             take_data(take),
             Some(take),
-            Some(origin.id),
+            Some(key),
         )?;
         self.first = false;
-        checkpoint.cleanup();
-        Ok(id)
+        if checkpoint.advance(true)? {
+            Ok((id, Some(checkpoint)))
+        } else {
+            checkpoint.cleanup();
+            Ok((id, None))
+        }
     }
 
     pub fn record(&mut self, take: &Take) -> Result<u64> {
