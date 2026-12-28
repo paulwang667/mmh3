@@ -143,6 +143,7 @@ fn main() {
     let out_path =
         arg_value(&args, "--out").unwrap_or_else(|| "ace-music/songs/song.wav".to_owned());
     let opts = SongOptions {
+        arrangement: None,
         caption: arg_value(&args, "--caption").unwrap_or_else(|| "test caption solo piano".to_owned()),
         lyrics: match arg_value(&args, "--lyrics-file") {
             Some(f) => std::fs::read_to_string(&f).unwrap_or_else(|_| "la la la".to_owned()),

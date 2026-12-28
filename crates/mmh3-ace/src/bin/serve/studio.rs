@@ -56,8 +56,9 @@ enum Request {
     },
     Repaint {
         base: String,
-        start: f64,
-        end: f64,
+        start: Option<f64>,
+        end: Option<f64>,
+        section: Option<usize>,
         fade_ms: Option<usize>,
         match_loudness: Option<bool>,
         #[serde(default)]
@@ -65,8 +66,9 @@ enum Request {
     },
     Replace {
         base: String,
-        start: f64,
-        end: f64,
+        start: Option<f64>,
+        end: Option<f64>,
+        section: Option<usize>,
         donor: String,
         #[serde(default)]
         donor_start: f64,
@@ -78,6 +80,21 @@ enum Request {
 enum Selection {
     Append(usize),
     Interval(std::ops::Range<usize>),
+    Section(usize),
+}
+
+impl Selection {
+    fn parse(start: Option<f64>, end: Option<f64>, section: Option<usize>) -> Result<Self> {
+        match (start, end, section) {
+            (Some(s), Some(e), None) => Ok(Self::Interval(
+                code_index(s).map_err(invalid)?..code_index(e).map_err(invalid)?,
+            )),
+            (None, None, Some(n)) => Ok(Self::Section(n)),
+            _ => Err(invalid(
+                "specify either start and end or a section number".into(),
+            )),
+        }
+    }
 }
 
 struct Work {
@@ -112,7 +129,7 @@ impl Work {
             Request::Generate { duration, options } => {
                 work.options = options;
                 work.duration = duration;
-                work.composition()?;
+                work.composition()?.validate_take().map_err(invalid)?;
                 return Ok(work);
             }
             Request::Extend {
@@ -134,6 +151,7 @@ impl Work {
                 base,
                 start,
                 end,
+                section,
                 options,
                 fade_ms,
                 match_loudness,
@@ -141,7 +159,7 @@ impl Work {
                 work.options = options;
                 (
                     base,
-                    Selection::Interval(pos(start)?..pos(end)?),
+                    Selection::parse(start, end, section)?,
                     fade_ms,
                     match_loudness,
                 )
@@ -150,19 +168,17 @@ impl Work {
                 base,
                 start,
                 end,
+                section,
                 donor,
                 donor_start,
                 fade_ms,
                 match_loudness,
             } => {
-                let range = pos(start)?..pos(end)?;
+                let selection = Selection::parse(start, end, section)?;
                 let from = pos(donor_start)?;
                 let take = studio.load(&donor)?;
-                if from + range.len() > take.codes().len() {
-                    return Err(invalid("donor is too short".into()));
-                }
                 work.donor = Some((take, from));
-                (base, Selection::Interval(range), fade_ms, match_loudness)
+                (base, selection, fade_ms, match_loudness)
             }
         };
         work.source = Some((studio.load(&base)?, selection));
@@ -171,8 +187,11 @@ impl Work {
             .checked_mul(48)
             .ok_or_else(|| invalid("fade too long".into()))?;
         work.matching = matching.unwrap_or(true);
-        if work.donor.is_some() {
-            work.edit()?;
+        if let Some((donor, from)) = &work.donor {
+            let edit = work.edit()?.ok_or_else(|| invalid("missing base".into()))?;
+            if from + edit.code_count() > donor.codes().len() {
+                return Err(invalid("donor is too short".into()));
+            }
         } else {
             work.composition()?;
         }
@@ -186,6 +205,7 @@ impl Work {
         let edit = match selection {
             Selection::Append(count) => base.extend(*count),
             Selection::Interval(range) => base.repaint(range.clone()),
+            Selection::Section(n) => base.section_range(*n).and_then(|r| base.repaint(r)),
         }
         .map_err(invalid)?;
         Ok(Some(edit.match_loudness(self.matching)))

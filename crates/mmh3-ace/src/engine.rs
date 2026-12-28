@@ -25,6 +25,7 @@ pub(crate) const REDO: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongOptions {
+    pub arrangement: Option<crate::studio::Arrangement>,
     pub caption: String,
     pub lyrics: String,
     pub duration: Option<f64>,
@@ -179,7 +180,7 @@ fn given_plan_prefix(text: &str, given: &[(&str, String)]) -> Option<String> {
 
 /// Official `completed_abc_prefix`: keep through the last measure
 /// separator (comments and quoted strings excluded).
-fn completed_abc_prefix(text: &str) -> String {
+pub(crate) fn completed_abc_prefix(text: &str) -> String {
     let header_end = {
         let mut found = None;
         let mut offset = 0usize;
@@ -299,13 +300,18 @@ pub(crate) fn prepare_plan(
     opts: &SongOptions,
 ) -> MR<PreparedPlan> {
     let seed = opts.seed;
-    let user = prepare_user_prompt(&opts.caption, &opts.lyrics);
-    let chat_for = |abc: bool| {
-        build_chat_prompt_user(&format!(
-            "{user}\n\n# Reference\nnone\nuse_abc: {}",
-            if abc { "true" } else { "false" }
-        ))
-    };
+    let arrangement = opts.arrangement.as_ref();
+    if let Some(a) = arrangement {
+        a.validate(opts.duration, opts.abc)?;
+    }
+    let score = arrangement.and_then(|a| a.melody_abc.as_deref());
+    if score.is_some_and(|s| tok.encode(s).len() > 8192) {
+        return Err("melody_abc exceeds 8192 tokens".into());
+    }
+    let caption = |base: &str| arrangement.map_or_else(|| base.to_owned(), |a| a.caption(base, None));
+    let lyrics = arrangement.and_then(|a| a.lyrics()).unwrap_or_else(|| opts.lyrics.clone());
+    let user = prepare_user_prompt(&caption(&opts.caption), &lyrics);
+    let chat_for = |abc| music_chat(&user, abc);
     let mut given: Vec<(&str, String)> = Vec::new();
     if let Some(b) = &opts.bpm {
         given.push(("bpm", b.clone()));
@@ -321,7 +327,10 @@ pub(crate) fn prepare_plan(
     }
 
     // ---- plan (with retries and given-field forcing) ----
-    let chat = chat_for(opts.abc);
+    if let Some(lang) = arrangement.and_then(|a| a.language.as_ref()) {
+        given.push(("language", lang.clone()));
+    }
+    let chat = chat_for(opts.abc || score.is_some());
     let chat_ids: Vec<u64> = tok.encode(&chat).into_iter().map(u64::from).collect();
     let mut attempt = 0u64;
     let (plan, meta, duration, music_limit) = loop {
@@ -336,7 +345,7 @@ pub(crate) fn prepare_plan(
         let mut full_text = format!("{seeded_text}{text}");
         // Given-field forcing rounds.
         let mut outcome: Result<String, String> = Err("incomplete plan".into());
-        for _round in 0..5 {
+        for _round in 0..=5 {
             let (plan_text, complete) = extract_cot(&full_text);
             if !complete {
                 break;
@@ -388,8 +397,8 @@ pub(crate) fn prepare_plan(
     };
 
     let condition = Condition {
-        caption: meta.caption.clone().unwrap_or_else(|| opts.caption.clone()),
-        lyrics: opts.lyrics.clone(),
+        caption: caption(meta.caption.as_deref().unwrap_or(&opts.caption)),
+        lyrics,
         duration_seconds: duration,
         bpm: meta.bpm.clone(),
         timesignature: meta.timesignature.clone(),
@@ -399,7 +408,10 @@ pub(crate) fn prepare_plan(
 
     // ---- optional ABC score ----
     let mut abc_text: Option<String> = None;
-    let music_prefix_text = if opts.abc {
+    let music_prefix_text = if let Some(score) = score {
+        abc_text = Some(score.to_owned());
+        format!("{chat}{plan}\n<abc>\n{score}\n</abc>\n\n")
+    } else if opts.abc {
         let prefix = format!("{chat}{plan}\n<abc>\n");
         let prefix_ids: Vec<u64> = tok.encode(&prefix).iter().map(|&i| i as u64).collect();
         let (_ids, text) = lm.generate_stage(&prefix_ids, 8192, Stage::Abc, seed, tok, Some("</abc>"), opts.greedy, opts.temp_override, opts.top_p_override)?;
@@ -444,8 +456,57 @@ fn music_sampling(opts: &SongOptions) -> crate::generate::Sampling {
     sampling
 }
 
+fn music_chat(user: &str, abc: bool) -> String {
+    build_chat_prompt_user(&format!("{user}\n\n# Reference\nnone\nuse_abc: {abc}"))
+}
+
+// Each section gets its own prompt and exact code allocation. Prepend the
+// entire musical history so crossing a section never resets the song.
+fn fill_selection(
+    lm: &mut LmMetal,
+    tok: &Tokenizer,
+    opts: &SongOptions,
+    plan: &PreparedPlan,
+    left: &[u64],
+    count: usize,
+    seed: u64,
+    mut emit: Option<&mut dyn FnMut(u64) -> MR<()>>,
+) -> MR<Vec<u64>> {
+    let first = lm.music_range().0;
+    let sampling = music_sampling(opts);
+    let Some(a) = opts.arrangement.as_ref().filter(|a| !a.sections.is_empty()) else {
+        let mut prefix = plan.prefix_ids.clone();
+        prefix.extend(left.iter().map(|&code| first + code));
+        return lm.fill_music(&prefix, count, seed, &sampling, emit);
+    };
+    let mut codes = Vec::with_capacity(count);
+    let mut send = |id| match &mut emit {
+        Some(callback) => callback(id),
+        None => Ok(()),
+    };
+    for (i, (range, section)) in a.ranges()?.into_iter().zip(&a.sections).enumerate() {
+        let start = range.start.max(left.len());
+        let end = range.end.min(left.len() + count);
+        if start >= end { continue; }
+        let caption = a.caption(&opts.caption, Some(section));
+        let user = prepare_user_prompt(&caption, &section.lyric_block());
+        let chat = music_chat(&user, plan.abc.is_some());
+        let score = plan.abc.as_ref().map(|s| format!("\n<abc>\n{s}\n</abc>")).unwrap_or_default();
+        let text = format!("{chat}{}{score}\n\n", plan.plan);
+        let mut prefix: Vec<u64> = tok.encode(&text).into_iter().map(u64::from).collect();
+        prefix.extend(left.iter().chain(&codes).map(|&code| first + code));
+        let section_seed = seed.wrapping_add((i as u64).wrapping_mul(COT_RETRY_SEED_STRIDE));
+        codes.extend(lm.fill_music(&prefix, end - start, section_seed, &sampling, Some(&mut send))?);
+    }
+    if codes.len() != count {
+        return Err("timeline does not cover the selected music".into());
+    }
+    Ok(codes)
+}
+
 pub(crate) fn full_song(
     lm: &mut LmMetal,
+    tok: &Tokenizer,
     opts: &SongOptions,
     plan: &PreparedPlan,
     count: usize,
@@ -459,9 +520,7 @@ pub(crate) fn full_song(
         }
         Ok(())
     };
-    let codes = lm.fill_music(
-        &plan.prefix_ids, count, seed, &music_sampling(opts), Some(&mut send),
-    )?;
+    let codes = fill_selection(lm, tok, opts, plan, &[], count, seed, Some(&mut send))?;
     Ok(SongTokens {
         codes, plan: plan.plan.clone(), abc: plan.abc.clone(), condition: plan.condition.clone(),
     })
@@ -469,16 +528,14 @@ pub(crate) fn full_song(
 
 pub(crate) fn edit_music(
     lm: &mut LmMetal,
+    tok: &Tokenizer,
     opts: &SongOptions,
     plan: &PreparedPlan,
     edit: &crate::studio::Edit<'_>,
     seed: u64,
     mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
-    let first = lm.music_range().0;
-    let mut prefix = plan.prefix_ids.clone();
-    prefix.extend(edit.left().iter().map(|&code| first + code));
-    let replacement = lm.fill_music(&prefix, edit.len(), seed, &music_sampling(opts), None)?;
+    let replacement = fill_selection(lm, tok, opts, plan, edit.left(), edit.code_count(), seed, None)?;
     let codes = edit.assemble(&replacement);
     // Render both sides for DiT context. The studio restores the original
     // samples outside the selection after the decoder has crossed each seam.
@@ -501,6 +558,9 @@ pub(crate) fn sample_music(
     music_seed: Option<u64>,
     mut emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
 ) -> MR<SongTokens> {
+    if opts.arrangement.as_ref().is_some_and(|a| !a.sections.is_empty()) {
+        return Err("timed sections require song mode".into());
+    }
     let drafter = if opts.dspark { drafter } else { None };
     if drafter.is_some() && bounds != lm.music_range() {
         return Err("drafter and target music ranges differ".into());

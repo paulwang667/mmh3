@@ -1,6 +1,6 @@
 //! Non-destructive ACE composition. See `compose --help`.
 use mmh3_ace::pipeline::{Cancellation, Session};
-use mmh3_ace::studio::{Creation, SongProgress, Take, code_index};
+use mmh3_ace::studio::{Arrangement, Creation, SongProgress, Take, code_index};
 use std::{
     collections::BTreeMap,
     fs,
@@ -22,6 +22,9 @@ Edit loudness is matched by default. Use --no-match-loudness to disable it.
 Song fills the full duration on the 0.04 s grid. Generate, song, extend and repaint accept --takes N, --seed N, --music-seed N,
 --caption TEXT, --lyrics TEXT or --lyrics-file PATH, --abc, --bpm N,
 --keyscale KEY, --timesignature METER, --nfe N and --models-root DIR.
+Use --style TEXT, --language CODE, --melody-file SCORE.abc or
+--arrangement-file FILE.json. Timed sections require song mode.
+For repaint or replace, --section N (1-based) can replace --start and --end.
 ABC is off by default. Replace copies an existing excerpt without inference.";
 
 type Result<T> = std::result::Result<T, String>;
@@ -131,7 +134,13 @@ fn run() -> Result<()> {
     let edit = match &base {
         None => None,
         Some(t) if command == "extend" => Some(t.extend(args.time("--seconds")?)?),
-        Some(t) => Some(t.repaint(args.time("--start")?..args.time("--end")?)?),
+        Some(t) => {
+            let range = match args.number("--section")? {
+                Some(n) => t.section_range(n)?,
+                None => args.time("--start")?..args.time("--end")?,
+            };
+            Some(t.repaint(range)?)
+        }
     }
     .map(|e| e.match_loudness(args.take("--no-match-loudness").is_none()));
     if command == "replace" {
@@ -153,7 +162,29 @@ fn run() -> Result<()> {
     } else {
         None
     };
+    let mut arrangement: Arrangement = match args.take("--arrangement-file") {
+        Some(f) => serde_json::from_slice(&fs::read(&f).map_err(|e| format!("{f}: {e}"))?)
+            .map_err(|e| format!("{f}: {e}"))?,
+        None => Arrangement::default(),
+    };
+    for (flag, field) in [
+        ("--language", &mut arrangement.language),
+        ("--style", &mut arrangement.style),
+        ("--melody-file", &mut arrangement.melody_abc),
+    ] {
+        if let Some(value) = args.take(flag) {
+            if field.is_some() {
+                return Err(format!("{flag} already supplied in arrangement"));
+            }
+            *field = Some(if flag == "--melody-file" {
+                fs::read_to_string(&value).map_err(|e| format!("{value}: {e}"))?
+            } else {
+                value
+            });
+        }
+    }
     let settings = Creation {
+        arrangement: (arrangement != Arrangement::default()).then_some(arrangement),
         caption: args.take("--caption"),
         lyrics,
         seed: args.number("--seed")?,

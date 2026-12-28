@@ -1,0 +1,248 @@
+//! Structured musical direction shared by the studio CLI and HTTP API.
+use super::{Edit, MUSIC_TOKEN_RATE_HZ, Result, Take, code_index};
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Arrangement {
+    pub language: Option<String>,
+    pub style: Option<String>,
+    pub melody_abc: Option<String>,
+    pub sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Section {
+    pub name: String,
+    pub seconds: f64,
+    pub style: Option<String>,
+    pub vocal: Option<String>,
+    pub lyrics: Option<String>,
+}
+
+fn label(value: &str) -> Result<()> {
+    if value.trim().is_empty()
+        || value.len() > 512
+        || value.contains(['[', ']', '\r', '\n', '<', '>'])
+    {
+        return Err(
+            "expected a nonempty single-line label without brackets (max 512 bytes)".into(),
+        );
+    }
+    Ok(())
+}
+
+impl Section {
+    pub(crate) fn description(&self) -> String {
+        let mut text = format!("{} ({}s)", self.name, self.seconds);
+        for detail in [&self.style, &self.vocal].into_iter().flatten() {
+            text.push_str(", ");
+            text.push_str(detail);
+        }
+        text
+    }
+
+    pub(crate) fn lyric_block(&self) -> String {
+        let mut tag = self.name.clone();
+        if let Some(vocal) = &self.vocal {
+            tag.push_str(" - ");
+            tag.push_str(vocal);
+        }
+        let words = self.lyrics.as_deref().unwrap_or("").trim();
+        format!(
+            "[{tag}]\n{}",
+            if words.is_empty() {
+                "[Instrumental]"
+            } else {
+                words
+            }
+        )
+    }
+}
+
+impl Arrangement {
+    pub(crate) fn ranges(&self) -> Result<Vec<Range<usize>>> {
+        if self.sections.len() > 64 {
+            return Err("at most 64 sections per song".into());
+        }
+        let mut offset = 0;
+        self.sections
+            .iter()
+            .map(|s| {
+                let start = offset;
+                let length = code_index(s.seconds)?;
+                if length == 0 {
+                    return Err("section duration must be positive".into());
+                }
+                offset += length;
+                Ok(start..offset)
+            })
+            .collect()
+    }
+
+    pub(crate) fn validate(&self, duration: Option<f64>, auto_abc: bool) -> Result<()> {
+        if let Some(lang) = &self.language
+            && !crate::pipeline::KNOWN_LANGUAGES.contains(&lang.as_str())
+        {
+            return Err(format!("unsupported language {lang}"));
+        }
+        if let Some(style) = &self.style {
+            label(style)?;
+        }
+        if let Some(score) = &self.melody_abc {
+            if auto_abc {
+                return Err("choose either automatic ABC or melody_abc".into());
+            }
+            if score.len() > 65536
+                || score.contains("<|")
+                || score.contains("</")
+                || score.contains("<abc>")
+            {
+                return Err("invalid or oversized ABC score".into());
+            }
+            let complete = crate::engine::completed_abc_prefix(score);
+            if complete.is_empty()
+                || score[complete.len()..].lines().any(|line| {
+                    let rest = line.trim();
+                    !rest.is_empty() && !rest.starts_with('%')
+                })
+            {
+                return Err(
+                    "melody_abc requires a K: header and complete measures ending in a bar line"
+                        .into(),
+                );
+            }
+        }
+        for s in &self.sections {
+            label(&s.name)?;
+            for detail in [&s.style, &s.vocal].into_iter().flatten() {
+                label(detail)?;
+            }
+        }
+        if let Some(last) = self.ranges()?.last() {
+            let total = code_index(duration.ok_or("timed sections require song duration")?)?;
+            if last.end != total {
+                return Err("section lengths must add up to song duration".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn caption(&self, base: &str, focus: Option<&Section>) -> String {
+        let mut text = base.to_owned();
+        if let Some(style) = &self.style {
+            text.push_str(&format!(". Style: {style}"));
+        }
+        if let Some(section) = focus {
+            text.push_str(&format!(". Current section: {}", section.description()));
+        } else if !self.sections.is_empty() {
+            let parts = self
+                .sections
+                .iter()
+                .map(Section::description)
+                .collect::<Vec<_>>();
+            text.push_str(&format!(". Structure: {}", parts.join(" / ")));
+        }
+        text
+    }
+
+    pub(crate) fn lyrics(&self) -> Option<String> {
+        (!self.sections.is_empty()).then(|| {
+            self.sections
+                .iter()
+                .map(Section::lyric_block)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+    }
+
+    pub(super) fn resolve(
+        change: Option<Self>,
+        edit: Option<&Edit<'_>>,
+        lyrics: Option<String>,
+        auto_abc: bool,
+    ) -> Result<(Option<Self>, String)> {
+        let prior = edit.map(|e| e.base);
+        let mut a = prior
+            .and_then(Take::arrangement)
+            .cloned()
+            .unwrap_or_default();
+        let change = change.unwrap_or_default();
+        if let Some(lang) = change.language {
+            a.language = Some(lang.trim().to_ascii_lowercase());
+        }
+        if auto_abc {
+            a.melody_abc = None;
+        }
+        if let Some(score) = change.melody_abc {
+            a.melody_abc = Some(
+                score
+                    .trim_start_matches('\u{feff}')
+                    .trim()
+                    .replace("\r\n", "\n"),
+            );
+        }
+        if !change.sections.is_empty() {
+            if lyrics.is_some() {
+                return Err("put lyrics inside sections when supplying a timeline".into());
+            }
+            a.sections = change.sections;
+            if change.style.is_some() {
+                a.style = change.style;
+            }
+        } else if let Some(e) = edit
+            && !a.sections.is_empty()
+        {
+            if e.range.start == e.base.codes().len() {
+                a.sections.push(Section {
+                    name: "Continuation".into(),
+                    seconds: e.code_count() as f64 / MUSIC_TOKEN_RATE_HZ,
+                    style: change.style,
+                    vocal: None,
+                    lyrics,
+                });
+            } else if lyrics.is_some() || change.style.is_some() {
+                let index = a
+                    .ranges()?
+                    .iter()
+                    .position(|r| r == &e.range)
+                    .ok_or("select one complete section to change its lyrics or style")?;
+                if lyrics.is_some() {
+                    a.sections[index].lyrics = lyrics;
+                }
+                if change.style.is_some() {
+                    a.sections[index].style = change.style;
+                }
+            }
+        } else {
+            if change.style.is_some() {
+                a.style = change.style;
+            }
+            let text = lyrics.unwrap_or_else(|| {
+                prior.map_or_else(|| "[Instrumental]".into(), |t| t.condition().lyrics.clone())
+            });
+            return Ok(((a != Self::default()).then_some(a), text));
+        }
+        let text = a.lyrics().ok_or("missing sections")?;
+        Ok((Some(a), text))
+    }
+}
+
+impl Take {
+    pub fn arrangement(&self) -> Option<&Arrangement> {
+        self.info.arrangement.as_ref()
+    }
+
+    /// One-based section number to the half-open range of semantic codes.
+    pub fn section_range(&self, number: usize) -> Result<Range<usize>> {
+        let a = self.arrangement().ok_or("take has no arrangement")?;
+        let ranges = a.ranges()?;
+        number
+            .checked_sub(1)
+            .and_then(|i| ranges.get(i))
+            .cloned()
+            .ok_or_else(|| "section number outside timeline (starts at 1)".into())
+    }
+}

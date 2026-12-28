@@ -197,6 +197,7 @@ impl Composition<'_> {
             },
             |tokens| {
                 checkpoint = Some(Checkpoint {
+                    arrangement: self.options.arrangement.clone(),
                     codes: tokens.codes.clone(),
                     condition: tokens.condition.clone(),
                     plan: tokens.plan.clone(),

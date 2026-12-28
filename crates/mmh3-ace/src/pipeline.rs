@@ -153,6 +153,7 @@ impl Planner {
         if let Selection::Song { codes, .. } = selection {
             return crate::engine::full_song(
                 &mut self.lm,
+                &self.tokenizer,
                 opts,
                 &self.last.as_ref().unwrap().1,
                 codes,
@@ -163,6 +164,7 @@ impl Planner {
         if let Selection::Edit(edit) = selection {
             return crate::engine::edit_music(
                 &mut self.lm,
+                &self.tokenizer,
                 opts,
                 &self.last.as_ref().unwrap().1,
                 edit,
@@ -935,13 +937,14 @@ impl Session {
     }
 }
 
+pub(crate) const KNOWN_LANGUAGES: [&str; 12] = [
+    "en", "zh", "yue", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar",
+];
+
 pub fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
-    const KNOWN: [&str; 12] = [
-        "en", "zh", "yue", "ja", "ko", "es", "fr", "de", "it", "pt", "ru", "ar",
-    ];
     if let Some(l) = planned {
         let l = l.trim().to_lowercase();
-        if KNOWN.contains(&l.as_str()) {
+        if KNOWN_LANGUAGES.contains(&l.as_str()) {
             return l;
         }
     }
@@ -1051,6 +1054,7 @@ mod tests {
     #[test]
     fn prepare_requires_residency_and_respects_prior_cancellation() {
         let opts = SongOptions {
+            arrangement: None,
             caption: "piano".into(),
             lyrics: String::new(),
             duration: Some(30.),

@@ -1,0 +1,9 @@
+{
+  "language": "zh",
+  "style": "acoustic pop",
+  "melody_abc": "X:1\nM:4/4\nL:1/4\nK:C\nC E G E | D F A F | G A G E | D2 C2 |]",
+  "sections": [
+    { "name": "Intro", "seconds": 4, "style": "solo piano" },
+    { "name": "Chorus", "seconds": 4, "vocal": "soft voice", "lyrics": "风吹过海岸" }
+  ]
+}

@@ -67,6 +67,89 @@ fn same(a: &Take, b: &Take, range: std::ops::Range<usize>) {
 }
 
 #[test]
+fn section_edits_inherit_the_timeline_and_save_a_readable_session() {
+    use mmh3_ace::studio::Creation;
+    let dir = Scratch::new();
+    dir.fixture("base.wav", 1);
+    let file = dir.0.join("base.wav.session.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    meta["arrangement"] = serde_json::json!({"language":"zh", "style":"folk", "melody_abc":"K:C\nCEG|",
+        "sections":[{"name":"Verse","lyrics":"春天","seconds":0.12},{"name":"Chorus","lyrics":"夏天","seconds":0.2,"vocal":"soft"}]});
+    fs::write(&file, meta.to_string()).unwrap();
+    let base = Take::load(&dir.0.join("base.wav")).unwrap();
+    assert_eq!(base.section_range(2).unwrap(), 3..8);
+    assert!(base.section_range(0).is_err());
+    assert!(base.section_range(3).is_err());
+    let settings: Creation = serde_json::from_value(
+        serde_json::json!({"lyrics":"秋天","arrangement":{"style":"strings"}}),
+    )
+    .unwrap();
+    let repaint = settings
+        .clone()
+        .compose(Some(base.repaint(3..8).unwrap()), None, 0)
+        .unwrap();
+    repaint.validate_take().unwrap();
+    assert_eq!(
+        repaint.options.lyrics,
+        "[Verse]\n春天\n\n[Chorus - soft]\n秋天"
+    );
+    let a = repaint.options.arrangement.unwrap();
+    assert_eq!(a.style.as_deref(), Some("folk"));
+    assert_eq!(a.sections[1].style.as_deref(), Some("strings"));
+    assert_eq!(a.melody_abc.as_deref(), Some("K:C\nCEG|"));
+    assert!(
+        settings
+            .clone()
+            .compose(Some(base.repaint(2..5).unwrap()), None, 0)
+            .is_err()
+    );
+    let extended = settings
+        .compose(Some(base.extend(5).unwrap()), None, 0)
+        .unwrap();
+    extended.validate_take().unwrap();
+    let sections = extended.options.arrangement.unwrap().sections;
+    assert_eq!(sections.len(), 3);
+    assert_eq!(sections[2].seconds, 0.2);
+    let saved = dir.0.join("new.wav");
+    base.extend(5)
+        .unwrap()
+        .replace(&base, 3, 0)
+        .unwrap()
+        .save(&saved)
+        .unwrap();
+    let appended = Take::load(&saved).unwrap();
+    assert_eq!(appended.section_range(3).unwrap(), 8..13);
+    assert_eq!(
+        appended.arrangement().unwrap().sections[2]
+            .lyrics
+            .as_deref(),
+        Some("夏天")
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_compose"))
+        .current_dir(&dir.0)
+        .args([
+            "replace",
+            "--base",
+            "base.wav",
+            "--donor",
+            "base.wav",
+            "--section",
+            "2",
+            "--no-match-loudness",
+            "--fade-ms",
+            "0",
+            "--out-dir",
+            "splice",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let spliced = Take::load(&dir.0.join("splice/take-001.wav")).unwrap();
+    same(&base, &spliced, 0..3);
+    assert_eq!(&spliced.codes()[3..], &base.codes()[..5]);
+}
+
+#[test]
 fn selection_and_donor_bounds() {
     assert_eq!(code_index(0.28).unwrap(), 7);
     assert_eq!(code_index(600.).unwrap(), 15000);
@@ -189,6 +272,7 @@ fn replace_cli_works_without_weights_and_can_be_edited_again() {
 #[test]
 fn batch_rejects_invalid_settings_or_cancellation_before_inference() {
     let opts = SongOptions {
+        arrangement: None,
         caption: "piano".into(),
         lyrics: "[Instrumental]".into(),
         seed: 42,

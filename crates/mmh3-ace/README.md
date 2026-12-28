@@ -183,7 +183,7 @@ version as the next base to chain operations.
 {"action":"replace","base":"A","start":2,"end":4,"donor":"B","donor_start":5,"fade_ms":20,"match_loudness":true}
 ```
 
-- `options` supports `caption`, `lyrics`, `seed`, `music_seed`, `abc`, `bpm`,
+- `options` supports `caption`, `arrangement`, `lyrics`, `seed`, `music_seed`, `abc`, `bpm`,
   `keyscale`, `timesignature`, `takes` (1–16) and `nfe` (2–128). Send tempo
   and meter as strings. Replace takes no model options and runs independently
   of the model queue. All edits accept `fade_ms` and `match_loudness`.
@@ -199,6 +199,62 @@ version as the next base to chain operations.
   returns 404, cancellation of a finished job returns 409, a body over
   1 MiB returns 413 and a full queue returns 429. The existing chat
   completion and preview endpoints work with or without a studio.
+
+## Melody, lyrics and timed sections
+
+The [example arrangement](examples/arrangement.json) has a four-second piano
+intro and a four-second chorus. From the repository root, run
+
+```sh
+app=target/release/compose
+score=crates/mmh3-ace/examples/arrangement.json
+$app song --caption "Mandarin pop ballad" --duration 8 --bpm 120 \
+  --keyscale "C major" --timesignature 4 --arrangement-file "$score" --out-dir original
+$app repaint --base original/take-001.wav --section 2 --lyrics "雨落在窗前" \
+  --style "acoustic guitar" --out-dir alternate
+```
+
+For HTTP, send the same JSON object under `options.arrangement`. The
+server accepts inline text only. To use the example with the local studio,
+
+```sh
+jq '{action:"song",duration:8,options:{caption:"Mandarin pop ballad",
+  bpm:"120",timesignature:"4",keyscale:"C major",arrangement:.}}' "$score" |
+  curl -fsS http://127.0.0.1:8000/v1/compositions --json @-
+```
+
+After completion use the returned take ID as `base`, for example
+
+```json
+{"action":"repaint","base":"A","section":2,"options":{"lyrics":"雨落在窗前","arrangement":{"style":"acoustic guitar"}}}
+```
+
+- All arrangement fields are optional. `language` accepts en, zh, yue, ja,
+  ko, es, fr, de, it, pt, ru or ar. `style` describes the genre or instruments.
+  `melody_abc` supplies an ABC score with a K header and complete measures
+  (up to 64 KiB and 8192 tokens). The CLI also accepts `--language`,
+  `--style` and `--melody-file` for fields absent from the JSON.
+  Choose either an explicit score or automatic planning with `--abc`.
+- For a new timeline use `song`. Provide up to 64 sections with required
+  `name` and positive `seconds` on the 40 ms grid. Their durations must add
+  up to the full duration. Set `style`, `vocal` and `lyrics` per section.
+  Omitted or empty lyrics request an instrumental section. Omit top-level
+  lyrics when supplying sections. Without sections, flat lyrics still work.
+- Each section receives an exact number of music codes, with previous
+  codes as context. All sections share a plan, score and render stream.
+  Melody, singing, word timing and style are model guidance. Exact notes
+  and vocal onsets are not guaranteed.
+- Saved sessions carry the arrangement. `repaint` and `replace` accept a
+  one-based `section` in place of `start` and `end`. On a timed take, change
+  lyrics or style by selecting one whole section. `extend` adds a section
+  with the supplied lyrics and style. Sending a new nonempty section list
+  replaces the timeline and must cover the full resulting song. A splice
+  between two whole sections also copies the donor section metadata.
+  Partial splices keep the original labels. Global settings and supplied
+  scores are inherited unless overridden.
+- Rust callers can use `studio::Arrangement`, `Section` and
+  `Take::section_range`. Add `arrangement: None` to existing explicit
+  `SongOptions` or `Creation` literals that do not use these controls.
 
 ## Full songs and in-progress listening
 

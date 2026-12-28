@@ -233,6 +233,7 @@ fn run_generation(
         // responses stay available while another request owns the GPU.
         let mut session = state.acquire(&cancel)?;
         let opts = SongOptions {
+            arrangement: None,
             caption: req.caption.clone(),
             lyrics: req.lyrics.clone(),
             duration: req.duration,

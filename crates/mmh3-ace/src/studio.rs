@@ -1,6 +1,8 @@
 //! ACE takes pair immutable 48 kHz stereo PCM with editable semantic codes.
 //! Positions are zero-based code indices (25 per second), ends exclusive.
 
+mod arrangement;
+pub use arrangement::{Arrangement, Section};
 mod loudness;
 mod song;
 pub use loudness::Loudness;
@@ -48,6 +50,8 @@ struct Checkpoint {
     pcm_crc32: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loudness: Option<Loudness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arrangement: Option<Arrangement>,
 }
 
 pub struct Take {
@@ -120,6 +124,9 @@ impl Take {
             || info.codes.iter().any(|&v| v >= 32768)
         {
             return Err("invalid music codes in session".into());
+        }
+        if let Some(a) = &info.arrangement {
+            a.validate(Some(info.codes.len() as f64 / MUSIC_TOKEN_RATE_HZ), false)?;
         }
         let len = info.codes.len() * STRIDE * 2;
         if fs::metadata(path)
@@ -213,7 +220,7 @@ impl Edit<'_> {
         self.range.end.max(self.base.codes().len()) as f64 / MUSIC_TOKEN_RATE_HZ
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn code_count(&self) -> usize {
         self.range.len()
     }
     pub(crate) fn left(&self) -> &[u64] {
@@ -292,10 +299,39 @@ impl Edit<'_> {
         if cancel.cancelled() {
             return Err("generation cancelled".into());
         }
-        let end = from.checked_add(self.len()).ok_or("donor range overflow")?;
+        let end = from
+            .checked_add(self.code_count())
+            .ok_or("donor range overflow")?;
         let codes = donor.codes().get(from..end).ok_or("donor is too short")?;
         let mut info = self.base.info.clone();
         info.codes = self.assemble(codes);
+        if let Some(a) = &mut info.arrangement
+            && !a.sections.is_empty()
+        {
+            let source = if let Some(d) = donor.arrangement() {
+                d.ranges()?
+                    .iter()
+                    .position(|r| *r == (from..end))
+                    .map(|i| d.sections[i].clone())
+            } else {
+                None
+            };
+            if self.range.start == self.base.codes().len() {
+                a.sections.push(source.unwrap_or_else(|| Section {
+                    name: "Continuation".into(),
+                    seconds: self.code_count() as f64 / MUSIC_TOKEN_RATE_HZ,
+                    style: None,
+                    vocal: None,
+                    lyrics: None,
+                }));
+            } else if let Some(section) = source
+                && let Some(i) = a.ranges()?.iter().position(|r| r == &self.range)
+            {
+                a.sections[i] = section;
+            }
+            a.validate(Some(self.seconds()), false)?;
+            info.condition.lyrics = a.lyrics().ok_or("missing sections")?;
+        }
         info.condition.duration_seconds = self.seconds();
         let mut pcm = self.base.pcm.clone();
         pcm.resize(info.codes.len() * STRIDE, 0);
@@ -310,6 +346,7 @@ impl Edit<'_> {
 #[derive(Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Creation {
+    pub arrangement: Option<Arrangement>,
     pub caption: Option<String>,
     pub lyrics: Option<String>,
     pub seed: Option<u64>,
@@ -340,14 +377,15 @@ impl Creation {
         let first_music_seed = self
             .music_seed
             .unwrap_or_else(|| prior.map_or(seed, Take::music_seed).wrapping_add(1));
+        let (arrangement, lyrics) =
+            Arrangement::resolve(self.arrangement, edit.as_ref(), self.lyrics, self.abc)?;
         let options = SongOptions {
+            arrangement,
             caption,
             seed,
             duration,
             abc: self.abc,
-            lyrics: self.lyrics.unwrap_or_else(|| {
-                cond.map_or_else(|| "[Instrumental]".into(), |c| c.lyrics.clone())
-            }),
+            lyrics,
             bpm: self.bpm.or_else(|| cond.and_then(|c| c.bpm.clone())),
             keyscale: self
                 .keyscale
@@ -383,6 +421,15 @@ pub struct Composition<'a> {
 impl Composition<'_> {
     /// Validate before a job enters the GPU queue.
     pub fn validate(&self) -> Result<()> {
+        if let Some(a) = &self.options.arrangement {
+            a.validate(
+                self.edit
+                    .as_ref()
+                    .map(Edit::seconds)
+                    .or(self.options.duration),
+                self.options.abc,
+            )?;
+        }
         if self.nfe < 2 {
             return Err("AB3 requires at least two evaluations".into());
         }
@@ -410,6 +457,20 @@ impl Composition<'_> {
         Ok(())
     }
 
+    pub fn validate_take(&self) -> Result<()> {
+        self.validate()?;
+        if self.edit.is_none()
+            && self
+                .options
+                .arrangement
+                .as_ref()
+                .is_some_and(|a| !a.sections.is_empty())
+        {
+            return Err("timed sections require song mode".into());
+        }
+        Ok(())
+    }
+
     /// Publish one complete take at a time. The caller may stop the batch
     /// between takes, or cancel the current one with the supplied handle.
     pub fn run(
@@ -418,7 +479,7 @@ impl Composition<'_> {
         cancel: &Cancellation,
         mut publish: impl FnMut(Take) -> Result<()>,
     ) -> Result<()> {
-        self.validate()?;
+        self.validate_take()?;
         let mut opts = self.options.clone();
         if let Some(edit) = &self.edit {
             opts.duration = Some(edit.seconds());
@@ -440,6 +501,7 @@ impl Composition<'_> {
                 ),
                 |tokens| {
                     info = Some(Checkpoint {
+                        arrangement: opts.arrangement.clone(),
                         codes: tokens.codes.clone(),
                         condition: tokens.condition.clone(),
                         plan: tokens.plan.clone(),

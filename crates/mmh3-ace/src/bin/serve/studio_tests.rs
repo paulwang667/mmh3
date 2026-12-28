@@ -98,6 +98,14 @@ fn studio_is_opt_in_and_accepts_only_valid_pairs_and_options() {
         json!(["a"])
     );
     for invalid in [
+        json!({"action":"song","duration":1,"options":{"caption":"x","arrangement":{"language":"xyz"}}}),
+        json!({"action":"song","duration":1,"options":{"caption":"x","arrangement":{"melody_abc":"K:C\nCDEF"}}}),
+        json!({"action":"song","duration":1,"options":{"caption":"x","abc":true,"arrangement":{"melody_abc":"K:C\nCDEF|"}}}),
+        json!({"action":"song","duration":1,"options":{"caption":"x","arrangement":{"sections":[{"name":"Intro","seconds":0.5},{"name":"Chorus","seconds":0.5}]}}}),
+        json!({"action":"song","duration":1,"options":{"caption":"x","arrangement":{"sections":[{"name":"Intro","seconds":2}]}}}),
+        json!({"action":"generate","duration":1,"options":{"caption":"x","arrangement":{"sections":[{"name":"Intro","seconds":1}]}}}),
+        json!({"action":"repaint","base":"a","section":1,"start":0,"end":1}),
+        json!({"action":"replace","base":"a","donor":"a","section":1}),
         json!({"action":"song","options":{"caption":"x"}}),
         json!({"action":"song","duration":1.01,"options":{"caption":"x"}}),
         json!({"action":"song","duration":601,"options":{"caption":"x"}}),
@@ -191,22 +199,82 @@ fn queue_cancel_and_replace_work_while_chat_holds_the_model() {
     );
 }
 
-#[test]
-#[ignore = "requires local ACE weights and Metal, generates two songs in one resident session"]
-fn resident_song_previews_match_completed_audio() {
-    let dir = Fixture::new();
+fn resident_state(dir: &Fixture) -> Arc<State> {
     let root = std::env::var_os("MMH3_ACE_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ace-music/models")
         });
-    let state = Arc::new(State {
+    Arc::new(State {
         studio: Some(studio::Studio::open(dir.0.clone()).unwrap()),
         resident: true,
         session: Mutex::new(pipeline::Session::new(&root, true)),
         root,
         active: Mutex::new(HashMap::new()),
-    });
+    })
+}
+
+#[test]
+#[ignore = "requires local ACE weights and Metal"]
+fn arranged_song_and_section_edits() {
+    let dir = Fixture::new();
+    let state = resident_state(&dir);
+    let run = |body| {
+        let path = submit(&state, body);
+        let started = std::time::Instant::now();
+        loop {
+            let job = json_request(&state, &path, None, 200);
+            if job["status"] == "completed" {
+                let take = &job["takes"][0];
+                let meta = json_request(&state, take["session"].as_str().unwrap(), None, 200);
+                let wav = request(&state, take["wav"].as_str().unwrap(), None, 200);
+                return (take["id"].clone(), meta, wav);
+            }
+            assert!(
+                matches!(job["status"].as_str(), Some("running" | "queued"))
+                    && started.elapsed() < Duration::from_secs(900),
+                "{job}"
+            );
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    };
+    let score = "X:1\nM:4/4\nL:1/4\nK:C\nC E G E | D F A F | G A G E | D2 C2 |]";
+    let (base, meta, wav) = run(json!({"action":"song","duration":8,"options":{
+        "caption":"Mandarin pop ballad", "bpm":"120", "keyscale":"C major", "timesignature":"4",
+        "arrangement":{"language":"zh","style":"acoustic","melody_abc":score,
+        "sections":[{"name":"Intro","seconds":4,"style":"solo piano"},
+        {"name":"Chorus","seconds":4,"vocal":"soft voice","lyrics":"风吹过海岸"}]}
+    }}));
+    assert_eq!(meta["abc"], score);
+    assert_eq!(meta["language"], "zh");
+    assert!(meta["lyrics"].as_str().unwrap().contains("风吹过海岸"));
+    assert_eq!(meta["codes"].as_array().unwrap().len(), 200);
+    assert_eq!(wav.len(), 44 + 8 * 192000);
+    let (edited, changed, other) = run(json!({"action":"repaint","base":base,"section":2,
+        "options":{"lyrics":"雨落在窗前","arrangement":{"style":"guitar"}}}));
+    assert_eq!(changed["abc"], score);
+    assert_eq!(changed["arrangement"]["sections"][1]["style"], "guitar");
+    assert!(changed["lyrics"].as_str().unwrap().contains("雨落在窗前"));
+    assert!(wav[..44 + 4 * 192000] == other[..44 + 4 * 192000]);
+    assert!(wav[44 + 4 * 192000..] != other[44 + 4 * 192000..]);
+    assert_eq!(
+        &meta["codes"].as_array().unwrap()[..100],
+        &changed["codes"].as_array().unwrap()[..100]
+    );
+    let (_, restored_meta, restored) = run(
+        json!({"action":"replace","base":edited,"section":2,"donor":base,
+        "donor_start":4,"match_loudness":false,"fade_ms":0}),
+    );
+    assert!(restored == wav);
+    assert_eq!(restored_meta["arrangement"], meta["arrangement"]);
+    assert_eq!(restored_meta["lyrics"], meta["lyrics"]);
+}
+
+#[test]
+#[ignore = "requires local ACE weights and Metal, generates two songs in one resident session"]
+fn resident_song_previews_match_completed_audio() {
+    let dir = Fixture::new();
+    let state = resident_state(&dir);
     let body = json!({"action":"song","duration":10,"options":{"caption":"Solo piano, gentle flowing arpeggios",
         "seed":42,"bpm":"96","keyscale":"C major","timesignature":"4"}});
     let mut previous = None;
