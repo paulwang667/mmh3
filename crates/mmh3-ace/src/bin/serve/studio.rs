@@ -437,6 +437,10 @@ impl Work {
                         let item = j.takes.last_mut().unwrap();
                         item["take"] = json!(number);
                         item["restored_codes"] = json!(restored);
+                        let render = checkpoint.restored_audio();
+                        item["restored_dit_evaluations"] = json!(render.dit_evaluations);
+                        item["restored_latent_frames"] = json!(render.latent_frames);
+                        item["restored_audio_frames"] = json!(render.audio_frames);
                     }
                     let (version, next) = batch.record_candidate(&take, checkpoint)?;
                     let mut j = job.lock().unwrap();
@@ -455,10 +459,17 @@ impl Work {
             let music_seed = checkpoint.music_seed();
             let duration = checkpoint.target_codes() as f64 / 25.;
             let path = store.dir.join(format!("{id}.wav"));
-            checkpoint.run(&mut session, &cancel, &path, progress)?;
-            job.lock()
-                .unwrap()
-                .published(&id, duration, seed, music_seed, None);
+            let restored = checkpoint.saved_codes();
+            let render = checkpoint.run_report(&mut session, &cancel, &path, progress)?;
+            {
+                let mut j = job.lock().unwrap();
+                j.published(&id, duration, seed, music_seed, None);
+                let item = j.takes.last_mut().unwrap();
+                item["restored_codes"] = json!(restored);
+                item["restored_dit_evaluations"] = json!(render.dit_evaluations);
+                item["restored_latent_frames"] = json!(render.latent_frames);
+                item["restored_audio_frames"] = json!(render.audio_frames);
+            }
             record(&mut batch, &id)?;
             job.lock().unwrap().checkpoint = None;
             return Ok(());
@@ -637,7 +648,9 @@ impl Studio {
             if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".ace-resume"))
                 && let Ok(r) = self.recovery(id)
             {
-                items.push(json!({"checkpoint":id,"music_codes":r.saved_codes(),"target_codes":r.target_codes()}));
+                let render = r.saved_audio().map_err(invalid)?;
+                items.push(json!({"checkpoint":id,"music_codes":r.saved_codes(),"target_codes":r.target_codes(),
+                    "dit_evaluations":render.dit_evaluations,"latent_frames":render.latent_frames,"audio_frames":render.audio_frames}));
             }
         }
         items.sort_by_key(|x| x["checkpoint"].as_str().unwrap().to_owned());

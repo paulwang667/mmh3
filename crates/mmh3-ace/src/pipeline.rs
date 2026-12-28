@@ -9,6 +9,7 @@ use crate::engine::{
     WINDOW_FRAMES, append_windows, prepare_plan, sample_music,
 };
 use crate::lm_metal::LmMetal;
+use crate::studio::audio::{DiffusionJournal, Journal};
 use crate::text::{format_condition_texts, load_hf_tokenizer};
 use crate::weights::WeightFile;
 use mmh3_metal::Device;
@@ -97,6 +98,27 @@ pub(crate) enum Selection<'a> {
     },
 }
 
+impl<'a> Selection<'a> {
+    fn recovery(self) -> Option<&'a crate::studio::Recovery> {
+        match self {
+            Self::Song { recovery, .. } | Self::Edit(_, _, recovery) => recovery,
+            Self::Generate(r, _) => Some(r),
+            Self::Natural => None,
+        }
+    }
+
+    // Commit the prefix before any downstream worker can publish a render record.
+    fn flush_music(self) -> MR<()> {
+        match self {
+            Self::Song {
+                recovery: Some(r), ..
+            }
+            | Self::Generate(r, _) => r.flush_music(),
+            _ => Ok(()), // Edits commit their whole selection before emitting assembled codes.
+        }
+    }
+}
+
 struct Planner {
     lm: LmMetal,
     tokenizer: mmh3_core::tokenizer::Tokenizer,
@@ -151,11 +173,7 @@ impl Planner {
         selection: Selection<'_>,
         emit: Option<&mut dyn FnMut(&Condition, u64) -> MR<()>>,
     ) -> MR<SongTokens> {
-        let recovery = match selection {
-            Selection::Song { recovery, .. } | Selection::Edit(_, _, recovery) => recovery,
-            Selection::Generate(r, _) => Some(r),
-            Selection::Natural => None,
-        };
+        let recovery = selection.recovery();
         let (mut restored, saved) = recovery.map(|r| r.saved()).unwrap_or_default();
         let plan = if let Some(plan) = &mut restored {
             plan.prefix_ids = self.tokenizer.encode(&plan.music_prefix_text)
@@ -329,6 +347,15 @@ impl Renderer {
     }
 
     pub fn append(&self, codes: &[u64], latent: &mut Vec<f32>) -> MR<()> {
+        self.append_recoverable(codes, latent, None)
+    }
+
+    fn append_recoverable(
+        &self,
+        codes: &[u64],
+        latent: &mut Vec<f32>,
+        predictions: Option<(&mut Journal, u32)>,
+    ) -> MR<()> {
         append_windows(
             &self.model,
             codes,
@@ -339,6 +366,7 @@ impl Renderer {
             self.nfe,
             self.shift,
             latent,
+            predictions,
         )
     }
 }
@@ -404,11 +432,15 @@ fn render(
     nfe: usize,
     rx: Receiver<Music>,
     tx: SyncSender<Stable>,
+    mut journal: Option<DiffusionJournal>,
     start: Instant,
 ) -> MR<()> {
     // Compile the second queue while the LM is loading. Do not bring in
     // the DiT weights until the text head and prefill cache are gone.
-    let loading = if cache.is_none() {
+    let mut deferred = journal
+        .as_ref()
+        .is_some_and(|log| log.windows.has_records());
+    let loading = if !deferred && cache.is_none() {
         Some((
             device()?,
             load_hf_tokenizer(&root.join("dit/tokenizer/tokenizer.json"))?,
@@ -424,21 +456,21 @@ fn render(
         *cache = Some(Renderer::with_tokenizer(
             root, queue, &cond, seed, nfe, tokenizer, resident,
         )?);
-    } else {
+    } else if !deferred {
         cache.as_mut().unwrap().recondition(&cond, seed, nfe)?;
     }
-    let renderer = cache.as_ref().unwrap();
-    let paced = match playback {
-        Playback::Continuous => continuous_trigger(cond.duration_seconds).is_some(),
-        Playback::Immediate => false,
-        Playback::Wav => {
-            pace_start(
-                cond.duration_seconds,
-                nfe,
-                renderer.model.supports_tensor_ops(),
-            ) && std::env::var_os("MMH3_ACE_EAGER_PCM").is_none()
-        }
-    };
+    let paced = !deferred
+        && match playback {
+            Playback::Continuous => continuous_trigger(cond.duration_seconds).is_some(),
+            Playback::Immediate => false,
+            Playback::Wav => {
+                pace_start(
+                    cond.duration_seconds,
+                    nfe,
+                    cache.as_ref().unwrap().model.supports_tensor_ops(),
+                ) && std::env::var_os("MMH3_ACE_EAGER_PCM").is_none()
+            }
+        };
     mark(start, format_args!("DiT ready"));
     // In a paced run the first window's PCM is held until late in the
     // second batch. Upload decoder weights after that first diffusion
@@ -466,7 +498,34 @@ fn render(
         if paced && sent == 0 && eof {
             deliver(Stable::Prepare { prime_pair: false })?;
         }
-        renderer.append(&codes, &mut latent)?;
+        if let Some(log) = &mut journal {
+            log.append(&cond, &codes, &mut latent, |latent, steps, input| {
+                if deferred {
+                    if let Some(renderer) = cache.as_mut() {
+                        renderer.recondition(&cond, seed, nfe)?;
+                    } else {
+                        let tokenizer =
+                            load_hf_tokenizer(&root.join("dit/tokenizer/tokenizer.json"))?;
+                        *cache = Some(Renderer::with_tokenizer(
+                            root,
+                            device()?,
+                            &cond,
+                            seed,
+                            nfe,
+                            tokenizer,
+                            resident,
+                        )?);
+                    }
+                    deferred = false;
+                }
+                cache
+                    .as_ref()
+                    .unwrap()
+                    .append_recoverable(&codes, latent, Some((steps, input)))
+            })?;
+        } else {
+            cache.as_ref().unwrap().append(&codes, &mut latent)?;
+        }
         let stable = if eof {
             codes.len()
         } else {
@@ -580,10 +639,11 @@ fn decode(
     mut first: Option<SyncSender<()>>,
     root: &Path,
     rx: Receiver<Stable>,
+    journal: Option<Journal>,
     mut on_pcm: impl FnMut(&[f32]) -> MR<()>,
     start: Instant,
 ) -> MR<Vec<f32>> {
-    let mut cursor = DecodeCursor::default();
+    let mut cursor = DecodeCursor::with_journal(journal);
     let mut latent = Vec::new();
     let Ok(Stable::Prepare { prime_pair }) = rx.recv() else {
         return Ok(latent);
@@ -799,6 +859,13 @@ impl Session {
     ) -> MR<Vec<f32>> {
         let playback = playback.into();
         let preview = playback != Playback::Wav;
+        let (dit_log, pcm_log) = match selection.recovery() {
+            Some(r) => {
+                let (dit, pcm) = r.journals()?;
+                (Some(dit), Some(pcm))
+            }
+            None => (None, None),
+        };
         if nfe < 2 {
             return Err("AB3 requires at least two evaluations".into());
         }
@@ -825,7 +892,8 @@ impl Session {
             let render_job = scope.spawn(move || {
                 let r = cancel.enter(|| {
                     render(
-                        renderer, resident, playback, root, opts.seed, nfe, music_rx, stable, start,
+                        renderer, resident, playback, root, opts.seed, nfe, music_rx, stable,
+                        dit_log, start,
                     )
                 });
                 if !resident {
@@ -841,6 +909,7 @@ impl Session {
                         signal,
                         root,
                         stable_rx,
+                        pcm_log,
                         on_pcm,
                         start,
                     )
@@ -919,6 +988,7 @@ impl Session {
                         }
                         if count == next {
                             mark(start, format_args!("LM window {count}"));
+                            selection.flush_music()?;
                             send(Music::Codes(std::mem::take(&mut batch), false))?;
                             // Yield the GPU to the first diffusion and decode
                             // pass. A dropped downstream receiver also wakes us.
@@ -944,6 +1014,7 @@ impl Session {
                     return Err("committed music code count mismatch".into());
                 }
                 mark(start, format_args!("LM complete {count}"));
+                selection.flush_music()?;
                 on_tokens(&tokens)?;
                 send(Music::Codes(batch, true))
             };

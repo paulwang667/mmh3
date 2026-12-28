@@ -254,7 +254,7 @@ fn run() -> Result<()> {
         let seed = checkpoint.seed();
         let music_seed = checkpoint.music_seed();
         eprintln!("resuming {restored}/{total} music codes");
-        checkpoint.run(
+        let render = checkpoint.run_report(
             &mut Session::new(&root, false),
             &Cancellation::default(),
             &path,
@@ -263,7 +263,9 @@ fn run() -> Result<()> {
         return project::record(
             &mut batch,
             &path,
-            serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored}),
+            serde_json::json!({"take":1,"wav":path,"duration":total as f64/25.,"seed":seed,"music_seed":music_seed,"restored_codes":restored,
+                "restored_dit_evaluations":render.dit_evaluations,
+                "restored_latent_frames":render.latent_frames,"restored_audio_frames":render.audio_frames}),
         );
     }
     if command == "arrange" {

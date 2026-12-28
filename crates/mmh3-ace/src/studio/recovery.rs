@@ -1,5 +1,6 @@
 //! Crash-safe song and project batch checkpoints. WAV previews are disposable.
 //! File locks follow the active inode across atomic replacements.
+use super::audio::{DiffusionJournal, Journal, Replayed, Stage};
 use super::*;
 use crate::engine::PreparedPlan;
 use std::{
@@ -100,6 +101,8 @@ impl Origin {
 struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_nonce: Option<u64>,
     options: SongOptions,
     music_seed: u64,
     nfe: usize,
@@ -186,6 +189,7 @@ pub struct Recovery {
     file: RefCell<Option<fs::File>>,
     state: RefCell<State>,
     total: usize,
+    replayed: Replayed,
 }
 
 fn io(e: std::io::Error) -> String {
@@ -217,6 +221,7 @@ impl Recovery {
         }
         let state = State {
             origin,
+            audio_nonce: None,
             options,
             music_seed: song.first_music_seed + index as u64,
             nfe: song.nfe,
@@ -228,6 +233,7 @@ impl Recovery {
             path: path.to_owned(),
             file: RefCell::new(None),
             state: RefCell::new(state),
+            replayed: Replayed::default(),
             total,
         };
         checkpoint.commit(true)?;
@@ -267,6 +273,7 @@ impl Recovery {
             path: path.to_owned(),
             file: RefCell::new(Some(file)),
             state: RefCell::new(state),
+            replayed: Replayed::default(),
             total,
         };
         checkpoint.check_owner()?;
@@ -345,6 +352,73 @@ impl Recovery {
         self.origin().map(|o| o.id)
     }
 
+    fn audio_key(&self, nonce: u64) -> Result<u32> {
+        let s = self.state.borrow();
+        let key = serde_json::to_vec(&(nonce, &s.origin, &s.options, s.music_seed, s.nfe))
+            .map_err(|e| e.to_string())?;
+        Ok(crc32fast::hash(&key))
+    }
+
+    pub(crate) fn journals(&self) -> Result<(DiffusionJournal, Journal)> {
+        self.check_owner()?;
+        let nonce = self.state.borrow().audio_nonce;
+        let nonce = match nonce {
+            Some(n) => n,
+            None => {
+                let n = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                self.state.borrow_mut().audio_nonce = Some(n);
+                self.commit(false)?;
+                n
+            }
+        };
+        let key = self.audio_key(nonce)?;
+        let open = |stage: Stage, counter| {
+            Journal::open(&stage.path(&self.path, nonce), stage, key, counter)
+        };
+        Ok((
+            DiffusionJournal {
+                windows: open(Stage::Dit, self.replayed.dit.clone())?,
+                steps: open(Stage::Predict, self.replayed.steps.clone())?,
+            },
+            open(Stage::Pcm, self.replayed.pcm.clone())?,
+        ))
+    }
+
+    /// Valid records on disk. The renderer also checks inputs before reuse.
+    pub fn saved_audio(&self) -> Result<RenderProgress> {
+        let Some(nonce) = self.state.borrow().audio_nonce else {
+            return Ok(RenderProgress::default());
+        };
+        let key = self.audio_key(nonce)?;
+        let progress =
+            |stage: Stage, job| Journal::progress(&stage.path(&self.path, nonce), stage, job);
+        let latent_frames = progress(Stage::Dit, key)?;
+        Ok(RenderProgress {
+            latent_frames,
+            audio_frames: progress(Stage::Pcm, key)?,
+            dit_evaluations: progress(
+                Stage::Predict,
+                DiffusionJournal::step_key(key, latent_frames),
+            )?,
+        })
+    }
+
+    /// Actual replay counts, excluding newly computed frames.
+    pub fn restored_audio(&self) -> RenderProgress {
+        RenderProgress {
+            latent_frames: self.replayed.dit.load(Ordering::Relaxed),
+            audio_frames: self.replayed.pcm.load(Ordering::Relaxed),
+            dit_evaluations: self.replayed.steps.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn flush_music(&self) -> Result<()> {
+        self.commit(false)
+    }
+
     pub fn candidate(&self) -> usize {
         self.state
             .borrow()
@@ -374,6 +448,10 @@ impl Recovery {
         s.codes.clear();
         drop(s);
         if persist {
+            if let Some(nonce) = self.state.borrow().audio_nonce {
+                self.check_owner()?;
+                audio::remove(&self.path, nonce)?;
+            }
             self.commit(false)?;
         }
         Ok(true)
@@ -420,6 +498,9 @@ impl Recovery {
     }
     pub fn discard(self) -> Result<()> {
         self.check_owner()?;
+        if let Some(nonce) = self.state.borrow().audio_nonce {
+            audio::remove(&self.path, nonce)?;
+        }
         fs::remove_file(&self.path).map_err(io)
     }
 
@@ -432,12 +513,23 @@ impl Recovery {
         path: &Path,
         progress: impl Fn(SongProgress) + Sync,
     ) -> Result<()> {
+        self.run_report(session, cancel, path, progress).map(|_| ())
+    }
+
+    pub fn run_report(
+        self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        path: &Path,
+        progress: impl Fn(SongProgress) + Sync,
+    ) -> Result<RenderProgress> {
         if self.origin().is_some() {
             return Err("resume this checkpoint through its project".into());
         }
         self.render(session, cancel, path, progress)?;
+        let restored = self.restored_audio();
         self.cleanup();
-        Ok(())
+        Ok(restored)
     }
 
     /// Keep the lease until the caller has also committed the project version.

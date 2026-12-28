@@ -663,6 +663,7 @@ pub fn render_windows(
         nfe,
         shift,
         &mut latent,
+        None,
     )?;
     Ok(latent)
 }
@@ -680,6 +681,7 @@ pub(crate) fn append_windows(
     nfe: usize,
     shift: f32,
     latent: &mut Vec<f32>,
+    mut predictions: Option<(&mut crate::studio::audio::Journal, u32)>,
 ) -> MR<()> {
     if nfe < 2 {
         return Err("AB3 requires at least two evaluations".into());
@@ -720,7 +722,12 @@ pub(crate) fn append_windows(
                     state[i] = (1.0 - t) * reference_ref[i] + t * noise_ref[i];
                 }
             }
-            dit.predict(&window, &state, t)
+            match predictions.as_mut() {
+                Some((log, input)) => {
+                    log.predict(*input, t, &state, || dit.predict(&window, &state, t))
+                }
+                None => dit.predict(&window, &state, t),
+            }
         };
         let mut result = try_flow_sample("ab3", &mut predict, noise, nfe, shift)?;
         if locked > 0 {

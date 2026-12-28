@@ -2,7 +2,9 @@
 //! Positions are zero-based code indices (25 per second), ends exclusive.
 
 mod arrangement;
+pub(crate) mod audio;
 pub use arrangement::{Arrangement, Section};
+pub use audio::RenderProgress;
 mod loudness;
 mod project;
 pub use project::{

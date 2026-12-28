@@ -359,11 +359,41 @@ matching project HTTP actions support recovery.
 The checkpoint is written before and after planning, after the first
 music code, every 25 codes, at a fixed selection's end and on cancellation.
 The edit counter counts only the newly generated interval. For `generate`
-the target is a cap, and the model can finish earlier. Audio rendering
-restarts from the saved plan and music codes. Keep the original project
-assets available. The version and session checks protect against substituting
+the target is a cap, and the model can finish earlier. The writer also
+commits the music prefix before handing each window to the renderer.
+Keep the original project assets available. The version and session checks protect against substituting
 a different base. Copy-only `arrange` and `replace` save finished versions
 without model checkpoints.
+
+#### Audio render recovery
+
+Project jobs and recoverable standalone songs save three private files
+next to the checkpoint. Keep the `.ace-resume` file and its matching
+`.ace-resume.<id>.*` files together. The CLI and HTTP recovery lists show
+the following counts for the current candidate.
+
+| File | Saved count | What resume can skip |
+| --- | --- | --- |
+| `.steps` | `dit_evaluations` | Completed network evaluations in the unfinished diffusion window. The solver replays their results to rebuild AB3 history. |
+| `.dit` | `latent_frames` | Completed diffusion windows at 25 frames/s, including the last window's private overlap. |
+| `.pcm` | `audio_frames` | Fully decoded stereo frames at 48 kHz before applying edit fades and loudness matching. |
+
+The render counts cover the full timeline, including retained sections.
+The CLI result and HTTP take fields `restored_dit_evaluations`,
+`restored_latent_frames` and `restored_audio_frames` count actual reuse.
+Completed windows supersede their individual evaluations. Resume replays
+saved PCM into a fresh output and applies the final edit once. An unfinished
+decoder chunk runs again. Each stage checks its inputs and record checksums
+before reuse. A missing file, torn write or damaged tail triggers computation
+from the last usable record in that stage. Older checkpoints with no render
+records can still resume from their music codes.
+
+Allow about 22 MiB per minute of decoded audio for stereo float samples,
+plus latent frames and the current window's predictions. Finished or discarded
+candidates release these files. Keep the same model weights and settings
+across restarts. The checkpoint does not include or verify the weights.
+
+#### Resume an edit
 
 For example, use a fresh output directory to repaint a section of a
 rendered project with three candidates.
@@ -703,8 +733,9 @@ curl -fsS "$url/v1/compositions" --json '{"action":"resume","checkpoint":"TAKE_I
   the last complete update. Planning restarts if interrupted mid-plan.
 - Resume uses the same model files and settings. Completed sections
   reuse their codes. A partial section replays the saved tokens to rebuild
-  the recurrent state and advance the sampler. DiT and the decoder render
-  from the beginning. The temporary WAV is never used as model input.
+  the recurrent state and advance the sampler. Keep the adjacent files for
+  [audio render recovery](#audio-render-recovery). The temporary WAV is
+  never used as model input.
   Use the same model revision and device when checking reproducibility.
 - A successful publication removes the recovery file. Cancellation or
   failure keeps it available. Existing finished candidates remain intact.
@@ -712,13 +743,15 @@ curl -fsS "$url/v1/compositions" --json '{"action":"resume","checkpoint":"TAKE_I
   natural-length generation or edits. Recovery supports up to 128 diffusion
   evaluations. A hard exit may leave orphaned `.part` or `.tmp` files.
   Ignore them when resuming. Only use trusted local checkpoints.
-- For Rust use `Recovery::create` or `Recovery::open`, then `Recovery::run`.
+- For Rust use `Recovery::create` or `Recovery::open`, then `Recovery::run`
+  or `Recovery::run_report` to obtain the reuse counts.
   An open recovery holds an exclusive file lock. To run the model-backed
   checks with local weights, set `MMH3_ACE_MODELS` and run
 
 ```sh
 cargo test --release -p mmh3-ace --bin serve recover_across_restarts_and_keep_creating -- --ignored --test-threads=1
 cargo test --release -p mmh3-ace --test compose resume_after_process_exit_matches_uninterrupted_song -- --ignored --test-threads=1
+cargo test --release -p mmh3-ace --test compose during_render -- --ignored --test-threads=1
 ```
 
 ## Resident generation and early listening

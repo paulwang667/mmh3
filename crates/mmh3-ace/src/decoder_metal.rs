@@ -354,6 +354,19 @@ impl SpecDecoderMetal {
         while let Some((start, end, owned)) = cursor.next(total, self.chunk, self.overlap, eof) {
             crate::pipeline::check_cancelled()?;
             let chunk_latent = &latent[start * 128..end * 128];
+            let mut input = 0;
+            if let Some(log) = &mut cursor.journal {
+                let mut hash = crc32fast::Hasher::new();
+                hash.update(&((owned.start - start) as u64).to_le_bytes());
+                for v in chunk_latent {
+                    hash.update(&v.to_le_bytes());
+                }
+                input = hash.finalize();
+                if let Some(pcm) = log.restore(owned.end * spl, input)? {
+                    on_pcm(&pcm)?;
+                    continue;
+                }
+            }
             let from = (owned.start - start) * spl;
             let to = (owned.end - start) * spl;
             // Centered ISTFT needs ceil(2048 / 480) neighboring rows.
@@ -372,6 +385,9 @@ impl SpecDecoderMetal {
             for i in from - offset..to - offset {
                 out.extend_from_slice(&[lw[i], rw[i]]);
             }
+            if let Some(log) = &mut cursor.journal {
+                log.save(owned.end * spl, input, &out)?;
+            }
             on_pcm(&out)?;
         }
         Ok(())
@@ -380,11 +396,19 @@ impl SpecDecoderMetal {
 
 #[derive(Default)]
 pub(crate) struct DecodeCursor {
+    journal: Option<crate::studio::audio::Journal>,
     start: usize,
     written: usize,
 }
 
 impl DecodeCursor {
+    pub(crate) fn with_journal(journal: Option<crate::studio::audio::Journal>) -> Self {
+        Self {
+            journal,
+            ..Self::default()
+        }
+    }
+
     fn next(
         &mut self,
         total: usize,

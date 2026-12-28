@@ -745,6 +745,128 @@ fn resume_repaint_batch_preserves_siblings_and_exact_audio() {
     }
 }
 
+#[test]
+#[ignore = "interrupts an insertion during audio decode, requires ACE weights and Metal"]
+fn resume_insert_during_render() {
+    verify_interrupted_section("insert", &["--section-file", "bridge.json", "--at", "2"]);
+}
+
+#[test]
+#[ignore = "interrupts a chorus reprise during audio decode, requires ACE weights and Metal"]
+fn resume_reprise_during_render() {
+    verify_interrupted_section(
+        "reprise",
+        &["--section", "2", "--at", "3", "--style", "strings"],
+    );
+}
+
+fn verify_interrupted_section(action: &str, args: &[&str]) {
+    use mmh3_ace::studio::Project;
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    let dir = Scratch::new();
+    dir.fixture_len("base.wav", 11, 200);
+    let file = dir.0.join("base.wav.session.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    meta["arrangement"] = serde_json::json!({"sections":[
+        {"name":"Intro","seconds":4},
+        {"name":"Chorus","seconds":4,"melody_abc":"M:4/4\nL:1/4\nK:C\nG E A G | D E C2 |]"}
+    ]});
+    fs::write(file, meta.to_string()).unwrap();
+    fs::write(
+        dir.0.join("bridge.json"),
+        r#"{"name":"Bridge","seconds":3,"melody_from":2}"#,
+    )
+    .unwrap();
+    let base = Take::load(&dir.0.join("base.wav")).unwrap();
+    let path = dir.0.join("work");
+    Project::create(&path, "Sections")
+        .unwrap()
+        .save(&base, "Base")
+        .unwrap();
+    let root = std::env::var_os("MMH3_ACE_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ace-music/models"));
+    let command = |mode: &str, out: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_compose"));
+        cmd.current_dir(&dir.0)
+            .arg(mode)
+            .arg("--models-root")
+            .arg(&root)
+            .args(["--out-dir", out]);
+        if mode != "resume" {
+            cmd.args(args).args([
+                "--music-seed",
+                "177",
+                "--fade-ms",
+                "13",
+                "--bpm",
+                "120",
+                "--keyscale",
+                "C major",
+                "--timesignature",
+                "4",
+            ]);
+        }
+        cmd
+    };
+    let mut child = command(action, "partial")
+        .args(["--project", "work"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        if line.unwrap().contains("take 1 audio frames ") {
+            child.kill().unwrap();
+            break;
+        }
+    }
+    assert!(!child.wait().unwrap().success());
+    let pending = Project::open(&path).unwrap().recoveries().unwrap();
+    let [r] = pending.as_slice() else {
+        panic!("expected one interrupted render")
+    };
+    assert_eq!(r.operation, action);
+    assert_eq!(r.music_codes, r.target_codes);
+    assert!(r.latent_frames >= 256);
+    assert!((1..(200 + r.target_codes) * 1920).contains(&r.audio_frames));
+    let out = command("resume", "restored")
+        .args(["--project", "work", "--checkpoint", &r.checkpoint])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["restored_latent_frames"], r.latent_frames);
+    assert_eq!(report["restored_audio_frames"], r.audio_frames);
+    assert!(
+        command(action, "whole")
+            .args(["--base", "base.wav"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let p = Project::open(&path).unwrap();
+    assert!(p.recoveries().unwrap().is_empty());
+    assert_eq!(p.info().version(2).unwrap().parent, Some(1));
+    let (wav, session) = p.files(Some(2)).unwrap();
+    for (ext, file) in [("wav", wav), ("wav.session.json", session)] {
+        let reference = fs::read(dir.0.join(format!("whole/take-001.{ext}"))).unwrap();
+        assert!(reference == fs::read(file).unwrap(), "{action} {ext}");
+    }
+    assert!(!fs::read_dir(&path).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".ace-resume")
+    }));
+}
+
 fn verify_interrupted_song(project: bool) {
     use mmh3_ace::studio::{Project, Recovery};
     use std::{

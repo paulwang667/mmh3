@@ -159,6 +159,9 @@ pub struct ProjectRecovery {
     pub candidate: usize,
     pub total_takes: usize,
     pub completed_versions: Vec<u64>,
+    pub dit_evaluations: usize,
+    pub latent_frames: usize,
+    pub audio_frames: usize,
     pub music_seed: u64,
     pub parent: Option<u64>,
     pub label: String,
@@ -639,7 +642,11 @@ impl Project {
                         (batch_id == id).then_some(v.id)
                     })
                     .collect();
+                let render = r.saved_audio()?;
                 items.push(ProjectRecovery {
+                    dit_evaluations: render.dit_evaluations,
+                    latent_frames: render.latent_frames,
+                    audio_frames: render.audio_frames,
                     completed_versions,
                     operation: origin.operation,
                     candidate: origin.candidate,
