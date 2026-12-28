@@ -20,8 +20,31 @@ pub(super) fn run(mut iter: impl Iterator<Item = String>) -> Result<()> {
         println!("{}", serde_json::json!(project.info()));
         return Ok(());
     }
+    if action == "restore" || action == "verify-backup" {
+        let file = PathBuf::from(args.required("--backup")?);
+        if action == "verify-backup" {
+            args.finish()?;
+            println!("{}", serde_json::json!(Project::verify_backup(&file)?));
+        } else {
+            let dest = args.required("--project")?;
+            args.finish()?;
+            let p = Project::restore(&file, Path::new(&dest))?;
+            let mut info = serde_json::json!(p.info());
+            info["recoveries"] = serde_json::json!(p.recoveries()?);
+            println!("{info}");
+        }
+        return Ok(());
+    }
     let mut project = open(&mut args)?;
     match action.as_str() {
+        "backup" => {
+            let out = args.required("--out")?;
+            args.finish()?;
+            let mut info = serde_json::json!(project.backup(Path::new(&out))?);
+            info["backup"] = serde_json::json!(out);
+            println!("{info}");
+            return Ok(());
+        }
         "show" => {
             args.finish()?;
             let mut info = serde_json::json!(project.info());
@@ -172,6 +195,7 @@ pub(super) fn run_pending(
             |event| report(number, codes, event),
             report_edit,
         )?;
+        let recovery_source = checkpoint.recovery_source();
         let from_backup = checkpoint.from_backup();
         let render = checkpoint.restored_audio();
         let (version, next) = batch
@@ -182,7 +206,7 @@ pub(super) fn run_pending(
             serde_json::json!({"take":number,"total_takes":total,"version":version,
             "wav":path,"duration":take.seconds(),"seed":take.seed(),"music_seed":take.music_seed(),
             "loudness":take.loudness(),"restored_codes":restored,
-                "from_backup":from_backup,"restored_dit_evaluations":render.dit_evaluations,
+                "from_backup":from_backup,"recovery_source":recovery_source,"restored_dit_evaluations":render.dit_evaluations,
                 "restored_latent_frames":render.latent_frames,"restored_audio_frames":render.audio_frames})
         );
         match next {

@@ -181,6 +181,56 @@ fn project_comparison_uses_identical_ranges_and_preserves_history() {
 }
 
 #[test]
+fn archive_routes_are_scoped_and_restore_independent_projects() {
+    let dir = Fixture::new();
+    let state = dir.state();
+    let url = new_project(&state);
+    dir.tone("take", 0.2, 42);
+    request(
+        &state,
+        &url,
+        Some(json!({"action":"save","take":"take","label":"Original"})),
+        200,
+    );
+    let route = format!("{url}/backups");
+    request(&state, &route, Some(json!({"path":"../outside"})), 400);
+    request(&state, &route, Some(json!({"revision":0})), 409);
+    let backup = json_request(&state, &route, Some(json!({"revision":1})), 200);
+    let download = backup["download"].as_str().unwrap();
+    let body = request(&state, download, None, 200);
+    let list = json_request(&state, "/v1/project-backups", None, 200);
+    assert_eq!(list["backups"][0]["bytes"], body.len());
+    assert_eq!(list["backups"][0]["id"], backup["id"]);
+    assert_eq!(
+        json_request(&state, &format!("{download}/verify"), Some(json!({})), 200)["versions"],
+        1
+    );
+    let restore = format!("{download}/restore");
+    request(&state, &restore, Some(json!({"project":"../bad"})), 400);
+    request(
+        &state,
+        "/v1/project-backups/../restore",
+        Some(json!({})),
+        400,
+    );
+    let restored = json_request(&state, &restore, Some(json!({})), 200);
+    let fork = format!("/v1/projects/{}", restored["id"].as_str().unwrap());
+    assert_ne!(fork, url);
+    assert_eq!(
+        request(
+            &state,
+            restored["versions"][0]["wav"].as_str().unwrap(),
+            None,
+            200
+        ),
+        request(&state, "/v1/takes/take.wav", None, 200)
+    );
+    request(&state, &fork, Some(json!({"action":"undo"})), 200);
+    assert_eq!(json_request(&state, &url, None, 200)["head"], 1);
+    assert!(json_request(&state, &fork, None, 200)["head"].is_null());
+}
+
+#[test]
 fn project_checkpoint_lease_is_private_and_survives_queued_cancellation() {
     use mmh3_ace::studio::{Creation, Project};
     let dir = Fixture::new();

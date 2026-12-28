@@ -66,6 +66,58 @@ fn describe(id: &str, project: &Project) -> Value {
 }
 
 impl Studio {
+    pub(super) fn backup_path(&self, id: &str) -> Result<PathBuf> {
+        Self::valid_id(id)?;
+        let path = self.dir.join(format!("{id}.ace-backup"));
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err((404, "unknown backup".into()));
+        }
+        Ok(path)
+    }
+
+    pub(super) fn backups(&self, method: &str, route: &str, body: &[u8]) -> Result<Value> {
+        if method == "GET" && route.is_empty() {
+            let mut backups = Vec::new();
+            for entry in fs::read_dir(&self.dir).map_err(internal)? {
+                let entry = entry.map_err(internal)?;
+                let name = entry.file_name();
+                if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".ace-backup"))
+                    && Self::valid_id(id).is_ok()
+                    && entry.file_type().map_err(internal)?.is_file()
+                {
+                    backups.push(
+                        json!({"id":id,"bytes":entry.metadata().map_err(internal)?.len(),
+                        "download":format!("/v1/project-backups/{id}")}),
+                    );
+                }
+            }
+            backups.sort_by_key(|b| b["id"].as_str().unwrap().to_owned());
+            return Ok(json!({"backups":backups}));
+        }
+        if method == "POST"
+            && let Some((id, action)) = route.split_once('/')
+        {
+            if !body.is_empty() && serde_json::from_slice::<Value>(body).ok() != Some(json!({})) {
+                return Err(invalid("expected an empty object".into()));
+            }
+            let path = self.backup_path(id)?;
+            match action {
+                "verify" => return Ok(json!(Project::verify_backup(&path).map_err(error)?)),
+                "restore" => {
+                    let new_id = make_id("project");
+                    let p =
+                        Project::restore(&path, &self.dir.join(format!("{new_id}.ace-project")))
+                            .map_err(error)?;
+                    let mut data = describe(&new_id, &p);
+                    data["recoveries"] = json!(p.recoveries().map_err(error)?);
+                    return Ok(data);
+                }
+                _ => {}
+            }
+        }
+        Err((404, "unknown backup route".into()))
+    }
+
     pub(super) fn comparison(&self, id: &str, body: &[u8]) -> Result<Vec<u8>> {
         let request = serde_json::from_slice(body).map_err(|e| invalid(e.to_string()))?;
         self.project(id)?.compare(request).map_err(error)
@@ -161,6 +213,26 @@ impl Studio {
                     Change::Rename { version, name } => p.rename(version, &name).map_err(error)?,
                 }
                 Ok(describe(id, &p))
+            }
+            ("POST", [id, "backups"]) => {
+                let p = self.project(id)?;
+                let mut body = if body.is_empty() {
+                    json!({})
+                } else {
+                    decode()?
+                };
+                check(&p, &mut body)?;
+                if body != json!({}) {
+                    return Err(invalid("expected only an optional revision".into()));
+                }
+                let key = make_id("backup");
+                let mut data = json!(
+                    p.backup(&self.dir.join(format!("{key}.ace-backup")))
+                        .map_err(error)?
+                );
+                data["id"] = json!(key);
+                data["download"] = json!(format!("/v1/project-backups/{key}"));
+                Ok(data)
             }
             ("POST", [id, "compositions"]) => {
                 let p = self.project(id)?;

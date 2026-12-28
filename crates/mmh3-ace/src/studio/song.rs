@@ -323,6 +323,16 @@ mod tests {
         assert!(Recovery::open(&path).is_err());
         drop(recovered);
         fs::write(&backup, b"broken").unwrap();
+        let r = Recovery::open(&path).unwrap();
+        assert_eq!(r.recovery_source(), "history");
+        assert_eq!(r.music_seed(), 44);
+        drop(r);
+        for name in ["history0", "history1"] {
+            let slot = path.with_added_extension(name);
+            if slot.exists() {
+                fs::write(slot, b"torn").unwrap();
+            }
+        }
         assert!(Recovery::open(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read(&backup).unwrap(), b"broken");
@@ -373,6 +383,53 @@ mod tests {
             r = Recovery::open(&path).unwrap();
             assert!(!r.from_backup());
         }
+        r.discard().unwrap();
+        assert_eq!(dir.files(), 0);
+    }
+
+    #[test]
+    fn history_uses_the_newest_valid_generation_and_repairs_the_pair() {
+        let dir = Scratch::new();
+        let path = dir.0.join("job.ace-resume");
+        let backup = path.with_added_extension("bak");
+        let song = Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        }
+        .compose(None, Some(4.), 0)
+        .unwrap();
+        let r = Recovery::create(&song, 0, &path).unwrap();
+        r.planned(
+            &serde_json::from_value(serde_json::json!({
+                "music_prefix_text":"p","music_limit":100,"plan":"solo",
+                "condition":{"caption":"piano","lyrics":"","duration_seconds":4.}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for n in 1..=50 {
+            r.record(n, n as u64).unwrap();
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&backup).unwrap();
+        assert!(Recovery::open(&path).is_err());
+        drop(r);
+        assert_eq!(Recovery::checkpoint_ids(&dir.0).unwrap().len(), 1);
+        let r = Recovery::open(&path).unwrap();
+        assert_eq!(r.recovery_source(), "history");
+        assert_eq!(r.saved_codes(), 50);
+        drop(r);
+        // Generation 5 contains 50 codes. Generation 4 still has 25.
+        fs::write(path.with_added_extension("history1"), b"truncated").unwrap();
+        let r = Recovery::open(&path).unwrap();
+        assert_eq!(r.saved_codes(), 25);
+        assert!(!path.exists() && !backup.exists());
+        r.flush_music().unwrap();
+        drop(r);
+        assert_eq!(Recovery::open(&path).unwrap().recovery_source(), "primary");
+        fs::remove_file(&path).unwrap();
+        let r = Recovery::open(&path).unwrap();
+        assert_eq!(r.recovery_source(), "backup");
         r.discard().unwrap();
         assert_eq!(dir.files(), 0);
     }

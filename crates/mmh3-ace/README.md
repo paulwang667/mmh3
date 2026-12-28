@@ -308,6 +308,56 @@ Rust callers can use `studio::Project::create` and `Project::open`,
 `save_draft`, `draft`, `save`, `load`, `undo`, `redo` and `checkout`.
 Use `Project::batch` and `ProjectBatch::record` for sibling candidates.
 
+### Whole-project backup and restore
+
+An `.ace-backup` is a portable, uncompressed file containing the project
+manifest, all version branches, draft and autosave data, undo/redo position,
+every referenced WAV/session pair and each unfinished job's validated state
+and render files. It excludes unreferenced files, temporary previews, locks
+and model weights. Keep backups private and store a copy on another volume.
+Only restore trusted archives. Checksums detect damage but do not authenticate
+the source or encrypt the contents.
+
+```sh
+app=target/release/compose
+$app project backup --project River.ace-project --out River.ace-backup
+$app project verify-backup --backup River.ace-backup
+$app project restore --backup River.ace-backup --project Recovered.ace-project
+$app project show --project Recovered.ace-project
+```
+
+- Use a fresh output file and a fresh project directory. Backup accepts
+  `--revision N`. It holds the project writer lock and acquires the idle
+  jobs' leases. A busy or unreadable pending job fails the backup so it
+  cannot silently disappear. To include a running job, cancel it, wait
+  for the checkpoint to become idle, then back up the project.
+- Verification performs a temporary restore. Allow space for the extracted
+  project. Restore validates the manifest, version files, frame checksums
+  and checkpoint parents before publishing the new directory. It rebuilds
+  the checkpoint copies from the best available state. Keep the original
+  project until you have checked the restored version and pending jobs.
+- Use the restored project's ID or directory and the same checkpoint ID
+  to continue. CLI and HTTP restores do not start generation.
+  Rust applications can use `Project::backup`, `Project::verify_backup`
+  and `Project::restore` without loading models.
+
+The HTTP studio keeps archives under its configured `--studio-dir`.
+The following uses the project URL and server URL from the example above.
+Supply `{"revision":N}` instead of `{}` to guard against stale requests.
+
+```sh
+key=$(curl -fsS "$project/backups" --json '{}' | jq -er .id)
+curl -fsS "$url/v1/project-backups"
+backup="$url/v1/project-backups/$key"
+curl -fsS "$backup/verify" --json '{}'
+curl -fsS "$backup" -o River.ace-backup
+curl -fsS "$backup/restore" --json '{}' | jq '{id,head,recoveries}'
+```
+
+The restore endpoint always allocates a new project ID. Use the CLI for
+a downloaded file, or place it in the studio directory under a valid
+`ID.ace-backup` name. HTTP clients cannot specify filesystem paths.
+
 ### Autosave and crash recovery
 
 Each project has one working draft in `project.json`. The CLI can watch a
@@ -367,27 +417,25 @@ without model checkpoints.
 
 #### Repeated interruption and damaged checkpoints
 
-Each save writes the primary `.ace-resume` snapshot first, then an
-independently checksummed `.ace-resume.bak` copy. Both contain private
-prompts, options, planning data and the confirmed music prefix. Keep them
-together under their original names. You can move the entire directory.
+Each save writes the primary `.ace-resume` file, one rotating history
+slot (`.history0` or `.history1`) and the `.bak` copy. History retains
+up to two generations. Keep all files together under their original names.
+Prompts, options, planning data and the confirmed music prefix are private.
 
-- Use the same checkpoint ID after each restart. For a standalone song,
-  give `resume` the original primary path even if only the backup remains.
-  The CLI and HTTP recovery lists and resumed takes set `from_backup` when
-  the primary was missing, truncated or invalid and the backup was used.
-- Listing is read-only. Starting the renderer refreshes both snapshots.
-  A crash between the two writes can leave the backup one save behind.
-  The project manifest still determines which candidates have already
-  been published. The original candidate number, seed and parent are
-  preserved when resuming the remaining batch.
-- A running job keeps its exclusive lease. An invalid backup alone does
-  not prevent reading a healthy primary. If neither snapshot validates,
-  explicit resume fails and leaves the files untouched. Restore a known
-  good copy of the project to recover that job. Render data alone cannot
-  reconstruct the original request.
-- Older primary-only snapshots remain readable. New saves add a backup.
-  Completion or discard removes both copies and their render files.
+- Resume with the original checkpoint ID or primary file path, even if
+  that file is missing. A valid primary wins. Otherwise the newest valid
+  copy is selected, preferring the backup on a tie. The CLI and HTTP report
+  `recovery_source` as `primary`, `backup` or `history` and set
+  `from_backup` for either fallback.
+- Listing is read-only. The next save repairs the primary and backup.
+  A previous generation may require regenerating recent work. The manifest
+  determines which candidates have already been published, so a stale
+  snapshot cannot publish them twice.
+- If every copy is invalid, explicit resume fails without deleting files.
+  [Restore a whole-project backup](#whole-project-backup-and-restore) into
+  a fresh directory to continue from that point. Render files alone cannot
+  reconstruct a request. Older snapshots gain history on subsequent saves.
+  Completion or discard removes the snapshots and their render files.
 
 #### Audio render recovery
 

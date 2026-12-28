@@ -8,8 +8,8 @@ pub use audio::RenderProgress;
 mod loudness;
 mod project;
 pub use project::{
-    Autosave, Comparison, Project, ProjectBatch, ProjectDraft, ProjectInfo, ProjectRecovery,
-    Version, VersionData,
+    Autosave, BackupInfo, Comparison, Project, ProjectBatch, ProjectDraft, ProjectInfo,
+    ProjectRecovery, Version, VersionData,
 };
 mod recovery;
 pub use recovery::Recovery;

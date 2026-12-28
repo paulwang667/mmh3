@@ -1,7 +1,9 @@
 //! A portable project is a directory of immutable versions and a single
 //! atomically replaced manifest. Only publication holds the writer lock.
+mod archive;
 use super::recovery::{Origin, SavedEdit};
 use super::*;
+pub use archive::BackupInfo;
 use std::{
     collections::BTreeMap,
     time::{SystemTime, UNIX_EPOCH},
@@ -160,6 +162,7 @@ pub struct ProjectRecovery {
     pub total_takes: usize,
     pub completed_versions: Vec<u64>,
     pub from_backup: bool,
+    pub recovery_source: &'static str,
     pub dit_evaluations: usize,
     pub latent_frames: usize,
     pub audio_frames: usize,
@@ -258,16 +261,21 @@ impl Project {
         self.write_change(next, take, false)
     }
 
+    fn lock_writer(&self) -> Result<fs::File> {
+        let lock = self.dir.join(".lock");
+        regular(&lock)?;
+        let file = fs::OpenOptions::new().write(true).open(lock).map_err(io)?;
+        file.lock().map_err(io)?;
+        Ok(file)
+    }
+
     fn write_change(
         &mut self,
         mut next: ProjectInfo,
         take: Option<&Take>,
         autosaving: bool,
     ) -> Result<()> {
-        let lock = self.dir.join(".lock");
-        regular(&lock)?;
-        let writer = fs::OpenOptions::new().write(true).open(lock).map_err(io)?;
-        writer.lock().map_err(io)?;
+        let _writer = self.lock_writer()?;
         let current = Self::open(&self.dir)?.info;
         if current.revision != self.info.revision {
             // Never overwrite a newer working draft while publishing a finished take.
@@ -562,13 +570,17 @@ impl Project {
     }
 
     fn checkpoint_path(&self, id: &str) -> Result<PathBuf> {
+        Self::checkpoint_in(&self.dir, id)
+    }
+
+    pub(super) fn checkpoint_in(dir: &Path, id: &str) -> Result<PathBuf> {
         if !id.starts_with("song-")
             || id.len() > 96
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return Err("invalid project checkpoint".into());
         }
-        Ok(self.dir.join(format!("{id}.ace-resume")))
+        Ok(dir.join(format!("{id}.ace-resume")))
     }
 
     pub fn recovery(&self, id: &str) -> Result<Recovery> {
@@ -643,6 +655,7 @@ impl Project {
                 let render = r.saved_audio()?;
                 items.push(ProjectRecovery {
                     from_backup: r.from_backup(),
+                    recovery_source: r.recovery_source(),
                     dit_evaluations: render.dit_evaluations,
                     latent_frames: render.latent_frames,
                     audio_frames: render.audio_frames,
@@ -726,6 +739,7 @@ impl ProjectBatch {
         operation: String,
         edit: Option<SavedEdit>,
     ) -> Result<Recovery> {
+        let _lock = self.project.lock_writer()?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

@@ -141,6 +141,14 @@ fn project_cli_keeps_branches_after_moving_the_directory() {
     assert_eq!(info["head"], 2);
     assert_eq!(info["redo"], serde_json::json!([3]));
     assert_eq!(info["versions"][0]["draft"]["options"]["lyrics"], "晚风");
+    let snapshot = run("moved", "backup", &["--out", "work.ace-backup"]);
+    assert_eq!(snapshot["versions"], 3);
+    assert_eq!(
+        run("copy", "restore", &["--backup", "work.ace-backup"]),
+        info
+    );
+    assert_eq!(run("copy", "redo", &[])["head"], 3);
+    assert_eq!(run("moved", "show", &[]), info);
     run("moved", "export", &["--out-dir", "previous"]);
     same(
         &original,
@@ -171,6 +179,112 @@ fn project_cli_keeps_branches_after_moving_the_directory() {
         "新名称"
     );
     assert_eq!(run("moved", "checkout", &["--version", "1"])["head"], 1);
+}
+
+#[test]
+fn backup_preserves_branches_autosave_and_pending_batches_after_source_loss() {
+    use mmh3_ace::studio::{Creation, Project, ProjectDraft};
+    let dir = Scratch::new();
+    let path = dir.0.join("work");
+    let dst = dir.0.join("new");
+    let archive = dir.0.join("work.ace-backup");
+    let take = dir.fixture("voice.wav", 1);
+    let mut p = Project::create(&path, "Live").unwrap();
+    let stale = Project::open(&path).unwrap();
+    p.save(&take, "original").unwrap();
+    p.save(&take, "variant").unwrap();
+    p.undo().unwrap();
+    let draft = ProjectDraft {
+        duration: 6.,
+        options: Creation {
+            caption: Some("strings".into()),
+            takes: Some(3),
+            ..Default::default()
+        },
+    };
+    p.save_draft(draft.clone(), "different branch").unwrap();
+    p.undo().unwrap();
+    p.autosave(draft.clone()).unwrap();
+    let before = serde_json::json!(p.info());
+    let batch = p.batch("song", Some("pending")).unwrap();
+    let request = draft.composition().unwrap();
+    let r = batch.start_job(&request).unwrap();
+    let id = r.checkpoint_id().unwrap();
+    assert!(stale.backup(&archive).is_err());
+    let p = Project::open(&path).unwrap();
+    assert!(p.backup(&archive).is_err());
+    assert!(!archive.exists());
+    drop(r);
+    drop(batch.start_job(&request).unwrap());
+    let main = path.join(format!("{id}.ace-resume"));
+    fs::write(&main, b"bad").unwrap();
+    fs::write(main.with_added_extension("bak"), b"bad").unwrap();
+    fs::write(path.join("v987.wav"), b"orphan").unwrap();
+    std::os::unix::fs::symlink(&archive, path.join("unrelated")).unwrap();
+    assert_eq!(p.backup(&archive).unwrap().checkpoints, 2);
+    assert_eq!(fs::read(&main).unwrap(), b"bad");
+    assert!(p.backup(&archive).is_err());
+    assert!(Project::restore(&archive, &path).is_err());
+    fs::remove_dir_all(&path).unwrap();
+    assert!(Project::verify_backup(&archive).unwrap().has_autosave);
+    // Removing a complete checkpoint leaves the other payload CRCs intact.
+    let mut bytes = fs::read(&archive).unwrap();
+    let mut pos = 8;
+    for _ in 0..5 {
+        // manifest and two WAV/session pairs
+        pos += 12 + u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+    }
+    let end = pos + 12 + u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+    bytes.drain(pos..end);
+    let incomplete = dir.0.join("incomplete");
+    fs::write(&incomplete, bytes).unwrap();
+    assert!(Project::verify_backup(&incomplete).is_err());
+    let mut p = Project::restore(&archive, &dst).unwrap();
+    assert_eq!(serde_json::json!(p.info()), before);
+    assert_eq!(p.recoveries().unwrap().len(), 2);
+    let r = p.recovery(&id).unwrap();
+    assert_eq!(r.recovery_source(), "primary");
+    assert_eq!(r.total_takes(), 3);
+    r.discard().unwrap();
+    assert_eq!(p.recoveries().unwrap().len(), 1);
+    assert!(!dst.join("v987.wav").exists());
+    assert!(dst.join("unrelated").symlink_metadata().is_err());
+    same(&p.load(Some(2)).unwrap(), &take, 0..8);
+    p.redo(None).unwrap();
+    assert_eq!(p.info().head, Some(3));
+}
+
+#[test]
+fn damaged_backups_and_unsafe_project_assets_never_publish_a_destination() {
+    use mmh3_ace::studio::Project;
+    let dir = Scratch::new();
+    let src = dir.0.join("original");
+    let dst = dir.0.join("new");
+    let file = dir.0.join("file");
+    let mut p = Project::create(&src, "safe").unwrap();
+    p.save(&dir.fixture("source.wav", 1), "one").unwrap();
+    p.backup(&file).unwrap();
+    let good = fs::read(&file).unwrap();
+    let mut modified = good.clone();
+    modified[good.len() / 2] ^= 1;
+    let mut appended = good.clone();
+    appended.push(0);
+    for bytes in [modified, good[..good.len() - 1].to_vec(), appended] {
+        fs::write(&file, bytes).unwrap();
+        assert!(Project::verify_backup(&file).is_err());
+        assert!(Project::restore(&file, &dst).is_err());
+        assert!(!dst.exists());
+    }
+    fs::remove_file(src.join("v1.wav")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("source.wav"), src.join("v1.wav")).unwrap();
+    assert!(p.backup(&dst).is_err());
+    assert!(!dst.exists());
+    assert!(!fs::read_dir(&dir.0).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ace-stage-")
+    }));
 }
 
 #[test]
@@ -975,6 +1089,17 @@ fn verify_interrupted_song(project: bool) {
         file
     };
     let interrupted_bytes = fs::read(&file).unwrap();
+    if project {
+        let archive = dir.0.join("snapshot.ace-backup");
+        fs::write(&file, b"torn").unwrap();
+        fs::write(file.with_added_extension("bak"), b"broken").unwrap();
+        assert_eq!(Recovery::open(&file).unwrap().recovery_source(), "history");
+        let p = Project::open(&path).unwrap();
+        assert_eq!(p.backup(&archive).unwrap().checkpoints, 1);
+        fs::rename(&path, dir.0.join("damaged")).unwrap();
+        Project::restore(&archive, &path).unwrap();
+        assert_eq!(Recovery::open(&file).unwrap().recovery_source(), "primary");
+    }
     assert!(!dir.0.join("unfinished/take-001.wav").exists());
     let saved = Recovery::open(&file).unwrap().saved_codes();
     assert!((50..100).contains(&saved));

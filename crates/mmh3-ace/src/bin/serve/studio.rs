@@ -438,6 +438,7 @@ impl Work {
                         item["take"] = json!(number);
                         item["restored_codes"] = json!(restored);
                         item["from_backup"] = json!(checkpoint.from_backup());
+                        item["recovery_source"] = json!(checkpoint.recovery_source());
                         let render = checkpoint.restored_audio();
                         item["restored_dit_evaluations"] = json!(render.dit_evaluations);
                         item["restored_latent_frames"] = json!(render.latent_frames);
@@ -461,6 +462,7 @@ impl Work {
             let duration = checkpoint.target_codes() as f64 / 25.;
             let path = store.dir.join(format!("{id}.wav"));
             let restored = checkpoint.saved_codes();
+            let recovery_source = checkpoint.recovery_source();
             let from_backup = checkpoint.from_backup();
             let render = checkpoint.run_report(&mut session, &cancel, &path, progress)?;
             {
@@ -469,6 +471,7 @@ impl Work {
                 let item = j.takes.last_mut().unwrap();
                 item["restored_codes"] = json!(restored);
                 item["from_backup"] = json!(from_backup);
+                item["recovery_source"] = json!(recovery_source);
                 item["restored_dit_evaluations"] = json!(render.dit_evaluations);
                 item["restored_latent_frames"] = json!(render.latent_frames);
                 item["restored_audio_frames"] = json!(render.audio_frames);
@@ -649,7 +652,7 @@ impl Studio {
         for id in Recovery::checkpoint_ids(&self.dir).map_err(internal)? {
             if let Ok(r) = self.recovery(&id) {
                 let render = r.saved_audio().map_err(invalid)?;
-                items.push(json!({"checkpoint":id,"from_backup":r.from_backup(),"music_codes":r.saved_codes(),"target_codes":r.target_codes(),
+                items.push(json!({"checkpoint":id,"from_backup":r.from_backup(),"recovery_source":r.recovery_source(),"music_codes":r.saved_codes(),"target_codes":r.target_codes(),
                     "dit_evaluations":render.dit_evaluations,"latent_frames":render.latent_frames,"audio_frames":render.audio_frames}));
             }
         }
@@ -827,6 +830,27 @@ impl Studio {
         body: &[u8],
     ) -> bool {
         let (status, result) = if let Some(route) = path
+            .strip_prefix("/v1/project-backups/")
+            .or_else(|| (path == "/v1/project-backups").then_some(""))
+        {
+            if method == "GET" && !route.is_empty() {
+                match self.backup_path(route).and_then(|p| {
+                    let f = fs::File::open(p).map_err(internal)?;
+                    let len = f.metadata().map_err(internal)?.len();
+                    Ok((f, len))
+                }) {
+                    Ok((mut file, len)) => {
+                        if file_header(stream, "application/octet-stream", len).is_ok() {
+                            let _ = io::copy(&mut file, stream);
+                        }
+                        return true;
+                    }
+                    Err(e) => (e.0, Err(e)),
+                }
+            } else {
+                (200, self.backups(method, route, body))
+            }
+        } else if let Some(route) = path
             .strip_prefix("/v1/projects/")
             .or_else(|| (path == "/v1/projects").then_some(""))
         {
