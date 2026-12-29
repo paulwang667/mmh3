@@ -1,5 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
+// Integer exponent bits also catch infinities and NaNs under fast math.
+kernel void first_nonfinite(device const uint *bits [[buffer(0)]],
+                            device atomic_uint *first [[buffer(1)]],
+                            constant uint *p [[buffer(2)]],
+                            uint i [[thread_position_in_grid]]) {
+    if (i < p[0] && (bits[i] & 0x7f800000u) == 0x7f800000u)
+        atomic_fetch_min_explicit(first, i, memory_order_relaxed);
+}
+
 float load_value(device const uchar *x, uint i, uint type) {
     if (type == 0)
         return ((device const float *)x)[i];

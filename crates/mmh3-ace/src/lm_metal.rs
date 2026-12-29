@@ -581,7 +581,7 @@ fn checked_prefill<T>(mut run: impl FnMut(bool) -> MR<(T, Vec<f32>)>) -> MR<(T, 
         return Ok(first);
     }
     drop(first);
-    eprintln!("ACE LM: non-finite initial logits, retrying prefill with layer synchronization");
+    eprintln!("ACE LM: non-finite initial logits, retrying prefill on a drained queue");
     let retry = run(true)?;
     if !retry.1.iter().all(|v| v.is_finite()) {
         return Err(INVALID_PREFILL.into());
@@ -1162,7 +1162,7 @@ impl LmMetal {
         // exactly; subsequent decode steps use the Q8_0 path.
         let offset = StageWindow::new(stage, bounds).offset as usize;
         // Do not sample or advance the seed until prefill has produced finite
-        // scores. A retry starts a fresh session with per-layer GPU fences.
+        // scores. A retry uses fresh scratch, isolated dispatches and layer probes.
         // A take changes the RNG, never the unsampled prefill. Cache a
         // single exact prefix only. DSpark needs its own taps and context.
         let cacheable = self.reuse_music_prefill && stage == Stage::Music
@@ -1181,6 +1181,12 @@ impl LmMetal {
             if cacheable { self.music_prefill = None; }
             let result = checked_prefill(|isolated| {
                 self.reset();
+                let _replay = if isolated {
+                    crate::pipeline::check_cancelled()?;
+                    Some(err(device.synchronous_replay())?)
+                } else {
+                    None
+                };
                 if let Some(d) = drafter.as_deref_mut() {
                     d.reset_context();
                 }
@@ -1202,6 +1208,12 @@ impl LmMetal {
                 } else {
                     Vec::new()
                 };
+                if let Some(i) = scores.iter().position(|x| !x.is_finite()) {
+                    let bad_hidden = err(hidden.first_nonfinite())?;
+                    eprintln!(
+                        "ACE LM {stage:?} prefix={position} replay={isolated}: invalid score {i}, first invalid hidden index {bad_hidden:?}"
+                    );
+                }
                 Ok((hidden, scores))
             })?;
             if cacheable {
@@ -1532,6 +1544,7 @@ impl LmMetal {
         let mut stream = err(Array::from_f32(&self.device, k, hidden, &host))?;
         let mut taps = vec![None; tap_logical.len()];
         let mut block_write: Option<Array> = None;
+        let trace = isolated || std::env::var_os("MMH3_ACE_CHECK_LAYERS").is_some();
         let layout = self.layout.clone();
         let cfg = self.cfg.clone();
         for (logical_index, &physical) in layout.iter().enumerate() {
@@ -1634,8 +1647,14 @@ impl LmMetal {
                     err(stream2.add(&mlp_out))?
                 }
             };
-            if isolated {
-                err(self.device.synchronize())?;
+            if trace && let Some(i) = err(stream.first_nonfinite())? {
+                eprintln!(
+                    "ACE LM prefill replay={isolated}: invalid layer {logical_index} (physical {physical}) token {} channel {}",
+                    start_pos + i / hidden, i % hidden
+                );
+                if isolated {
+                    return Err(INVALID_PREFILL.into());
+                }
             }
             for (slot, &index) in taps.iter_mut().zip(tap_logical) {
                 if index == logical_index {

@@ -699,6 +699,59 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_probe_finds_first_bad_lane_including_tail() -> super::Result<()> {
+        use super::ops::Array;
+        let dev = Device::new()?;
+        let _encoder = dev.reuse_compute_encoder();
+        let mut data = vec![f32::MAX; 513];
+        for index in [None, Some(512), Some(255), Some(0)] {
+            if let Some(i) = index {
+                data[i] = match i {
+                    512 => f32::INFINITY,
+                    255 => f32::NEG_INFINITY,
+                    _ => f32::from_bits(0x7f80_0001),
+                };
+            }
+            let x = Array::from_f32(&dev, 3, 171, &data)?;
+            assert_eq!(x.first_nonfinite()?, index);
+            assert_eq!(Array::zeros(&dev, 3, 171)?.first_nonfinite()?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn pooled_nan_outputs_are_overwritten_by_ace_products() -> super::Result<()> {
+        use super::ops::Array;
+        let dev = Device::new()?;
+        let _scope = dev.reuse_compute_encoder();
+        let (k, n) = (2048, 128);
+        let w = Array::from_f32(&dev, n, k, &vec![0.25; n * k])?;
+        let bf = dev.buffer_from_bytes(&0x3e80_u16.to_le_bytes().repeat(n * k))?;
+        for m in [1, 63, 64, 65, 128, 255, 256] {
+            let x = Array::from_f32(&dev, m, k, &vec![0.5; m * k])?;
+            for tiled in [false, true] {
+                // Make the very next M x N scratch allocation contain NaN in
+                // every lane, including a final partial SIMD stripe.
+                let poison = Array::from_f32(&dev, m, n, &vec![f32::NAN; m * n])?;
+                let dirty = poison.add(&poison)?;
+                dev.synchronize()?;
+                drop(dirty);
+                let before = dev.stats().buffer_reuses;
+                let result = if tiled {
+                    x.linear_bf16_tiles(&bf, n)?
+                } else {
+                    x.linear(&w)?
+                };
+                assert!(dev.stats().buffer_reuses > before);
+                let got = result.to_f32()?;
+                assert!(got.iter().all(|&v| v == 256.), "m={m} tiled={tiled}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replay_drains_only_its_queue_and_bypasses_dirty_scratch() -> super::Result<()> {
         use super::ops::Array;
         let a = Device::new()?;

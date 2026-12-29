@@ -1353,9 +1353,16 @@ one at a time.
 - In repeated generation a non-finite score was observed at the first
   token after prefill, including on the earlier build. The cause is still
   under investigation. Generation logs this condition, resets the LM and
-  draft context, and repeats prefill once with a GPU synchronization after
-  each target layer. Sampling starts only after the scores are finite.
-  A second failure or a Metal error ends the request.
+  draft context, drains the queue, then repeats prefill once without
+  scratch or encoder reuse. Replay checks each target layer before moving
+  on. Sampling starts only after the scores are finite. A second failure
+  returns an error to the caller. A checkpointed edit may reopen the
+  session once before publishing any take. Metal errors propagate directly.
+- Set `MMH3_ACE_CHECK_LAYERS=1` for local numerical diagnosis. It adds
+  GPU fences and probes on the first pass through LM prefill and the
+  spectral decoder. Otherwise those probes run only on replay. Logs report
+  tensor positions, not lyrics or waveform data. For bad PCM, the decoder
+  also reports whether either channel was non-finite before ISTFT.
 - Intermittent non-finite audio has also been observed on M1. Its exact
   origin remains unconfirmed. If a DiT text embedding, prediction or
   decoded PCM chunk contains NaN or infinity, ACE logs the stage and

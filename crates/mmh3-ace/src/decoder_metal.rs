@@ -217,7 +217,14 @@ impl SpecDecoderMetal {
         }
     }
 
-    fn branch(&self, z: &Array, t_latent: usize, keep: Range<usize>) -> MR<Array> {
+    fn branch(
+        &self,
+        z: &Array,
+        t_latent: usize,
+        keep: Range<usize>,
+        side: &str,
+        trace: bool,
+    ) -> MR<Array> {
         let c0 = self.c0;
         let mut cur = z.clone();
         let mut h = t_latent;
@@ -237,6 +244,9 @@ impl SpecDecoderMetal {
                 keep.start.saturating_sub(halo)..(keep.end + halo).min(h)
             };
             cur = self.decoder_block(bw, &cur, *st, time, si + 1 == self.stream.len())?;
+            if trace && let Some(i) = err(cur.first_nonfinite())? {
+                eprintln!("ACE decoder {side} block {si}: first invalid activation at {i}");
+            }
             if prof {
                 err(self.device.synchronize())?;
                 eprintln!(
@@ -250,7 +260,12 @@ impl SpecDecoderMetal {
         Ok(cur)
     }
 
-    fn network(&self, latent: &[f32], keep: Range<usize>) -> MR<(Vec<f32>, Vec<f32>, usize)> {
+    fn network(
+        &self,
+        latent: &[f32],
+        keep: Range<usize>,
+        trace: bool,
+    ) -> MR<(Vec<f32>, Vec<f32>, usize)> {
         let _encoder = self.device.reuse_compute_encoder();
         let frames = latent.len() / 128;
         let c0 = self.c0;
@@ -288,6 +303,9 @@ impl SpecDecoderMetal {
             &self.bn_conv2_b,
         )?;
         let z5 = err(z4.add(&shortcut))?;
+        if trace && let Some(i) = err(z5.first_nonfinite())? {
+            eprintln!("ACE decoder bottleneck: first invalid activation at {i}");
+        }
         let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
         let t_bn = std::time::Instant::now();
         err(self.device.synchronize())?;
@@ -295,6 +313,9 @@ impl SpecDecoderMetal {
         let planes = err(split.reshape(8 * c0, frames * 8))?;
         let t3 = err(planes.transpose())?;
         let z = self.decoder_block(&self.pre_split, &t3, (1, 1), 0..frames, false)?;
+        if trace && let Some(i) = err(z.first_nonfinite())? {
+            eprintln!("ACE decoder pre-split: first invalid activation at {i}");
+        }
         let left = err(z.slice(0, frames * 8, 0, 8 * c0))?;
         let right = err(z.slice(0, frames * 8, 8 * c0, 8 * c0))?;
         if prof {
@@ -304,7 +325,9 @@ impl SpecDecoderMetal {
             );
         }
         let t_br = std::time::Instant::now();
-        let ls = err(self.branch(&left, frames, keep.clone())?.to_f32())?;
+        let ls = err(self
+            .branch(&left, frames, keep.clone(), "left", trace)?
+            .to_f32())?;
         if prof {
             eprintln!(
                 "[dec-profile] branch_left(+sync): {:.2}s",
@@ -312,7 +335,7 @@ impl SpecDecoderMetal {
             );
         }
         let t_br2 = std::time::Instant::now();
-        let rs = err(self.branch(&right, frames, keep)?.to_f32())?;
+        let rs = err(self.branch(&right, frames, keep, "right", trace)?.to_f32())?;
         if prof {
             eprintln!(
                 "[dec-profile] branch_right(+sync): {:.2}s",
@@ -381,8 +404,9 @@ impl SpecDecoderMetal {
             let first = (from / 480).saturating_sub(halo).min((end - start) * 4 - 1);
             let limit = (to.div_ceil(480) + halo).min((end - start) * 4);
             let stage = format!("decoder frames {start}..{end}");
-            let out = crate::pipeline::finite_readback(&self.device, &stage, |_| {
-                let (ls, rs, t_out) = self.network(chunk_latent, first..limit)?;
+            let out = crate::pipeline::finite_readback(&self.device, &stage, |replay| {
+                let trace = replay || std::env::var_os("MMH3_ACE_CHECK_LAYERS").is_some();
+                let (ls, rs, t_out) = self.network(chunk_latent, first..limit, trace)?;
                 let offset = first * 480;
                 let (lw, rw) = std::thread::scope(|scope| -> MR<_> {
                     let left = scope.spawn(|| istft_channel_flat(&ls, t_out, 2048, to - offset));
@@ -395,6 +419,13 @@ impl SpecDecoderMetal {
                 let mut out = Vec::with_capacity((to - from) * 2);
                 for i in from - offset..to - offset {
                     out.extend_from_slice(&[lw[i], rw[i]]);
+                }
+                if out.iter().any(|x| !x.is_finite()) {
+                    let left = ls.iter().position(|x| !x.is_finite());
+                    let right = rs.iter().position(|x| !x.is_finite());
+                    eprintln!(
+                        "ACE {stage} replay={replay}: first invalid pre-ISTFT indices left={left:?} right={right:?}"
+                    );
                 }
                 Ok(out)
             })?;

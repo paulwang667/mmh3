@@ -189,6 +189,21 @@ impl Array {
         self.buffer.read_f32(self.len())
     }
 
+    /// Diagnostic fence. Read only the first invalid index, even for a large activation.
+    pub fn first_nonfinite(&self) -> Result<Option<usize>> {
+        let n = u32::try_from(self.len()).map_err(|_| Error::new("matrix too large".into()))?;
+        let first = self.device().buffer_from_bytes(&n.to_ne_bytes())?;
+        self.device().run(
+            "first_nonfinite",
+            &[&self.buffer, &first],
+            &[n],
+            self.len(),
+            false,
+        )?;
+        let i = u32::from_ne_bytes(first.to_bytes()?.try_into().unwrap());
+        Ok((i < n).then_some(i as usize))
+    }
+
     pub fn len(&self) -> usize {
         self.rows * self.cols
     }
