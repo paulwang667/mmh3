@@ -23,7 +23,7 @@ fn song() -> String {
 }
 
 /// Store the resolved edit geometry, not a path or a second copy of the base PCM.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct SavedEdit {
     pub session_crc32: u32,
     start: usize,
@@ -101,6 +101,9 @@ impl Origin {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    // A desktop editor supplies its own immutable timeline, outside an ACE project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_edit: Option<SavedEdit>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
     #[serde(default)]
@@ -159,7 +162,19 @@ impl State {
                     .arrangement
                     .as_ref()
                     .is_none_or(|a| a.sections.is_empty()));
-        let total = if let Some(Origin {
+        let total = if let Some(edit) = &self.local_edit {
+            composition.validate()?;
+            if origin.is_some()
+                || self.stream
+                || self.options.dspark
+                || self.options.duration.is_none()
+                || edit.count == 0
+                || edit.count > MAX_CODES
+            {
+                return Err("invalid local edit checkpoint".into());
+            }
+            edit.count
+        } else if let Some(Origin {
             edit: Some(edit),
             parent,
             operation,
@@ -243,6 +258,7 @@ impl Recovery {
             return Err("invalid take index".into());
         }
         let state = State {
+            local_edit: None,
             stream: false,
             generation: 0,
             mirrored: false,
@@ -280,6 +296,7 @@ impl Recovery {
             return Ok(checkpoint);
         }
         let state = State {
+            local_edit: None,
             stream: true,
             generation: 0,
             mirrored: false,
@@ -295,6 +312,82 @@ impl Recovery {
         let checkpoint = Self::new(path, state, total);
         checkpoint.commit(true)?;
         Ok(checkpoint)
+    }
+
+    fn open_edit(path: &Path, song: &Composition<'_>) -> Result<Self> {
+        song.validate_take()?;
+        let edit = song.edit.as_ref().ok_or("expected an edit")?;
+        if song.takes != 1 {
+            return Err("use a separate checkpoint per candidate".into());
+        }
+        let mut options = song.options.clone();
+        options.duration = Some(edit.seconds());
+        let mut hash = crc32fast::Hasher::new();
+        hash.update(&serde_json::to_vec(&edit.base.info).map_err(|e| e.to_string())?);
+        for block in edit.base.pcm().chunks(4096) {
+            let mut bytes = [0u8; 8192];
+            for (sample, dst) in block.iter().zip(bytes.chunks_exact_mut(2)) {
+                dst.copy_from_slice(&sample.to_le_bytes());
+            }
+            hash.update(&bytes[..2 * block.len()]);
+        }
+        let binding = SavedEdit::new(edit, song.fade_frames, hash.finalize());
+        if Self::exists(path) {
+            let record = Self::open(path)?;
+            {
+                let s = record.state.borrow();
+                if s.local_edit.as_ref() != Some(&binding)
+                    || s.options != options
+                    || s.music_seed != song.first_music_seed
+                    || s.nfe != song.nfe
+                {
+                    return Err("edit checkpoint does not match the source or selection".into());
+                }
+            }
+            return Ok(record);
+        }
+        let state = State {
+            local_edit: Some(binding),
+            stream: false,
+            generation: 0,
+            mirrored: false,
+            origin: None,
+            audio_nonce: None,
+            options,
+            music_seed: song.first_music_seed,
+            nfe: song.nfe,
+            plan: None,
+            codes: vec![],
+        };
+        let total = state.validate()?;
+        let record = Self::new(path, state, total);
+        record.commit(true)?;
+        Ok(record)
+    }
+
+    /// Resume one edit against the same timeline. Retain the journals until
+    /// the host commits its chosen revision, including any vocal postprocessing.
+    pub fn run_edit(
+        path: &Path,
+        song: &Composition<'_>,
+        session: &mut Session,
+        cancel: &Cancellation,
+        progress: impl Fn(EditProgress) + Sync,
+        mut publish: impl FnMut(Take) -> Result<()>,
+    ) -> Result<RenderProgress> {
+        let record = Self::open_edit(path, song)?;
+        session.recover_edit_prefill(cancel, |session, published| {
+            let result = song.run_inner(session, cancel, Some(&record), &progress, |take| {
+                *published = true;
+                publish(take)
+            });
+            if let Err(error) = result {
+                record.commit(false).map_err(|e| format!("{error} ({e})"))?;
+                return Err(error);
+            }
+            Ok(())
+        })?;
+        Ok(record.restored_audio())
     }
 
     /// Replay the durable prefix to a fresh PCM sink, then append new audio.
@@ -820,6 +913,9 @@ impl Recovery {
         path: &Path,
         progress: impl Fn(SongProgress) + Sync,
     ) -> Result<()> {
+        if self.state.borrow().local_edit.is_some() {
+            return Err("use run_edit with the original timeline".into());
+        }
         if self.state.borrow().stream {
             return Err("resume this checkpoint through stream".into());
         }

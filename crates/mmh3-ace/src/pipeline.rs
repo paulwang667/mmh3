@@ -817,6 +817,26 @@ impl Session {
         }
     }
 
+    /// Only checkpointed edits can safely retry without losing the selection
+    /// or resampling an already completed candidate. All workers have joined
+    /// by the time run_selection returns.
+    pub(crate) fn recover_edit_prefill(
+        &mut self,
+        cancel: &Cancellation,
+        mut run: impl FnMut(&mut Self, &mut bool) -> MR<()>,
+    ) -> MR<()> {
+        let mut published = false;
+        let result = run(self, &mut published);
+        if !published && !cancel.cancelled()
+            && matches!(&result, Err(e) if e == crate::lm_metal::INVALID_PREFILL)
+        {
+            eprintln!("ACE edit: reopening the session once from the saved edit checkpoint");
+            *self = Self::new(&self.root, self.resident);
+            return run(self, &mut published);
+        }
+        result
+    }
+
     /// Optional, prompt-independent startup for a resident service.
     pub fn preload(&mut self) -> MR<()> {
         if !self.resident {
@@ -1188,6 +1208,31 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), "command failed");
         Ok(())
+    }
+
+    #[test]
+    fn edit_prefill_retry_is_bounded_and_never_republishes() {
+        use crate::lm_metal::INVALID_PREFILL;
+        for (error, published, cancelled, expected) in [
+            (INVALID_PREFILL, false, false, 2),
+            (INVALID_PREFILL, true, false, 1),
+            (INVALID_PREFILL, false, true, 1),
+            ("command failed", false, false, 1),
+        ] {
+            let mut session = Session::new(Path::new("."), true);
+            let cancel = Cancellation::default();
+            let mut calls = 0;
+            let result = session.recover_edit_prefill(&cancel, |_, sent| {
+                calls += 1;
+                *sent = published;
+                if cancelled {
+                    cancel.cancel();
+                }
+                Err(error.into())
+            });
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(calls, expected);
+        }
     }
 
     #[test]

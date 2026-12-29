@@ -270,6 +270,57 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn edit_resume_rejects_changed_audio_selection_and_settings() {
+        let dir = Scratch::new();
+        let path = dir.0.join("repaint.ace-resume");
+        let mut base = Take {
+            info: checkpoint(100),
+            pcm: vec![7; 100 * STRIDE],
+        };
+        let mut session = Session::new(&dir.0, true);
+        let mut attempt = |base: &Take, start: usize, matching: bool| {
+            let edit = base
+                .repaint(start..start + 25)
+                .unwrap()
+                .match_loudness(matching);
+            let song = Creation::default().compose(Some(edit), None, 1920).unwrap();
+            let cancel = Cancellation::default();
+            cancel.cancel();
+            let error = Recovery::run_edit(
+                &path,
+                &song,
+                &mut session,
+                &cancel,
+                |_| {},
+                |_| panic!("published a cancelled edit"),
+            )
+            .err()
+            .unwrap();
+            if error.contains("cancelled") {
+                true
+            } else {
+                assert!(error.contains("does not match"), "{error}");
+                false
+            }
+        };
+        assert!(attempt(&base, 10, true));
+        assert!(!attempt(&base, 11, true));
+        assert!(!attempt(&base, 10, false));
+        base.pcm[0] += 1;
+        assert!(!attempt(&base, 10, true));
+        base.pcm[0] -= 1;
+        base.info.codes[0] += 1;
+        assert!(!attempt(&base, 10, true));
+        base.info.codes[0] -= 1;
+        fs::write(&path, b"truncated").unwrap();
+        assert!(attempt(&base, 10, true));
+        let record = Recovery::open(&path).unwrap();
+        assert_eq!(record.target_codes(), 25);
+        assert_eq!(record.saved_codes(), 0);
+        record.discard().unwrap();
+    }
+
+    #[test]
     fn streaming_recovery_keeps_candidates_distinct_and_recovers_from_backup() {
         let dir = Scratch::new();
         let path = dir.0.join("stream.ace-resume");

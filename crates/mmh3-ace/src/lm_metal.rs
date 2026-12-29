@@ -571,6 +571,8 @@ impl ResidentFullLayer {
     }
 }
 
+pub(crate) const INVALID_PREFILL: &str = "non-finite initial logits after synchronized prefill";
+
 /// Recover once from intermittent non-finite first logits in a reused session.
 /// Never mask bad scores, retry later tokens, or swallow a Metal error.
 fn checked_prefill<T>(mut run: impl FnMut(bool) -> MR<(T, Vec<f32>)>) -> MR<(T, Vec<f32>)> {
@@ -582,7 +584,7 @@ fn checked_prefill<T>(mut run: impl FnMut(bool) -> MR<(T, Vec<f32>)>) -> MR<(T, 
     eprintln!("ACE LM: non-finite initial logits, retrying prefill with layer synchronization");
     let retry = run(true)?;
     if !retry.1.iter().all(|v| v.is_finite()) {
-        return Err("non-finite initial logits after synchronized prefill".into());
+        return Err(INVALID_PREFILL.into());
     }
     Ok(retry)
 }
