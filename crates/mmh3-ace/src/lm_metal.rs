@@ -571,18 +571,44 @@ impl ResidentFullLayer {
     }
 }
 
-pub(crate) const INVALID_PREFILL: &str = "non-finite initial logits after synchronized prefill";
+pub(crate) const INVALID_PREFILL: &str = "non-finite LM activation or logits after synchronized prefill";
+const INVALID_LAYER: &str = "non-finite LM prefill activation";
+// GDN projections have different row widths, and a recurrent state is
+// associated with a chunk boundary, not with an individual text token.
+struct LayerTrace {
+    gpu: FiniteTrace,
+    sites: Vec<(usize, &'static str, Option<usize>)>,
+}
 
-/// Recover once from intermittent non-finite first logits in a reused session.
+impl LayerTrace {
+    fn rows(&mut self, layer: usize, op: &'static str, x: &Array) -> MR<()> {
+        err(self.gpu.push(x))?;
+        self.sites.push((layer, op, Some(x.shape()[1])));
+        Ok(())
+    }
+
+    fn state(&mut self, layer: usize, op: &'static str, x: &Array) -> MR<()> {
+        err(self.gpu.push(x))?;
+        self.sites.push((layer, op, None));
+        Ok(())
+    }
+}
+
+/// Recover once from invalid prefill activations or first logits in a reused session.
 /// Never mask bad scores, retry later tokens, or swallow a Metal error.
 fn checked_prefill<T>(mut run: impl FnMut(bool) -> MR<(T, Vec<f32>)>) -> MR<(T, Vec<f32>)> {
-    let first = run(false)?;
-    if first.1.iter().all(|v| v.is_finite()) {
-        return Ok(first);
+    match run(false) {
+        Ok(first) if first.1.iter().all(|v| v.is_finite()) => return Ok(first),
+        Ok(_) => eprintln!("ACE LM: non-finite initial logits, retrying prefill on a drained queue"),
+        Err(e) if e == INVALID_LAYER => {
+            eprintln!("ACE LM: invalid intermediate activation, retrying prefill on a drained queue");
+        }
+        Err(e) => return Err(e),
     }
-    drop(first);
-    eprintln!("ACE LM: non-finite initial logits, retrying prefill on a drained queue");
-    let retry = run(true)?;
+    let retry = match run(true) {
+        Err(e) if e == INVALID_LAYER => return Err(INVALID_PREFILL.into()),
+        result => result?,
+    };
     if !retry.1.iter().all(|v| v.is_finite()) {
         return Err(INVALID_PREFILL.into());
     }
@@ -869,7 +895,10 @@ impl LmMetal {
                     ))?;
                 }
             }
-            let out = if self.cfg.layer_types[physical] == "linear_attention" {
+            if let Some(checks) = &mut trace {
+                checks.rows(logical_index, "input", &stream)?;
+            }
+            let (attention, out) = if self.cfg.layer_types[physical] == "linear_attention" {
                 let layer = self.linear_layers.get(&physical).unwrap();
                 let d = &self.cfg;
                 let st = self.linear_states.entry(logical_index).or_insert_with(|| {
@@ -882,15 +911,21 @@ impl LmMetal {
                     )
                     .expect("state alloc")
                 });
-                layer.forward(&stream, st)?.1
+                layer.forward(&stream, st)?
             } else {
                 let layer = self.full_layers.get(&physical).unwrap();
                 let st = self.kv_states.entry(logical_index).or_default();
-                layer.forward_with_angles(&stream, st, &angles)?.1
+                layer.forward_with_angles(&stream, st, &angles)?
             };
             stream = out;
             if let Some(checks) = &mut trace {
-                err(checks.push(&stream))?;
+                let op = if self.cfg.layer_types[physical] == "linear_attention" {
+                    "GDN projection"
+                } else {
+                    "attention projection"
+                };
+                checks.rows(logical_index, op, &attention)?;
+                checks.rows(logical_index, "MLP residual", &stream)?;
             }
             if taps.contains(&logical_index) {
                 captured.push(stream.clone());
@@ -905,21 +940,31 @@ impl LmMetal {
         Ok((err(stream.norm(&self.final_norm, 1e-6, false))?, captured))
     }
 
-    fn layer_trace(&self, replay: bool) -> MR<Option<FiniteTrace>> {
+    fn layer_trace(&self, replay: bool) -> MR<Option<LayerTrace>> {
         if replay || std::env::var_os("MMH3_ACE_CHECK_LAYERS").is_some() {
-            return err(FiniteTrace::new(&self.device, self.layout.len())).map(Some);
+            // Three common sites plus four inputs, two pairs of carried
+            // states and the unprojected gated output in a GDN block.
+            let slots = self.layout.len() * (3 + 4 + 4 + 1);
+            return Ok(Some(LayerTrace {
+                gpu: err(FiniteTrace::new(&self.device, slots))?,
+                sites: Vec::with_capacity(slots),
+            }));
         }
         Ok(None)
     }
 
-    fn check_layers(&self, trace: Option<FiniteTrace>, start: usize, stage: &str) -> MR<bool> {
+    fn check_layers(&self, trace: Option<LayerTrace>, start: usize, stage: &str) -> MR<bool> {
         if let Some(checks) = trace
-            && let Some((layer, i)) = err(checks.finish())?
+            && let Some((slot, i)) = err(checks.gpu.finish())?
         {
-            let width = self.cfg.hidden_size;
+            let (layer, op, width) = checks.sites[slot];
+            let physical = self.layout[layer];
+            let location = match width {
+                Some(w) => format!("token {} channel {}", start + i / w, i % w),
+                None => format!("chunk start {start} state lane {i}"),
+            };
             eprintln!(
-                "ACE LM {stage}: first invalid layer {layer} (physical {}) token {} channel {}",
-                self.layout[layer], start + i / width, i % width
+                "ACE LM {stage}: first invalid layer {layer} (physical {physical}) {op} {location}"
             );
             return Ok(true);
         }
@@ -1273,9 +1318,10 @@ impl LmMetal {
             // Each candidate must be finite. Avoid a short-circuit branch per
             // vocabulary entry so LLVM can vectorize the full check.
             if !scores.iter().fold(true, |ok, v| ok & v.is_finite()) {
+                let lane = scores.iter().position(|v| !v.is_finite()).unwrap();
                 return Err(format!(
-                    "non-finite {stage:?} logits at position {}",
-                    prefix_ids.len() + history.len()
+                    "non-finite {stage:?} logits at position {}, output lane {lane}",
+                    prefix_ids.len() + history.len(),
                 ));
             }
             Ok(pick_projected(
@@ -1601,6 +1647,9 @@ impl LmMetal {
                     conv_w, dt_bias, neg_exp_a, norm_w, w_a, w_b,
                 } => {
                     let normed = err(stream.norm(in_ln, 1e-6, false))?;
+                    if let Some(checks) = &mut trace {
+                        checks.rows(logical_index, "input RMS", &normed)?;
+                    }
                     let qkv_all = w_qkv.apply(&normed)?;
                     let z_all = w_z.apply(&normed)?;
                     let a_all = err(normed.linear(w_a))?;
@@ -1617,14 +1666,30 @@ impl LmMetal {
                     });
                     let (s, conv) = st.active();
                     let (s_out, conv_out) = st.spare();
+                    if let Some(checks) = &mut trace {
+                        checks.rows(logical_index, "QKV", &qkv_all)?;
+                        checks.rows(logical_index, "Z", &z_all)?;
+                        checks.rows(logical_index, "decay", &a_all)?;
+                        checks.rows(logical_index, "beta", &b_all)?;
+                        checks.state(logical_index, "GDN input", s)?;
+                        checks.state(logical_index, "convolution input", conv)?;
+                    }
                     let gated_all = err(qkv_all.gdn_prefill(
                         &a_all, &b_all, &z_all, conv_w, dt_bias, neg_exp_a, norm_w,
                         s, conv, s_out, conv_out,
                         cfg.linear_num_value_heads, cfg.linear_key_head_dim,
                         cfg.linear_value_head_dim, cfg.linear_num_key_heads, qkv_all.shape()[1],
                     ))?;
+                    if let Some(checks) = &mut trace {
+                        checks.rows(logical_index, "GDN gated", &gated_all)?;
+                        checks.state(logical_index, "GDN output", s_out)?;
+                        checks.state(logical_index, "convolution output", conv_out)?;
+                    }
                     st.toggle = !st.toggle;
                     let attn_out = w_out.apply(&gated_all)?;
+                    if let Some(checks) = &mut trace {
+                        checks.rows(logical_index, "GDN projection", &attn_out)?;
+                    }
                     let stream2 = err(stream.add(&attn_out))?;
                     let y = err(stream2.norm(post_ln, 1e-6, false))?;
                     let gate = w_gate.apply(&y)?;
@@ -1640,6 +1705,9 @@ impl LmMetal {
                     let kv_heads = cfg.num_key_value_heads;
                     let dim = cfg.head_dim;
                     let normed = err(stream.norm(in_ln, 1e-6, false))?;
+                    if let Some(checks) = &mut trace {
+                        checks.rows(logical_index, "input RMS", &normed)?;
+                    }
                     let q_raw = w_q.apply(&normed)?;
                     let k_raw = w_k.apply(&normed)?;
                     let v_raw = w_v.apply(&normed)?;
@@ -1666,6 +1734,9 @@ impl LmMetal {
                     let attn_all = err(q.attention(k_all, v_all, heads, kv_heads, true))?;
                     let gated = err(attn_all.mul(&err(gate.sigmoid())?))?;
                     let attn_out = w_o.apply(&gated)?;
+                    if let Some(checks) = &mut trace {
+                        checks.rows(logical_index, "attention projection", &attn_out)?;
+                    }
                     let stream2 = err(stream.add(&attn_out))?;
                     let y = err(stream2.norm(post_ln, 1e-6, false))?;
                     let gate_mlp = w_gate.apply(&y)?;
@@ -1676,7 +1747,7 @@ impl LmMetal {
                 }
             };
             if let Some(checks) = &mut trace {
-                err(checks.push(&stream))?;
+                checks.rows(logical_index, "MLP residual", &stream)?;
             }
             for (slot, &index) in taps.iter_mut().zip(tap_logical) {
                 if index == logical_index {
@@ -1685,8 +1756,8 @@ impl LmMetal {
             }
         }
         let stage = if isolated { "prefill replay" } else { "prefill" };
-        if self.check_layers(trace, start_pos, stage)? && isolated {
-            return Err(INVALID_PREFILL.into());
+        if self.check_layers(trace, start_pos, stage)? {
+            return Err(INVALID_LAYER.into());
         }
         if let Some(w) = &block_write {
             self.inj_write = Some(err(w.slice(k - 1, 1, 0, hidden))?);
@@ -1791,6 +1862,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gdn_prefill_crosses_token_512_with_the_same_state_as_one_scan() -> MR<()> {
+        let device = err(Device::new())?;
+        let _scope = device.reuse_compute_encoder();
+        let constant = |n, v| err(Array::from_f32(&device, 1, n, &vec![v; n]));
+        let input: Vec<_> = (0..513 * 384)
+            .map(|i| ((i * 37 % 503) as f32 - 251.0) / 512.0)
+            .collect();
+        let qkv = err(Array::from_f32(&device, 513, 384, &input))?;
+        let gate = constant(513, 0.1)?;
+        let z = constant(513 * 128, 0.5)?;
+        let weights = constant(384 * 4, 0.25)?;
+        let bias = constant(1, 0.125)?;
+        let decay = constant(1, -0.2)?;
+        let norm = constant(128, 1.0)?;
+        let scan = |parts: &[usize]| -> MR<_> {
+            let mut st = ResidentLinearState::zero(&device, 1, 128, 128, 384)?;
+            // A first partial write to either spare buffer must be detectable.
+            st.s_alt = constant(128 * 128, f32::NAN)?;
+            st.conv_alt = constant(384 * 3, f32::NAN)?;
+            let mut outputs = Vec::new();
+            let mut start = 0;
+            for &n in parts {
+                let x = err(qkv.slice(start, n, 0, 384))?;
+                let g = err(gate.slice(0, 1, start, n))?;
+                let v = err(z.slice(0, 1, start * 128, n * 128))?;
+                let (s, conv) = st.active();
+                let (s_out, conv_out) = st.spare();
+                outputs.push(err(x.gdn_prefill(
+                    &g, &g, &v, &weights, &bias, &decay, &norm,
+                    s, conv, s_out, conv_out, 1, 128, 128, 1, 384,
+                ))?);
+                st.toggle = !st.toggle;
+                start += n;
+            }
+            let (s, conv) = st.active();
+            let mut values = Vec::new();
+            for array in outputs.iter().chain([s, conv]) {
+                values.extend(err(array.to_f32())?);
+            }
+            assert!(values.iter().all(|v| v.is_finite()));
+            assert!(values[512 * 128..513 * 128].iter().any(|&v| v != 0.0));
+            Ok(values)
+        };
+        let reference = scan(&[513])?;
+        let split = scan(&[256, 256, 1])?;
+        assert_eq!(split.len(), reference.len());
+        assert_eq!(split.iter().zip(reference).position(|(a, b)| *a != b), None);
+        Ok(())
+    }
+
+    #[test]
     fn direct_bf16_tiles_match_staged_encoding() {
         for (rows, cols) in [(32, 1024), (64, 2048), (384, 6144)] {
             let mut bytes: Vec<u8> = (0..rows * cols)
@@ -1854,6 +1976,24 @@ mod tests {
                 next.add(&expected).unwrap().to_f32().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn prefill_recovery_rejects_bad_intermediates_before_caching() {
+        let mut passes = Vec::new();
+        let recovered = checked_prefill(|replay| {
+            passes.push(replay);
+            if !replay {
+                return Err(INVALID_LAYER.into());
+            }
+            Ok(((), vec![1.0]))
+        });
+        assert_eq!(recovered.unwrap().1, [1.0]);
+        assert_eq!(passes, [false, true]);
+        assert_eq!(
+            checked_prefill::<()>(|_| Err(INVALID_LAYER.into())).unwrap_err(),
+            INVALID_PREFILL
+        );
     }
 
     #[test]

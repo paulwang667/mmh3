@@ -1378,7 +1378,14 @@ one at a time.
   LM decode, the DiT towers and the spectral decoder enqueue activation
   checks in submission order and read the first failing layer and lane
   together at the end of a group. This avoids forcing a CPU wait between
-  every layer. Probes still change the workload. For bad PCM, the decoder
+  every layer. LM probes distinguish the layer input (after RMS for
+  prefill), GDN or attention projection, and MLP residual. The prefill
+  scan also checks QKV, Z, decay and beta inputs, gated values, and both
+  sides of the recurrent and convolution state handoff. State indices
+  refer to the chunk boundary. They do not identify a token within it.
+  An invalid prefill probe triggers the same bounded replay as invalid initial logits
+  before the state can enter the prefix cache. Decode failures stop the
+  current attempt. Probes still change the workload. For bad PCM, the decoder
   also reports whether either channel was non-finite before ISTFT.
 - Intermittent non-finite audio has also been observed on M1. Its exact
   origin remains unconfirmed. If a DiT text embedding, prediction or
