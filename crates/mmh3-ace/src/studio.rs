@@ -94,6 +94,39 @@ fn header(len: u32) -> Vec<u8> {
 }
 
 impl Take {
+    /// Reassemble an edited timeline for a fixed-length repaint. The caller
+    /// supplies one semantic code per 40 ms of interleaved 48 kHz stereo.
+    pub fn from_timeline(
+        codes: Vec<u64>,
+        pcm: Vec<i16>,
+        mut condition: Condition,
+        seed: u64,
+    ) -> Result<Self> {
+        if codes.is_empty()
+            || codes.len() > MAX_CODES
+            || codes.iter().any(|&v| v >= 32768)
+            || pcm.len() != codes.len() * STRIDE
+        {
+            return Err("invalid ACE timeline codes or PCM length".into());
+        }
+        condition.duration_seconds = codes.len() as f64 / MUSIC_TOKEN_RATE_HZ;
+        Ok(Self {
+            info: Checkpoint {
+                codes,
+                condition,
+                seed,
+                music_seed: None,
+                prompt: None,
+                plan: String::new(),
+                abc: None,
+                pcm_crc32: None,
+                loudness: None,
+                arrangement: None,
+            },
+            pcm,
+        })
+    }
+
     pub fn codes(&self) -> &[u64] {
         &self.info.codes
     }
@@ -697,5 +730,33 @@ impl Composition<'_> {
             publish(Take { info, pcm })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn timeline_requires_one_valid_code_per_stereo_cell() {
+        let condition = Condition {
+            caption: "test".into(),
+            lyrics: "rain".into(),
+            duration_seconds: 30.,
+            bpm: None,
+            timesignature: None,
+            keyscale: None,
+            language: None,
+        };
+        let make = |codes, samples| {
+            Take::from_timeline(codes, vec![1; samples], condition.clone(), 17)
+        };
+        assert!(make(vec![], 0).is_err());
+        assert!(make(vec![32768], STRIDE).is_err());
+        assert!(make(vec![1], STRIDE - 1).is_err());
+        let take = make(vec![2, 1, 32767], STRIDE * 3).unwrap();
+        assert_eq!(take.condition().duration_seconds, 0.12);
+        assert_eq!(take.repaint(1..2).unwrap().code_count(), 1);
+        assert!(take.repaint(2..4).is_err());
     }
 }
