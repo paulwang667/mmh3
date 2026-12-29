@@ -135,6 +135,7 @@ unsafe extern "C" {
     fn mmh3_metal_destroy(context: *mut c_void);
     fn mmh3_metal_name(context: *mut c_void) -> *const c_char;
     fn mmh3_metal_encoder_scope(context: *mut c_void, enter: bool);
+    fn mmh3_metal_replay_scope(context: *mut c_void, enter: bool) -> i32;
     fn mmh3_metal_synchronize(context: *mut c_void) -> i32;
     fn mmh3_metal_alloc(context: *mut c_void, bytes: usize, data: *const c_void) -> *mut c_void;
     fn mmh3_metal_wrap(
@@ -147,7 +148,12 @@ unsafe extern "C" {
     fn mmh3_metal_free(context: *mut c_void, buffer: *mut c_void);
     fn mmh3_metal_stats(context: *mut c_void, output: *mut u64);
     fn mmh3_metal_memory_info(output: *mut u64) -> i32;
-    fn mmh3_metal_read(buffer: *mut c_void, output: *mut c_void, bytes: usize);
+    fn mmh3_metal_read(
+        context: *mut c_void,
+        buffer: *mut c_void,
+        output: *mut c_void,
+        bytes: usize,
+    ) -> i32;
     fn mmh3_metal_dispatch(
         context: *mut c_void,
         name: *const c_char,
@@ -329,6 +335,23 @@ pub struct DeviceStats {
 }
 
 impl Device {
+    /// Drain this queue and temporarily submit one operation at a time
+    /// without recycling scratch. Clones of this device share the scope.
+    #[must_use = "keep the guard alive through the replay"]
+    pub fn synchronous_replay(&self) -> Result<impl Drop + '_> {
+        struct Replay<'a>(&'a Context);
+        impl Drop for Replay<'_> {
+            fn drop(&mut self) {
+                let context = self.0;
+                // SAFETY: the borrowed context is live; leaving only decrements the depth.
+                unsafe { mmh3_metal_replay_scope(context.0.as_ptr(), false) };
+            }
+        }
+        // SAFETY: serialized by the context lock. A failed drain never enters the scope.
+        check(unsafe { mmh3_metal_replay_scope(self.0.0.as_ptr(), true) })?;
+        Ok(Replay(&self.0))
+    }
+
     pub fn supports_tensor_ops(&self) -> bool {
         // SAFETY: this device owns the live native context.
         unsafe { mmh3_metal_supports_tensor_ops(self.0.0.as_ptr()) }
@@ -601,16 +624,17 @@ impl Buffer {
 
     /// The bytes this buffer holds, which is how a region reaches the host memory a peer reads.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        self.0.device.synchronize()?;
         let mut data = vec![0u8; self.0.bytes];
-        // SAFETY: the destination covers the entire allocation. Commands have completed.
-        unsafe {
+        // SAFETY: the destination covers the allocation. The owning queue
+        // is drained and locked throughout the copy.
+        check(unsafe {
             mmh3_metal_read(
+                self.0.device.0.0.as_ptr(),
                 self.0.pointer.as_ptr(),
                 data.as_mut_ptr().cast(),
                 self.0.bytes,
             )
-        }
+        })?;
         Ok(data)
     }
 
@@ -625,16 +649,17 @@ impl Buffer {
         if count > self.0.bytes / 4 {
             return Err(Error::new("read outside FP32 buffer".into()));
         }
-        self.0.device.synchronize()?;
         let mut data = vec![0.0; count];
-        // SAFETY: both buffers cover count floats. Commands have completed.
-        unsafe {
+        // SAFETY: both buffers cover count floats. The owning queue
+        // is drained and locked throughout the copy.
+        check(unsafe {
             mmh3_metal_read(
+                self.0.device.0.0.as_ptr(),
                 self.0.pointer.as_ptr(),
                 data.as_mut_ptr().cast(),
                 count * 4,
             )
-        }
+        })?;
 
         Ok(data)
     }
@@ -643,6 +668,67 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::{Device, PAGE, Region};
+
+    #[test]
+    fn host_read_is_one_snapshot_during_concurrent_submissions() -> super::Result<()> {
+        const BYTES: usize = 8 * 1024 * 1024;
+        let device = Device::new()?;
+        let a = device.buffer_from_bytes(&[0x55; 8])?;
+        let b = device.buffer_from_bytes(&[0x33; 8])?;
+        let dst = device.buffer_from_bytes(&vec![0x55; BYTES])?;
+        // A single dispatch writes matching words to the two ends. A read
+        // may see either generation but must never straddle the update.
+        let params = [2, 1, (BYTES / 4 - 1) as u32, 0, 0];
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> super::Result<()> {
+            let writer = scope.spawn(|| -> super::Result<()> {
+                start.wait();
+                for src in [&b, &a].into_iter().cycle().take(128) {
+                    device.run("copy_rows", &[src, &dst], &params, 2, false)?;
+                    device.synchronize()?;
+                }
+                Ok(())
+            });
+            start.wait();
+            for _ in 0..32 {
+                let snapshot = dst.to_bytes()?;
+                assert_eq!(snapshot[0], snapshot[BYTES - 1]);
+            }
+            writer.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn replay_drains_only_its_queue_and_bypasses_dirty_scratch() -> super::Result<()> {
+        use super::ops::Array;
+        let a = Device::new()?;
+        let b = Device::new()?;
+        let _encoder = a.reuse_compute_encoder();
+        let input = Array::from_f32(&a, 1, 64, &[3.; 64])?;
+        let dirty = Array::from_f32(&a, 1, 64, &[f32::NAN; 64])?;
+        drop(dirty.add(&dirty)?);
+        drop(Array::zeros(&b, 1, 64)?);
+        let before = b.stats().command_buffers;
+        {
+            let _replay = a.synchronous_replay()?;
+            let drained = a.stats();
+            assert!(drained.command_buffers > 0);
+            let y = input.add(&input)?;
+            assert_eq!(a.stats().buffer_reuses, drained.buffer_reuses);
+            assert_eq!(a.stats().command_buffers, drained.command_buffers + 1);
+            assert_eq!(y.to_f32()?, [6.; 64]);
+            assert!(y.linear(&input)?.to_f32()? == [1152.]);
+            assert_eq!(b.stats().command_buffers, before);
+            assert!(y.add(&Array::zeros(&b, 1, 64)?).is_err());
+        }
+        let before = a.stats();
+        drop(Array::zeros(&a, 1, 64)?);
+        assert_eq!(a.stats().command_buffers, before.command_buffers);
+        a.synchronize()?;
+        drop(Array::zeros(&a, 1, 64)?);
+        assert!(a.stats().buffer_reuses > before.buffer_reuses);
+        Ok(())
+    }
 
     #[test]
     fn scratch_pool_limit_is_local_to_each_queue() {

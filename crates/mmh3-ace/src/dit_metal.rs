@@ -607,15 +607,27 @@ impl DitMetal {
         for &id in token_ids {
             host.extend(w.bf16_row(&table, id as usize, dims.hidden)?);
         }
-        let seq = err(Array::from_f32(&self.device, token_ids.len(), dims.hidden, &host))?;
         let tower = if which == 0 {
             prompt_tower
         } else {
             lyric_tower
         };
-        let angles = tower.angles(&self.device, token_ids.len())?;
-        let out = tower.forward(&self.device, &seq, token_ids.len(), false, None, &angles)?;
-        err(out.to_f32())
+        let stage = if which == 0 {
+            "DiT prompt"
+        } else {
+            "DiT lyrics"
+        };
+        crate::pipeline::finite_readback(&self.device, stage, |_| {
+            let seq = err(Array::from_f32(
+                &self.device,
+                token_ids.len(),
+                dims.hidden,
+                &host,
+            ))?;
+            let angles = tower.angles(&self.device, token_ids.len())?;
+            let out = tower.forward(&self.device, &seq, token_ids.len(), false, None, &angles)?;
+            err(out.to_f32())
+        })
     }
 
     fn lin(x: &Array, w: &Array, b: &Array) -> MR<Array> {
@@ -633,8 +645,8 @@ impl DitMetal {
         prompt: &[f32],
         lyric: &[f32],
     ) -> MR<Vec<f32>> {
-        let window = self.prepare_window(source, chunk_mask, music_codes, prompt, lyric)?;
-        self.predict(&window, value, time)
+        let prepare = || self.prepare_window(source, chunk_mask, music_codes, prompt, lyric);
+        self.predict(&mut prepare()?, value, time, prepare)
     }
 
     pub(crate) fn prepare_window(
@@ -720,6 +732,26 @@ impl DitMetal {
     }
 
     pub(crate) fn predict(
+        &self,
+        window: &mut WindowCondition,
+        value: &[f32],
+        time: f32,
+        prepare: impl Fn() -> MR<WindowCondition>,
+    ) -> MR<Vec<f32>> {
+        if !time.is_finite() || value.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite DiT sampler input".into());
+        }
+        crate::pipeline::finite_readback(&self.device, "DiT prediction", |retry| {
+            // The projected music and prefix are GPU results too. Do not
+            // carry a suspect projection into the retry or the next step.
+            if retry {
+                *window = prepare()?;
+            }
+            self.predict_once(window, value, time)
+        })
+    }
+
+    fn predict_once(
         &self,
         window: &WindowCondition,
         value: &[f32],

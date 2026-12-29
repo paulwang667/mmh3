@@ -31,7 +31,8 @@ private final class Context {
     var pipelines: [String: MTLComputePipelineState] = [:]
     var pending: MTLCommandBuffer?
     var reuseDepth = 0
-    var reuseEncoder: Bool { reuseDepth > 0 }
+    var replayDepth = 0
+    var reuseEncoder: Bool { reuseDepth > 0 && replayDepth == 0 }
     var compute: MTLComputeCommandEncoder?
 
     func endCompute() {
@@ -182,6 +183,10 @@ private final class Context {
     }
 
     func encoded() throws {
+        if replayDepth > 0 {
+            try synchronize()
+            return
+        }
         operations += 1
         if operations >= 64 {
             try flush(leaving: inFlightLimit)
@@ -189,7 +194,7 @@ private final class Context {
     }
 
     func recycle(_ buffer: MTLBuffer) {
-        guard buffer.length <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
+        guard replayDepth == 0, buffer.length <= poolLimit, buffer.label != weightsLabel, executionError == nil else {
             return
         }
         // The oldest free buffers make room in bytes and in number, so a text encoder's many small
@@ -451,6 +456,29 @@ func metalSynchronize(_ pointer: UnsafeMutableRawPointer) -> Int32 {
     }
 }
 
+// Enter atomically with the drain. The exceptional pass uses fresh scratch,
+// one encoder per op, and waits for each command (including MPS products).
+@_cdecl("mmh3_metal_replay_scope")
+func metalReplayScope(_ pointer: UnsafeMutableRawPointer, _ enter: Bool) -> Int32 {
+    autoreleasepool {
+        locked(pointer) { ctx in
+            if enter {
+                do {
+                    try ctx.synchronize()
+                } catch {
+                    return fail(error)
+                }
+                ctx.reusable.removeAll()
+                ctx.pooledBytes = 0
+                ctx.replayDepth += 1
+            } else {
+                ctx.replayDepth -= 1
+            }
+            return 0
+        }
+    }
+}
+
 /// What one process may fill of this device and what it has filled, which is what a caller asking
 /// whether another checkpoint fits has to go on. It takes no context: the numbers belong to the
 /// device, and every context here computes on the system default one.
@@ -502,7 +530,7 @@ func metalAlloc(_ pointer: UnsafeMutableRawPointer, _ bytes: Int, _ data: Unsafe
             }
 
             let result: MTLBuffer
-            if let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
+            if ctx.replayDepth == 0, let index = ctx.reusable.lastIndex(where: { $0.length == bytes }) {
                 result = ctx.reusable.remove(at: index)
                 ctx.pooledBytes -= bytes
                 ctx.reuses += 1
@@ -589,9 +617,22 @@ func metalFree(_ ctx: UnsafeMutableRawPointer, _ pointer: UnsafeMutableRawPointe
 }
 
 @_cdecl("mmh3_metal_read")
-func metalRead(_ pointer: UnsafeMutableRawPointer, _ output: UnsafeMutableRawPointer, _ bytes: Int) {
+func metalRead(
+    _ context: UnsafeMutableRawPointer, _ pointer: UnsafeMutableRawPointer,
+    _ output: UnsafeMutableRawPointer, _ bytes: Int
+) -> Int32 {
     autoreleasepool {
-        output.copyMemory(from: buffer(pointer).contents(), byteCount: bytes)
+        // A second submitter can overwrite shared storage during a host
+        // copy if the queue lock is released immediately after the drain.
+        locked(context) { ctx in
+            do {
+                try ctx.synchronize()
+                output.copyMemory(from: buffer(pointer).contents(), byteCount: bytes)
+                return 0
+            } catch {
+                return fail(error)
+            }
+        }
     }
 }
 

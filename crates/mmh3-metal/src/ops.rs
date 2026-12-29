@@ -1369,7 +1369,7 @@ impl Array {
             // it; isolated im2col calls are correct even unsynced.
             // Keep the drain (measured cost is small vs MPS GEMM).
             if sync_point == "add" {
-                let _ = self.device().synchronize();
+                self.device().synchronize()?;
             }
             parts.push(y);
             row0 += n;

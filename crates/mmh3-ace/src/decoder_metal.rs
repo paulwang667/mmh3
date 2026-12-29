@@ -354,6 +354,12 @@ impl SpecDecoderMetal {
         while let Some((start, end, owned)) = cursor.next(total, self.chunk, self.overlap, eof) {
             crate::pipeline::check_cancelled()?;
             let chunk_latent = &latent[start * 128..end * 128];
+            if let Some(i) = chunk_latent.iter().position(|v| !v.is_finite()) {
+                return Err(format!(
+                    "non-finite decoder input at frame {}",
+                    start + i / 128
+                ));
+            }
             let mut input = 0;
             if let Some(log) = &mut cursor.journal {
                 let mut hash = crc32fast::Hasher::new();
@@ -374,17 +380,24 @@ impl SpecDecoderMetal {
             let halo = 2048usize.div_ceil(480) + 3;
             let first = (from / 480).saturating_sub(halo).min((end - start) * 4 - 1);
             let limit = (to.div_ceil(480) + halo).min((end - start) * 4);
-            let (ls, rs, t_out) = self.network(chunk_latent, first..limit)?;
-            let offset = first * 480;
-            let (lw, rw) = std::thread::scope(|scope| -> MR<_> {
-                let left = scope.spawn(|| istft_channel_flat(&ls, t_out, 2048, to - offset));
-                let right = istft_channel_flat(&rs, t_out, 2048, to - offset);
-                Ok((left.join().map_err(|_| "left ISTFT worker panicked")?, right))
+            let stage = format!("decoder frames {start}..{end}");
+            let out = crate::pipeline::finite_readback(&self.device, &stage, |_| {
+                let (ls, rs, t_out) = self.network(chunk_latent, first..limit)?;
+                let offset = first * 480;
+                let (lw, rw) = std::thread::scope(|scope| -> MR<_> {
+                    let left = scope.spawn(|| istft_channel_flat(&ls, t_out, 2048, to - offset));
+                    let right = istft_channel_flat(&rs, t_out, 2048, to - offset);
+                    Ok((
+                        left.join().map_err(|_| "left ISTFT worker panicked")?,
+                        right,
+                    ))
+                })?;
+                let mut out = Vec::with_capacity((to - from) * 2);
+                for i in from - offset..to - offset {
+                    out.extend_from_slice(&[lw[i], rw[i]]);
+                }
+                Ok(out)
             })?;
-            let mut out = Vec::with_capacity((to - from) * 2);
-            for i in from - offset..to - offset {
-                out.extend_from_slice(&[lw[i], rw[i]]);
-            }
             if let Some(log) = &mut cursor.journal {
                 log.save(owned.end * spl, input, &out)?;
             }

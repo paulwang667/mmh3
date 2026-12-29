@@ -19,6 +19,37 @@ use std::time::Instant;
 
 type MR<T> = Result<T, String>;
 
+/// Only pure GPU work goes in this closure. Publish, journal and advance
+/// the sampler outside it so a retry can never duplicate a chunk or step.
+pub(crate) fn finite_readback(
+    device: &Device,
+    stage: &str,
+    mut compute: impl FnMut(bool) -> MR<Vec<f32>>,
+) -> MR<Vec<f32>> {
+    check_cancelled()?;
+    let output = compute(false)?;
+    check_cancelled()?;
+    let Some(index) = output.iter().position(|x| !x.is_finite()) else {
+        return Ok(output);
+    };
+    let len = output.len();
+    drop(output);
+    eprintln!("ACE {stage}: non-finite value at {index}, retrying on a drained queue");
+    let _replay = device.synchronous_replay().map_err(|e| e.to_string())?;
+    check_cancelled()?;
+    let output = compute(true)?;
+    check_cancelled()?;
+    if output.len() != len {
+        return Err(format!("ACE {stage}: output length changed on replay"));
+    }
+    if let Some(index) = output.iter().position(|x| !x.is_finite()) {
+        return Err(format!(
+            "ACE {stage}: non-finite value at {index} after synchronous replay"
+        ));
+    }
+    Ok(output)
+}
+
 fn device() -> MR<Device> {
     Device::new().map_err(|e| e.to_string())
 }
@@ -1067,6 +1098,51 @@ pub fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_readback_replays_once_before_publication() -> MR<()> {
+        let gpu = device()?;
+        let mut calls = vec![];
+        let samples = finite_readback(&gpu, "decoder", |replay| {
+            calls.push(replay);
+            Ok(if replay {
+                vec![0.25, -0.5]
+            } else {
+                vec![0.25, f32::NAN]
+            })
+        })?;
+        assert_eq!(calls, [false, true]);
+        assert_eq!(samples, [0.25, -0.5]);
+        let mut count = 0;
+        let error = finite_readback(&gpu, "DiT", |_| {
+            count += 1;
+            Ok(vec![0., f32::INFINITY])
+        })
+        .unwrap_err();
+        assert_eq!(count, 2);
+        assert!(error.contains("DiT") && error.contains("1"));
+        Ok(())
+    }
+
+    #[test]
+    fn finite_readback_respects_cancellation_and_metal_errors() -> MR<()> {
+        let gpu = device()?;
+        let cancel = Cancellation::default();
+        let result = cancel.enter(|| {
+            finite_readback(&gpu, "decoder", |replay| {
+                assert!(!replay);
+                cancel.cancel();
+                Ok(vec![f32::NAN])
+            })
+        });
+        assert_eq!(result.unwrap_err(), "generation cancelled");
+        let result = finite_readback(&gpu, "decoder", |replay| {
+            assert!(!replay);
+            Err("command failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "command failed");
+        Ok(())
+    }
 
     #[test]
     fn cancellation_is_scoped_and_does_not_poison_the_next_take() {

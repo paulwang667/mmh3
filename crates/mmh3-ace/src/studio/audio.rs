@@ -338,6 +338,32 @@ mod tests {
     }
 
     #[test]
+    fn only_a_validated_prediction_can_advance_the_journal() -> Result<()> {
+        let device = mmh3_metal::Device::new().map_err(|e| e.to_string())?;
+        let owner = scratch("retry");
+        let path = Stage::Predict.path(&owner, 1);
+        let count = Arc::new(AtomicUsize::new(0));
+        let open = || Journal::open(&path, Stage::Predict, 1, count.clone());
+        let state = [0.25; 128];
+        let predict = |value| {
+            open()?.predict(9, 1., &state, || {
+                crate::pipeline::finite_readback(&device, "DiT", |retry| {
+                    Ok(vec![if retry { value } else { f32::NAN }; 128])
+                })
+            })
+        };
+        assert!(predict(f32::INFINITY).is_err());
+        assert_eq!(Journal::progress(&path, Stage::Predict, 1)?, 0);
+        assert_eq!(predict(0.5)?, [0.5; 128]);
+        assert_eq!(Journal::progress(&path, Stage::Predict, 1)?, 1);
+        let restored =
+            open()?.predict(9, 1., &state, || panic!("recomputed a valid prediction"))?;
+        assert_eq!(restored, [0.5; 128]);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        remove(&owner, 1)
+    }
+
+    #[test]
     fn pcm_recovers_only_the_valid_prefix_and_repairs_the_tail() {
         let owner = scratch("pcm");
         let file = Stage::Pcm.path(&owner, 17);

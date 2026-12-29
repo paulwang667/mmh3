@@ -710,7 +710,8 @@ pub(crate) fn append_windows(
         let mask = vec![1u64; frames];
         let reference_ref = &reference;
         let noise_ref = &noise[..locked * 128];
-        let window = dit.prepare_window(&source, &mask, window_codes, prompt_h, lyric_h)?;
+        let prepare = || dit.prepare_window(&source, &mask, window_codes, prompt_h, lyric_h);
+        let mut window = prepare()?;
         let mut predict = |x0: &[f32], eps: &[f32], t: f32| -> MR<Vec<f32>> {
             let mut state: Vec<f32> = x0
                 .iter()
@@ -723,10 +724,10 @@ pub(crate) fn append_windows(
                 }
             }
             match predictions.as_mut() {
-                Some((log, input)) => {
-                    log.predict(*input, t, &state, || dit.predict(&window, &state, t))
-                }
-                None => dit.predict(&window, &state, t),
+                Some((log, input)) => log.predict(*input, t, &state, || {
+                    dit.predict(&mut window, &state, t, prepare)
+                }),
+                None => dit.predict(&mut window, &state, t, prepare),
             }
         };
         let mut result = try_flow_sample("ab3", &mut predict, noise, nfe, shift)?;
@@ -742,6 +743,12 @@ pub(crate) fn append_windows(
                     result[idx] = reference[idx] * (1.0 - w) + result[idx] * w;
                 }
             }
+        }
+        if let Some(i) = result.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "non-finite DiT latent at frame {}",
+                start + i / 128
+            ));
         }
         latent.truncate(start * 128);
         latent.extend_from_slice(&result);

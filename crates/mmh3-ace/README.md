@@ -954,6 +954,9 @@ Redirect stdout to a file for arrival measurements without a slow player.
 ## Full-song scheduling
 
 Full generation uses three Metal queues. Each worker owns its buffers.
+Only confirmed token IDs and immutable latent frames cross worker queues.
+Host reads drain the owning queue and copy under the same lock, preventing
+another submission from overwriting shared storage during the copy.
 During planning the text head loads alongside the LM backbone. The DiT
 worker parses its tokenizer at the same time, but waits for the first
 music code before loading the model. The LM masks and samples the projected
@@ -1353,10 +1356,18 @@ one at a time.
   draft context, and repeats prefill once with a GPU synchronization after
   each target layer. Sampling starts only after the scores are finite.
   A second failure or a Metal error ends the request.
-- `conv2d_im2col` synchronizes per slice as a workaround for an
-  unidentified buffer-lifecycle race in the Metal runtime's recycle
-  pool (see the comment in `crates/mmh3-metal/src/ops.rs`); measured
-  cost is small relative to GEMM time.
+- Intermittent non-finite audio has also been observed on M1. Its exact
+  origin remains unconfirmed. If a DiT text embedding, prediction or
+  decoded PCM chunk contains NaN or infinity, ACE logs the stage and
+  failing index and recomputes that unit once from the same inputs.
+  The affected queue drains, bypasses scratch and encoder reuse, and
+  waits for each operation. Prediction retries rebuild the conditioning.
+  Only a valid result may advance the sampler, journal or audio stream.
+  A second invalid result or a Metal error stops generation. This check
+  cannot detect incorrect values that remain finite.
+- `conv2d_im2col` synchronizes per slice because unsynchronized chains
+  have diverged from the CPU reference. The cause is unconfirmed
+  (see the comment in `crates/mmh3-metal/src/ops.rs`).
 - DSpark is optional. The fixed piano prompt accepted one of the first
   three proposals. The overhead of drafting limits its usefulness here.
 - macOS only (Metal backend). CPU reference paths exist for parity
