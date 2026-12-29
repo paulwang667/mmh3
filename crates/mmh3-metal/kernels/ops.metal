@@ -6,7 +6,7 @@ kernel void first_nonfinite(device const uint *bits [[buffer(0)]],
                             constant uint *p [[buffer(2)]],
                             uint i [[thread_position_in_grid]]) {
     if (i < p[0] && (bits[i] & 0x7f800000u) == 0x7f800000u)
-        atomic_fetch_min_explicit(first, i, memory_order_relaxed);
+        atomic_fetch_min_explicit(first + p[1], i, memory_order_relaxed);
 }
 
 float load_value(device const uchar *x, uint i, uint type) {

@@ -10,6 +10,54 @@ pub struct Array {
     pub(crate) rows: usize,
     pub(crate) cols: usize,
 }
+
+/// Queue one small integer reduction per activation, then read the group
+/// together. A fence after every layer can hide a scheduling-dependent fault.
+pub struct FiniteTrace {
+    slots: Buffer,
+    count: usize,
+}
+
+impl FiniteTrace {
+    pub fn new(device: &Device, capacity: usize) -> Result<Self> {
+        let bytes = size(capacity, 1)?;
+        Ok(Self {
+            slots: device.buffer_from_bytes(&vec![0xff; bytes])?,
+            count: 0,
+        })
+    }
+
+    pub fn push(&mut self, x: &Array) -> Result<()> {
+        if self.count >= self.slots.0.bytes / 4 {
+            return Err(Error::new("finite trace is full".into()));
+        }
+        let n = u32::try_from(x.len()).map_err(|_| Error::new("matrix too large".into()))?;
+        x.device().run(
+            "first_nonfinite",
+            &[&x.buffer, &self.slots],
+            &[n, self.count as u32],
+            x.len(),
+            false,
+        )?;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Earliest failing activation in submission order and its first bad lane.
+    pub fn finish(self) -> Result<Option<(usize, usize)>> {
+        Ok(self
+            .slots
+            .to_bytes()?
+            .chunks_exact(4)
+            .take(self.count)
+            .enumerate()
+            .find_map(|(slot, bytes)| {
+                let i = u32::from_ne_bytes(bytes.try_into().unwrap());
+                (i != u32::MAX).then_some((slot, i as usize))
+            }))
+    }
+}
+
 pub(crate) struct RowMap {
     buffer: Buffer,
     len: usize,
@@ -191,17 +239,9 @@ impl Array {
 
     /// Diagnostic fence. Read only the first invalid index, even for a large activation.
     pub fn first_nonfinite(&self) -> Result<Option<usize>> {
-        let n = u32::try_from(self.len()).map_err(|_| Error::new("matrix too large".into()))?;
-        let first = self.device().buffer_from_bytes(&n.to_ne_bytes())?;
-        self.device().run(
-            "first_nonfinite",
-            &[&self.buffer, &first],
-            &[n],
-            self.len(),
-            false,
-        )?;
-        let i = u32::from_ne_bytes(first.to_bytes()?.try_into().unwrap());
-        Ok((i < n).then_some(i as usize))
+        let mut trace = FiniteTrace::new(self.device(), 1)?;
+        trace.push(self)?;
+        Ok(trace.finish()?.map(|(_, i)| i))
     }
 
     pub fn len(&self) -> usize {

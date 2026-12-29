@@ -817,20 +817,19 @@ impl Session {
         }
     }
 
-    /// Only checkpointed edits can safely retry without losing the selection
-    /// or resampling an already completed candidate. All workers have joined
-    /// by the time run_selection returns.
-    pub(crate) fn recover_edit_prefill(
+    /// Only a checkpointed task with no published output can safely reopen
+    /// its session. All workers have joined by the time run_selection returns.
+    pub(crate) fn recover_checkpoint_prefill<T>(
         &mut self,
         cancel: &Cancellation,
-        mut run: impl FnMut(&mut Self, &mut bool) -> MR<()>,
-    ) -> MR<()> {
+        mut run: impl FnMut(&mut Self, &mut bool) -> MR<T>,
+    ) -> MR<T> {
         let mut published = false;
         let result = run(self, &mut published);
         if !published && !cancel.cancelled()
             && matches!(&result, Err(e) if e == crate::lm_metal::INVALID_PREFILL)
         {
-            eprintln!("ACE edit: reopening the session once from the saved edit checkpoint");
+            eprintln!("ACE: reopening the session once from the saved checkpoint before publication");
             *self = Self::new(&self.root, self.resident);
             return run(self, &mut published);
         }
@@ -1222,7 +1221,7 @@ mod tests {
             let mut session = Session::new(Path::new("."), true);
             let cancel = Cancellation::default();
             let mut calls = 0;
-            let result = session.recover_edit_prefill(&cancel, |_, sent| {
+            let result = session.recover_checkpoint_prefill::<()>(&cancel, |_, sent| {
                 calls += 1;
                 *sent = published;
                 if cancelled {

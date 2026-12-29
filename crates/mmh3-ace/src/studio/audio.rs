@@ -165,10 +165,16 @@ impl Journal {
         self.file.metadata().is_ok_and(|m| m.len() >= HEADER as u64)
     }
 
-    /// Inspect a valid prefix without repairing it or holding decoded samples.
+    #[cfg(test)]
     pub fn progress(path: &Path, stage: Stage, job: u32) -> Result<usize> {
+        Ok(Self::inspect(path, stage, job)?.0)
+    }
+
+    /// Return the valid prefix and whether a tail needs repair. A clean
+    /// pause exactly at a record boundary is not an error.
+    pub fn inspect(path: &Path, stage: Stage, job: u32) -> Result<(usize, bool)> {
         let Some(file) = open(path, false)? else {
-            return Ok(0);
+            return Ok((0, false));
         };
         let mut log = Self {
             file,
@@ -180,10 +186,12 @@ impl Journal {
             replayed: Default::default(),
         };
         while log.read(None)?.is_some() {}
-        Ok(match stage {
+        let incomplete = log.offset != log.file.metadata().map_err(io)?.len();
+        let progress = match stage {
             Stage::Predict => log.records,
             _ => log.end,
-        })
+        };
+        Ok((progress, incomplete))
     }
 
     fn read(&mut self, expected: Option<(usize, u32)>) -> Result<Option<Vec<u8>>> {
@@ -212,7 +220,11 @@ impl Journal {
         }
         let mut bytes = vec![0; values * 4];
         self.file.read_exact_at(&mut bytes, offset).map_err(io)?;
-        if crc32fast::hash(&bytes) != field(20) {
+        if crc32fast::hash(&bytes) != field(20)
+            || bytes
+                .chunks_exact(4)
+                .any(|v| !f32::from_le_bytes(v.try_into().unwrap()).is_finite())
+        {
             return Ok(None);
         }
         self.offset = offset + bytes.len() as u64;
@@ -303,7 +315,27 @@ impl Journal {
             Err(e) => return Err(io(e)),
         };
         if !same {
-            self.file.set_len(self.offset).map_err(io)?;
+            // If only the header was torn, prove that the entire recomputed
+            // payload still occupies this exact interval before keeping the tail.
+            let data = self.offset + HEADER as u64;
+            let mut identical =
+                self.file.metadata().map_err(io)?.len() >= data + bytes.len() as u64;
+            if identical {
+                let mut buf = [0; 16384];
+                for (i, chunk) in bytes.chunks(buf.len()).enumerate() {
+                    let at = data + (i * buf.len()) as u64;
+                    self.file
+                        .read_exact_at(&mut buf[..chunk.len()], at)
+                        .map_err(io)?;
+                    if &buf[..chunk.len()] != chunk {
+                        identical = false;
+                        break;
+                    }
+                }
+            }
+            if !identical {
+                self.file.set_len(self.offset).map_err(io)?;
+            }
             self.file.write_all_at(&header, self.offset).map_err(io)?;
         }
         self.file
@@ -400,6 +432,36 @@ mod tests {
         }
         remove(&owner, 17).unwrap();
         assert_eq!(progress(), 0);
+    }
+
+    #[test]
+    fn header_repair_preserves_following_blocks_and_rejects_nonfinite_data() {
+        let owner = scratch("header");
+        let path = Stage::Pcm.path(&owner, 17);
+        let open = || Journal::open(&path, Stage::Pcm, 8, Default::default()).unwrap();
+        let mut log = open();
+        for i in 1..=3 {
+            log.save(i * 2, i as u32, &[i as f32; 4]).unwrap();
+        }
+        let offset = (HEADER + 16) as u64;
+        log.file.write_all_at(b"torn", offset).unwrap();
+        assert_eq!(Journal::inspect(&path, Stage::Pcm, 8).unwrap(), (2, true));
+        log = open();
+        assert!(log.restore(2, 1).unwrap().is_some());
+        assert!(log.restore(4, 2).unwrap().is_none());
+        log.save(4, 2, &[2.; 4]).unwrap();
+        assert_eq!(log.restore(6, 3).unwrap().unwrap(), [3.; 4]);
+        assert_eq!(Journal::inspect(&path, Stage::Pcm, 8).unwrap(), (6, false));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[HEADER..HEADER + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[HEADER..HEADER + 16]);
+        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[..24]);
+        bytes[24..28].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(Journal::inspect(&path, Stage::Pcm, 8).unwrap(), (0, true));
+        assert!(open().restore(2, 1).unwrap().is_none());
+        remove(&owner, 17).unwrap();
     }
 
     #[test]

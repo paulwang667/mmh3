@@ -8,7 +8,7 @@
 use crate::decoder_cpu::istft_channel_flat;
 use crate::weights::WeightFile;
 use mmh3_metal::Device;
-use mmh3_metal::ops::Array;
+use mmh3_metal::ops::{Array, FiniteTrace};
 use mmh3_metal::spectral::{SpectralUpsample, SpectralWeight};
 use std::ops::Range;
 
@@ -222,8 +222,7 @@ impl SpecDecoderMetal {
         z: &Array,
         t_latent: usize,
         keep: Range<usize>,
-        side: &str,
-        trace: bool,
+        trace: &mut Option<FiniteTrace>,
     ) -> MR<Array> {
         let c0 = self.c0;
         let mut cur = z.clone();
@@ -244,8 +243,8 @@ impl SpecDecoderMetal {
                 keep.start.saturating_sub(halo)..(keep.end + halo).min(h)
             };
             cur = self.decoder_block(bw, &cur, *st, time, si + 1 == self.stream.len())?;
-            if trace && let Some(i) = err(cur.first_nonfinite())? {
-                eprintln!("ACE decoder {side} block {si}: first invalid activation at {i}");
+            if let Some(checks) = trace {
+                err(checks.push(&cur))?;
             }
             if prof {
                 err(self.device.synchronize())?;
@@ -303,9 +302,13 @@ impl SpecDecoderMetal {
             &self.bn_conv2_b,
         )?;
         let z5 = err(z4.add(&shortcut))?;
-        if trace && let Some(i) = err(z5.first_nonfinite())? {
-            eprintln!("ACE decoder bottleneck: first invalid activation at {i}");
-        }
+        let mut checks = if trace {
+            let mut checks = err(FiniteTrace::new(&self.device, 2 + 2 * self.stream.len()))?;
+            err(checks.push(&z5))?;
+            Some(checks)
+        } else {
+            None
+        };
         let prof = std::env::var("ACE_DEC_PROFILE").is_ok();
         let t_bn = std::time::Instant::now();
         err(self.device.synchronize())?;
@@ -313,8 +316,8 @@ impl SpecDecoderMetal {
         let planes = err(split.reshape(8 * c0, frames * 8))?;
         let t3 = err(planes.transpose())?;
         let z = self.decoder_block(&self.pre_split, &t3, (1, 1), 0..frames, false)?;
-        if trace && let Some(i) = err(z.first_nonfinite())? {
-            eprintln!("ACE decoder pre-split: first invalid activation at {i}");
+        if let Some(trace) = &mut checks {
+            err(trace.push(&z))?;
         }
         let left = err(z.slice(0, frames * 8, 0, 8 * c0))?;
         let right = err(z.slice(0, frames * 8, 8 * c0, 8 * c0))?;
@@ -326,7 +329,7 @@ impl SpecDecoderMetal {
         }
         let t_br = std::time::Instant::now();
         let ls = err(self
-            .branch(&left, frames, keep.clone(), "left", trace)?
+            .branch(&left, frames, keep.clone(), &mut checks)?
             .to_f32())?;
         if prof {
             eprintln!(
@@ -335,7 +338,19 @@ impl SpecDecoderMetal {
             );
         }
         let t_br2 = std::time::Instant::now();
-        let rs = err(self.branch(&right, frames, keep, "right", trace)?.to_f32())?;
+        let rs = err(self.branch(&right, frames, keep, &mut checks)?.to_f32())?;
+        if let Some(checks) = checks
+            && let Some((slot, i)) = err(checks.finish())?
+        {
+            let n = self.stream.len();
+            let part = match slot {
+                0 => "bottleneck".to_owned(),
+                1 => "pre-split".to_owned(),
+                _ if slot < 2 + n => format!("left block {}", slot - 2),
+                _ => format!("right block {}", slot - 2 - n),
+            };
+            eprintln!("ACE decoder {part}: first invalid activation at {i}");
+        }
         if prof {
             eprintln!(
                 "[dec-profile] branch_right(+sync): {:.2}s",

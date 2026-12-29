@@ -12,6 +12,9 @@ use std::{
 const LIMIT: u64 = 64 * 1024 * 1024;
 const HISTORY_MAGIC: &[u8] = b"ACE-H1\n";
 const BACKUP_MAGIC: &[u8] = b"ACE-B1\n";
+const PAUSE_MAGIC: &[u8] = b"ACE-P1\n";
+const PAUSE: usize = 4;
+type Leases = [Option<fs::File>; PAUSE + 1];
 const MAGIC: &[u8] = b"ACE-R1\n";
 const BATCH_MAGIC: &[u8] = b"ACE-R2\n";
 
@@ -223,7 +226,7 @@ impl State {
 /// An exclusive lease on one interrupted or running song candidate.
 pub struct Recovery {
     path: PathBuf,
-    files: RefCell<[Option<fs::File>; 4]>,
+    files: RefCell<Leases>,
     state: RefCell<State>,
     source: Cell<usize>,
     total: usize,
@@ -284,22 +287,56 @@ impl Recovery {
         music_seed: u64,
         nfe: usize,
     ) -> Result<Self> {
-        if Self::exists(path) {
-            let checkpoint = Self::open(path)?;
-            {
-                let s = checkpoint.state.borrow();
-                if !s.stream || s.options != *options || s.music_seed != music_seed || s.nfe != nfe
-                {
-                    return Err("stream checkpoint does not match this candidate".into());
-                }
-            }
-            return Ok(checkpoint);
+        Self::start_stream(path, options, music_seed, nfe, false)
+    }
+
+    /// Inspect without creating or repairing anything. None means absent or
+    /// damaged. A different candidate, a busy file or an I/O error is fatal.
+    pub fn inspect_stream(
+        path: &Path,
+        options: &SongOptions,
+        music_seed: u64,
+        nfe: usize,
+    ) -> Result<Option<Self>> {
+        Self::select_locked(
+            path,
+            &mut Self::lock_files(path)?,
+            Some((options, music_seed, nfe)),
+        )
+    }
+
+    /// The host has verified a separate draft and holds its directory lease.
+    /// If no snapshot survives, start only this candidate with a new audio nonce.
+    pub fn recover_stream(
+        path: &Path,
+        options: &SongOptions,
+        music_seed: u64,
+        nfe: usize,
+    ) -> Result<Self> {
+        Self::start_stream(path, options, music_seed, nfe, true)
+    }
+
+    fn start_stream(
+        path: &Path,
+        options: &SongOptions,
+        music_seed: u64,
+        nfe: usize,
+        rebuild: bool,
+    ) -> Result<Self> {
+        let mut files = Self::lock_files(path)?;
+        let existing = files.iter().any(Option::is_some);
+        let saved = Self::select_locked(path, &mut files, Some((options, music_seed, nfe)))?;
+        if let Some(record) = saved {
+            return Ok(record);
+        }
+        if existing && !rebuild {
+            return Err("no valid recovery snapshot, restore a project backup".into());
         }
         let state = State {
             local_edit: None,
             stream: true,
-            generation: 0,
-            mirrored: false,
+            generation: u64::from(existing),
+            mirrored: existing,
             origin: None,
             audio_nonce: None,
             options: options.clone(),
@@ -308,10 +345,29 @@ impl Recovery {
             plan: None,
             codes: Vec::new(),
         };
+        Self::begin_candidate(path, state, files)
+    }
+
+    fn begin_candidate(path: &Path, state: State, files: Leases) -> Result<Self> {
         let total = state.validate()?;
-        let checkpoint = Self::new(path, state, total);
-        checkpoint.commit(true)?;
-        Ok(checkpoint)
+        let create = files.iter().all(Option::is_none);
+        let record = Self::new(path, state, total);
+        *record.files.borrow_mut() = files;
+        record.commit(create)?;
+        Ok(record)
+    }
+
+    /// Unlike open(), distinguish an unreadable set of snapshots from a busy
+    /// or unsafe path. The caller must still verify its own source timeline.
+    pub fn inspect_edit(path: &Path) -> Result<Option<Self>> {
+        let record = Self::select_locked(path, &mut Self::lock_files(path)?, None)?;
+        if record
+            .as_ref()
+            .is_some_and(|r| r.state.borrow().local_edit.is_none())
+        {
+            return Err("expected an edit checkpoint".into());
+        }
+        Ok(record)
     }
 
     fn open_edit(path: &Path, song: &Composition<'_>) -> Result<Self> {
@@ -332,8 +388,9 @@ impl Recovery {
             hash.update(&bytes[..2 * block.len()]);
         }
         let binding = SavedEdit::new(edit, song.fade_frames, hash.finalize());
-        if Self::exists(path) {
-            let record = Self::open(path)?;
+        let mut files = Self::lock_files(path)?;
+        let existing = files.iter().any(Option::is_some);
+        if let Some(record) = Self::select_locked(path, &mut files, None)? {
             {
                 let s = record.state.borrow();
                 if s.local_edit.as_ref() != Some(&binding)
@@ -349,8 +406,8 @@ impl Recovery {
         let state = State {
             local_edit: Some(binding),
             stream: false,
-            generation: 0,
-            mirrored: false,
+            generation: u64::from(existing),
+            mirrored: existing,
             origin: None,
             audio_nonce: None,
             options,
@@ -359,14 +416,12 @@ impl Recovery {
             plan: None,
             codes: vec![],
         };
-        let total = state.validate()?;
-        let record = Self::new(path, state, total);
-        record.commit(true)?;
-        Ok(record)
+        Self::begin_candidate(path, state, files)
     }
 
-    /// Resume one edit against the same timeline. Retain the journals until
-    /// the host commits its chosen revision, including any vocal postprocessing.
+    /// Resume one edit against the host's verified timeline. If no valid
+    /// snapshot remains, regenerate this attempt from the supplied composition.
+    /// Retain journals through selection and any vocal postprocessing.
     pub fn run_edit(
         path: &Path,
         song: &Composition<'_>,
@@ -376,16 +431,19 @@ impl Recovery {
         mut publish: impl FnMut(Take) -> Result<()>,
     ) -> Result<RenderProgress> {
         let record = Self::open_edit(path, song)?;
-        session.recover_edit_prefill(cancel, |session, published| {
+        session.recover_checkpoint_prefill(cancel, |session, published| {
             let result = song.run_inner(session, cancel, Some(&record), &progress, |take| {
                 *published = true;
                 publish(take)
             });
             if let Err(error) = result {
                 record.commit(false).map_err(|e| format!("{error} ({e})"))?;
+                if cancel.cancelled() {
+                    record.save_pause()?;
+                }
                 return Err(error);
             }
-            Ok(())
+            record.save_pause()
         })?;
         Ok(record.restored_audio())
     }
@@ -398,7 +456,7 @@ impl Recovery {
         cancel: &Cancellation,
         progress: impl Fn(usize),
         on_tokens: impl FnOnce(&crate::engine::SongTokens) -> Result<()>,
-        on_pcm: impl FnMut(&[f32]) -> Result<()> + Send,
+        mut on_pcm: impl FnMut(&[f32]) -> Result<()> + Send,
     ) -> Result<Vec<f32>> {
         use crate::pipeline::Selection;
         if !self.state.borrow().stream {
@@ -419,32 +477,54 @@ impl Recovery {
         } else {
             Selection::Generate(self, &progress)
         };
-        let result = session.run_selection(
-            &job.options,
-            false,
-            job.nfe,
-            Some(job.first_music_seed),
-            Playback::Immediate,
-            cancel,
-            selection,
-            on_tokens,
-            on_pcm,
-        );
-        if let Err(e) = result {
+        let mut tokens = Some(on_tokens);
+        let result = session.recover_checkpoint_prefill(cancel, |session, published| {
+            let mut sent_audio = false;
+            let output = session.run_selection(
+                &job.options,
+                false,
+                job.nfe,
+                Some(job.first_music_seed),
+                Playback::Immediate,
+                cancel,
+                selection,
+                |t| tokens.take().ok_or("tokens already delivered")?(t),
+                |chunk| {
+                    sent_audio = true;
+                    on_pcm(chunk)
+                },
+            );
+            *published = sent_audio || tokens.is_none();
+            output
+        });
+        // A restart may damage both rotating history slots. Keep the last
+        // explicit stop independently until the next durable stop or finish.
+        if let Err(e) = &result {
             self.commit(false).map_err(|err| format!("{e} ({err})"))?;
-            return Err(e);
+        }
+        if result.is_ok() || cancel.cancelled() {
+            self.save_pause()?;
         }
         result
     }
 
+    fn save_pause(&self) -> Result<()> {
+        let json = self.snapshot()?;
+        let missing = self.files.borrow()[PAUSE].is_none();
+        let file = self.write_snapshot(&Self::paths(&self.path)[PAUSE], &json, missing, PAUSE)?;
+        self.files.borrow_mut()[PAUSE] = Some(file);
+        Ok(())
+    }
+
     // The primary remains compatible with ACE-R1/R2. Each auxiliary copy
     // is bound to its file name. The two history slots alternate by generation.
-    fn paths(path: &Path) -> [PathBuf; 4] {
+    fn paths(path: &Path) -> [PathBuf; PAUSE + 1] {
         [
             path.to_owned(),
             path.with_added_extension("bak"),
             path.with_added_extension("history0"),
             path.with_added_extension("history1"),
+            path.with_added_extension("pause"),
         ]
     }
 
@@ -475,6 +555,7 @@ impl Recovery {
         match self.source.get() {
             0 => "primary",
             1 => "backup",
+            PAUSE => "pause",
             _ => "history",
         }
     }
@@ -492,10 +573,7 @@ impl Recovery {
         hash.finalize()
     }
 
-    fn decode(path: &Path, file: &fs::File, slot: usize) -> Result<State> {
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(io)?;
+    fn decode(path: &Path, bytes: &[u8], slot: usize) -> Result<State> {
         if bytes.len() as u64 > LIMIT || bytes.len() < MAGIC.len() + 4 {
             return Err("invalid recovery file".into());
         }
@@ -509,6 +587,11 @@ impl Recovery {
         let valid = match slot {
             0 => magic == MAGIC || magic == BATCH_MAGIC,
             1 => magic == BACKUP_MAGIC && state.mirrored,
+            PAUSE => {
+                magic == PAUSE_MAGIC
+                    && (state.stream || state.local_edit.is_some())
+                    && state.generation > 0
+            }
             _ => magic == HISTORY_MAGIC && state.generation > 0 && state.history_slot() == slot,
         };
         if !valid {
@@ -530,7 +613,12 @@ impl Recovery {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        let mut files: [Option<fs::File>; 4] = Default::default();
+        Self::select_locked(path, &mut Self::lock_files(path)?, None)?
+            .ok_or_else(|| "no valid recovery snapshot, restore a project backup".into())
+    }
+
+    fn lock_files(path: &Path) -> Result<Leases> {
+        let mut files: Leases = Default::default();
         // Acquire every existing inode in the same order. Even deleting both
         // named copies must not allow a second writer to take a history lease.
         for (slot, p) in Self::paths(path).iter().enumerate() {
@@ -544,29 +632,59 @@ impl Recovery {
             f.try_lock().map_err(|_| "recovery already in use")?;
             files[slot] = Some(f);
         }
+        Ok(files)
+    }
+
+    fn select_locked(
+        path: &Path,
+        files: &mut Leases,
+        expected: Option<(&SongOptions, u64, usize)>,
+    ) -> Result<Option<Self>> {
+        use std::io::Read;
         let mut selected: Option<(usize, State)> = None;
+        let mut foreign = false;
         for (slot, f) in files.iter().enumerate() {
             let Some(f) = f else { continue };
-            if let Ok(state) = Self::decode(path, f, slot) {
+            let mut bytes = Vec::new();
+            f.take(LIMIT + 1).read_to_end(&mut bytes).map_err(io)?;
+            if let Ok(state) = Self::decode(path, &bytes, slot) {
+                if let Some((options, seed, nfe)) = expected
+                    && (!state.stream
+                        || state.options != *options
+                        || state.music_seed != seed
+                        || state.nfe != nfe)
+                {
+                    foreign = true;
+                    continue;
+                }
                 if selected
                     .as_ref()
                     .is_none_or(|(_, s)| state.generation > s.generation)
                 {
                     selected = Some((slot, state));
                 }
-                if slot == 0 {
+                if slot == 0
+                    && expected.is_none()
+                    && selected
+                        .as_ref()
+                        .is_some_and(|(_, s)| s.local_edit.is_none())
+                {
                     break;
                 }
             }
         }
-        let (slot, state) =
-            selected.ok_or("no valid recovery snapshot, restore a project backup")?;
+        let Some((slot, state)) = selected else {
+            if foreign {
+                return Err("stream checkpoint does not match this candidate".into());
+            }
+            return Ok(None);
+        };
         let total = state.validate()?;
         let r = Self::new(path, state, total);
-        *r.files.borrow_mut() = files;
+        *r.files.borrow_mut() = std::mem::take(files);
         r.source.set(slot);
         r.check_owner()?;
-        Ok(r)
+        Ok(Some(r))
     }
 
     fn check_owner(&self) -> Result<()> {
@@ -670,7 +788,9 @@ impl Recovery {
             .map_err(io)?;
         let result = (|| -> Result<fs::File> {
             file.try_lock().map_err(|e| e.to_string())?;
-            let magic = if slot >= 2 {
+            let magic = if slot == PAUSE {
+                PAUSE_MAGIC
+            } else if slot >= 2 {
                 HISTORY_MAGIC
             } else if slot == 1 {
                 BACKUP_MAGIC
@@ -749,21 +869,31 @@ impl Recovery {
 
     /// Valid records on disk. The renderer also checks inputs before reuse.
     pub fn saved_audio(&self) -> Result<RenderProgress> {
+        Ok(self.inspect_audio()?.0)
+    }
+
+    /// The second field flags a damaged render tail, not an unfinished song.
+    pub fn inspect_audio(&self) -> Result<(RenderProgress, bool)> {
         let Some(nonce) = self.state.borrow().audio_nonce else {
-            return Ok(RenderProgress::default());
+            return Ok((RenderProgress::default(), false));
         };
         let key = self.audio_key(nonce)?;
         let progress =
-            |stage: Stage, job| Journal::progress(&stage.path(&self.path, nonce), stage, job);
-        let latent_frames = progress(Stage::Dit, key)?;
-        Ok(RenderProgress {
-            latent_frames,
-            audio_frames: progress(Stage::Pcm, key)?,
-            dit_evaluations: progress(
-                Stage::Predict,
-                DiffusionJournal::step_key(key, latent_frames),
-            )?,
-        })
+            |stage: Stage, job| Journal::inspect(&stage.path(&self.path, nonce), stage, job);
+        let (latent_frames, dit_bad) = progress(Stage::Dit, key)?;
+        let (audio_frames, pcm_bad) = progress(Stage::Pcm, key)?;
+        let (dit_evaluations, _) = progress(
+            Stage::Predict,
+            DiffusionJournal::step_key(key, latent_frames),
+        )?;
+        Ok((
+            RenderProgress {
+                latent_frames,
+                audio_frames,
+                dit_evaluations,
+            },
+            dit_bad || pcm_bad,
+        ))
     }
 
     /// Actual replay counts, excluding newly computed frames.
@@ -868,6 +998,7 @@ impl Recovery {
                 && match slot {
                     0 => true,
                     1 => state.mirrored,
+                    PAUSE => state.stream || state.local_edit.is_some(),
                     _ => state.generation > 0,
                 }
             {

@@ -321,6 +321,65 @@ mod tests {
     }
 
     #[test]
+    fn stream_prefers_newest_matching_state_and_rebuilds_only_unreadable_copies() {
+        let dir = Scratch::new();
+        let path = dir.0.join("take-1.ace-resume");
+        let song = Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        }
+        .compose(None, Some(4.), 0)
+        .unwrap();
+        let open = || Recovery::open_stream(&path, &song.options, 43, 16);
+        let inspect = || Recovery::inspect_stream(&path, &song.options, 43, 16);
+        let repair = || Recovery::recover_stream(&path, &song.options, 43, 16);
+        assert!(inspect().unwrap().is_none());
+        assert_eq!(dir.files(), 0);
+        let r = open().unwrap();
+        let stale = fs::read(&path).unwrap();
+        r.planned(
+            &serde_json::from_value(serde_json::json!({
+                "music_prefix_text":"p","music_limit":100,"plan":"solo",
+                "condition":{"caption":"piano","lyrics":"","duration_seconds":4.}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for i in 1..=50 {
+            r.record(i, i as u64).unwrap();
+        }
+        assert!(repair().is_err());
+        drop(r);
+        fs::write(&path, &stale).unwrap();
+        assert_eq!(inspect().unwrap().unwrap().saved_codes(), 50);
+        assert_eq!(fs::read(&path).unwrap(), stale);
+        assert!(Recovery::recover_stream(&path, &song.options, 44, 16).is_err());
+        assert_eq!(open().unwrap().saved_codes(), 50);
+        for p in [
+            path.clone(),
+            path.with_added_extension("bak"),
+            path.with_added_extension("history0"),
+            path.with_added_extension("history1"),
+        ] {
+            fs::write(p, b"broken").unwrap();
+        }
+        assert!(inspect().unwrap().is_none());
+        assert!(open().is_err());
+        let lock = fs::File::open(&path).unwrap();
+        lock.try_lock().unwrap();
+        assert!(repair().is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+        let new = repair().unwrap();
+        assert_eq!(new.saved_codes(), 0);
+        assert_eq!(new.music_seed(), 43);
+        assert_eq!(new.target_codes(), 100);
+        drop(new);
+        open().unwrap().discard().unwrap();
+        assert_eq!(dir.files(), 0);
+    }
+
+    #[test]
     fn streaming_recovery_keeps_candidates_distinct_and_recovers_from_backup() {
         let dir = Scratch::new();
         let path = dir.0.join("stream.ace-resume");

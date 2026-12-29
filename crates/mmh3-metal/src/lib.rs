@@ -699,6 +699,29 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_trace_survives_recycling_and_reports_the_earliest_layer() -> super::Result<()> {
+        use super::ops::{Array, FiniteTrace};
+        let dev = Device::new()?;
+        let other = Device::new()?;
+        let _scope = dev.reuse_compute_encoder();
+        let mut trace = FiniteTrace::new(&dev, 80)?;
+        assert!(trace.push(&Array::zeros(&other, 1, 1)?).is_err());
+        for i in 0..80 {
+            let mut data = [1.; 513];
+            if i == 39 {
+                data[512] = f32::NAN;
+            } else if i > 39 {
+                data[0] = f32::INFINITY;
+            }
+            let a = Array::from_f32(&dev, 3, 171, &data)?;
+            trace.push(&a.add(&a)?)?;
+        }
+        assert!(trace.push(&Array::zeros(&dev, 1, 1)?).is_err());
+        assert_eq!(trace.finish()?, Some((39, 512)));
+        Ok(())
+    }
+
+    #[test]
     fn nonfinite_probe_finds_first_bad_lane_including_tail() -> super::Result<()> {
         use super::ops::Array;
         let dev = Device::new()?;

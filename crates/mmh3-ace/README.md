@@ -437,6 +437,22 @@ Prompts, options, planning data and the confirmed music prefix are private.
   reconstruct a request. Older snapshots gain history on subsequent saves.
   Completion or discard removes the snapshots and their render files.
 
+#### Desktop streaming and local edits
+
+When the host supplies an independent draft, `Recovery::stream` and
+`Recovery::run_edit` also seal the last cooperative pause or completion
+in `.ace-resume.pause`. This copy survives subsequent rotating saves.
+`inspect_stream` checks the options, music seed and step count and ranks
+matching snapshots by generation. `inspect_edit` checks for a local edit.
+Both inspect without writing. The host must verify the project and the
+source take before resuming an edit.
+
+`open_stream` rejects an unreadable snapshot set. Hosts holding a job
+lease and a verified draft may use `recover_stream` or `run_edit` to start
+the affected candidate again if all copies fail validation. The new
+candidate uses a fresh render journal. A conflicting identity, a file lock
+or an I/O error prevents an unsafe restart. Keep the original model files.
+
 #### Audio render recovery
 
 Project jobs and recoverable standalone songs save three private render files
@@ -1354,14 +1370,15 @@ one at a time.
   token after prefill, including on the earlier build. The cause is still
   under investigation. Generation logs this condition, resets the LM and
   draft context, drains the queue, then repeats prefill once without
-  scratch or encoder reuse. Replay checks each target layer before moving
-  on. Sampling starts only after the scores are finite. A second failure
-  returns an error to the caller. A checkpointed edit may reopen the
-  session once before publishing any take. Metal errors propagate directly.
-- Set `MMH3_ACE_CHECK_LAYERS=1` for local numerical diagnosis. It adds
-  GPU fences and probes on the first pass through LM prefill and the
-  spectral decoder. Otherwise those probes run only on replay. Logs report
-  tensor positions, not lyrics or waveform data. For bad PCM, the decoder
+  scratch or encoder reuse. Replay checks each target layer. Sampling
+  starts only after the scores are finite. For a repeated prefill failure
+  a checkpointed stream or edit may reopen the session once before
+  publishing any tokens, PCM or completed take. Metal errors propagate directly.
+- Set `MMH3_ACE_CHECK_LAYERS=1` for local numerical diagnosis. LM prefill,
+  LM decode, the DiT towers and the spectral decoder enqueue activation
+  checks in submission order and read the first failing layer and lane
+  together at the end of a group. This avoids forcing a CPU wait between
+  every layer. Probes still change the workload. For bad PCM, the decoder
   also reports whether either channel was non-finite before ISTFT.
 - Intermittent non-finite audio has also been observed on M1. Its exact
   origin remains unconfirmed. If a DiT text embedding, prediction or

@@ -8,7 +8,7 @@ use crate::config::DitConfig;
 use crate::cpu_ops::matvec;
 use crate::dit_cpu::{timestep_embedding, TowerDims};
 use crate::weights::WeightFile;
-use mmh3_metal::ops::Array;
+use mmh3_metal::ops::{Array, FiniteTrace};
 use mmh3_metal::Buffer;
 use mmh3_metal::Device;
 use mmh3_metal::LinearPrecision;
@@ -412,6 +412,13 @@ impl ResidentTower {
         }
         let _encoder = device.reuse_compute_encoder();
         let mut hidden = err(seq.reshape(len, d.hidden))?;
+        let mut trace = if std::env::var_os("MMH3_ACE_CHECK_LAYERS").is_some() {
+            let mut checks = err(FiniteTrace::new(device, 1 + 2 * self.layers.len()))?;
+            err(checks.push(&hidden))?;
+            Some(checks)
+        } else {
+            None
+        };
         let first = self.layers.first().map_or(&self.final_norm, |l| &l.in_ln);
         let mut normed = err(hidden.norm(first, 1e-6, false))?;
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -434,11 +441,31 @@ impl ResidentTower {
                 let update = err(q_audio.attention(keys, values, q_heads, q_heads, false))?;
                 mixed = err(mixed.add_scaled_suffix(&update, scale))?;
             }
+            if let Some(checks) = &mut trace {
+                err(checks.push(&mixed))?;
+            }
             let (residual, act) = layer.mlp.activate(&hidden, &mixed, &layer.post_ln)?;
             let mlp_out = dit_lin(&act, &layer.w_down, None)?;
             // Fold the next layer's input RMS into this residual write.
             let gain = self.layers.get(idx + 1).map_or(&self.final_norm, |l| &l.in_ln);
             (hidden, normed) = err(residual.add_rms(&mlp_out, gain, 1e-6))?;
+            if let Some(checks) = &mut trace {
+                err(checks.push(&normed))?;
+            }
+        }
+        if let Some(checks) = trace
+            && let Some((slot, i)) = err(checks.finish())?
+        {
+            let tower = if bidirectional { "diffusion" } else { "text" };
+            let stage = if slot == 0 {
+                "input".to_string()
+            } else {
+                let idx = (slot - 1) / 2;
+                let op = if slot % 2 == 0 { "MLP+RMS" }
+                    else if self.layers[idx].linear { "GDN" } else { "attention" };
+                format!("layer {idx} {op}")
+            };
+            eprintln!("ACE DiT {tower}: first invalid {stage} row {} channel {}", i / d.hidden, i % d.hidden);
         }
         Ok(normed)
     }

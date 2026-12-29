@@ -14,7 +14,7 @@ use crate::generate::pick;
 use crate::generate::{pick_projected, Rng, Sampling, STOP_IDS};
 use crate::lm::Stage;
 use crate::quant::encode_q8_0;
-use mmh3_metal::ops::Array;
+use mmh3_metal::ops::{Array, FiniteTrace};
 use mmh3_metal::Buffer;
 use mmh3_metal::Device;
 
@@ -830,6 +830,7 @@ impl LmMetal {
         }
         // All full-attention layers and loop visits use the same positions.
         let angles = ResidentFullLayer::angles(&self.device, position, n, self.cfg.head_dim)?;
+        let mut trace = self.layer_trace(false)?;
         for (logical_index, &physical) in self.layout.iter().enumerate() {
             if physical == 8 && logical_index >= 8 && (logical_index - 8) % 8 == 0 {
                 let visit = (logical_index - 8) / 8;
@@ -888,6 +889,9 @@ impl LmMetal {
                 layer.forward_with_angles(&stream, st, &angles)?.1
             };
             stream = out;
+            if let Some(checks) = &mut trace {
+                err(checks.push(&stream))?;
+            }
             if taps.contains(&logical_index) {
                 captured.push(stream.clone());
             }
@@ -895,7 +899,31 @@ impl LmMetal {
                 self.layer_outputs.push(err(stream.to_f32())?);
             }
         }
+        if self.check_layers(trace, position, "decode")? {
+            return Err("non-finite LM decode activation".into());
+        }
         Ok((err(stream.norm(&self.final_norm, 1e-6, false))?, captured))
+    }
+
+    fn layer_trace(&self, replay: bool) -> MR<Option<FiniteTrace>> {
+        if replay || std::env::var_os("MMH3_ACE_CHECK_LAYERS").is_some() {
+            return err(FiniteTrace::new(&self.device, self.layout.len())).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn check_layers(&self, trace: Option<FiniteTrace>, start: usize, stage: &str) -> MR<bool> {
+        if let Some(checks) = trace
+            && let Some((layer, i)) = err(checks.finish())?
+        {
+            let width = self.cfg.hidden_size;
+            eprintln!(
+                "ACE LM {stage}: first invalid layer {layer} (physical {}) token {} channel {}",
+                self.layout[layer], start + i / width, i % width
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Complete tied embedding table for diagnostics that need every logit.
@@ -1544,7 +1572,7 @@ impl LmMetal {
         let mut stream = err(Array::from_f32(&self.device, k, hidden, &host))?;
         let mut taps = vec![None; tap_logical.len()];
         let mut block_write: Option<Array> = None;
-        let trace = isolated || std::env::var_os("MMH3_ACE_CHECK_LAYERS").is_some();
+        let mut trace = self.layer_trace(isolated)?;
         let layout = self.layout.clone();
         let cfg = self.cfg.clone();
         for (logical_index, &physical) in layout.iter().enumerate() {
@@ -1647,20 +1675,18 @@ impl LmMetal {
                     err(stream2.add(&mlp_out))?
                 }
             };
-            if trace && let Some(i) = err(stream.first_nonfinite())? {
-                eprintln!(
-                    "ACE LM prefill replay={isolated}: invalid layer {logical_index} (physical {physical}) token {} channel {}",
-                    start_pos + i / hidden, i % hidden
-                );
-                if isolated {
-                    return Err(INVALID_PREFILL.into());
-                }
+            if let Some(checks) = &mut trace {
+                err(checks.push(&stream))?;
             }
             for (slot, &index) in taps.iter_mut().zip(tap_logical) {
                 if index == logical_index {
                     *slot = Some(stream.clone());
                 }
             }
+        }
+        let stage = if isolated { "prefill replay" } else { "prefill" };
+        if self.check_layers(trace, start_pos, stage)? && isolated {
+            return Err(INVALID_PREFILL.into());
         }
         if let Some(w) = &block_write {
             self.inj_write = Some(err(w.slice(k - 1, 1, 0, hidden))?);
