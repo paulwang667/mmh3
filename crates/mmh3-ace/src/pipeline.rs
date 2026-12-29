@@ -130,6 +130,23 @@ pub(crate) enum Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
+    // Timed arrangements must fill each section, even for live PCM
+    // consumers. The natural-stop sampler has no per-section boundary.
+    fn for_song(opts: &SongOptions) -> MR<Self> {
+        let Some(a) = opts.arrangement.as_ref().filter(|a| !a.sections.is_empty()) else {
+            return Ok(Self::Natural);
+        };
+        if opts.dspark {
+            return Err("timed sections require song mode without DSpark".into());
+        }
+        a.validate(opts.duration, opts.abc)?;
+        Ok(Self::Song {
+            codes: crate::studio::code_index(opts.duration.ok_or("song requires duration")?)?,
+            recovery: None,
+            progress: &|_| {},
+        })
+    }
+
     fn recovery(self) -> Option<&'a crate::studio::Recovery> {
         match self {
             Self::Song { recovery, .. } | Self::Edit(_, _, recovery) => recovery,
@@ -869,7 +886,7 @@ impl Session {
             music_seed,
             playback,
             cancel,
-            Selection::Natural,
+            Selection::for_song(opts)?,
             on_tokens,
             on_pcm,
         )
@@ -1098,6 +1115,35 @@ pub fn dit_language(planned: &Option<String>, lyrics: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_sections_require_a_matching_code_budget() -> MR<()> {
+        use crate::studio::{Arrangement, Creation};
+        let mut opts = Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        }
+        .compose(None, Some(5.), 0)?
+        .options;
+        assert!(matches!(Selection::for_song(&opts)?, Selection::Natural));
+        opts.arrangement = Some(Arrangement {
+            sections: serde_json::from_str(
+                r#"[{"name":"Verse","seconds":3},{"name":"Chorus","seconds":2}]"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            Selection::for_song(&opts)?,
+            Selection::Song { codes: 125, .. }
+        ));
+        opts.dspark = true;
+        assert!(Selection::for_song(&opts).is_err());
+        opts.dspark = false;
+        opts.duration = Some(4.);
+        assert!(Selection::for_song(&opts).is_err());
+        Ok(())
+    }
 
     #[test]
     fn finite_readback_replays_once_before_publication() -> MR<()> {
