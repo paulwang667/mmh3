@@ -270,6 +270,36 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn streaming_recovery_keeps_candidates_distinct_and_recovers_from_backup() {
+        let dir = Scratch::new();
+        let path = dir.0.join("stream.ace-resume");
+        let song = Creation {
+            caption: Some("piano".into()),
+            ..Default::default()
+        }
+        .compose(None, Some(10.), 0)
+        .unwrap();
+        let open = || Recovery::open_stream(&path, &song.options, 43, 16);
+        let record = open().unwrap();
+        assert_eq!(record.target_codes(), 250);
+        assert!(open().is_err());
+        drop(record);
+        assert!(Recovery::open_stream(&path, &song.options, 45, 16).is_err());
+        assert!(Recovery::open_stream(&path, &song.options, 43, 8).is_err());
+        let mut other = song.options.clone();
+        other.seed = other.seed.wrapping_add(1);
+        assert!(Recovery::open_stream(&path, &other, 43, 16).is_err());
+        fs::write(&path, b"truncated").unwrap();
+        let restored = open().unwrap();
+        assert!(restored.from_backup());
+        assert_eq!(restored.music_seed(), 43);
+        restored.discard().unwrap();
+        assert!(!Recovery::exists(&path));
+        drop(Recovery::create(&song, 0, &path).unwrap());
+        assert!(open().is_err());
+    }
+
+    #[test]
     fn recovery_is_exclusive_checked_and_survives_output_failure() {
         let dir = Scratch::new();
         let path = dir.0.join("a.ace-resume");

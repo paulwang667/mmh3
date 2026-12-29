@@ -101,6 +101,8 @@ impl Origin {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
     #[serde(default)]
     generation: u64,
     #[serde(default)]
@@ -145,7 +147,18 @@ impl State {
             return Err("invalid candidate sequence".into());
         }
         let composition = self.composition();
-        let natural = origin.is_some_and(|o| o.operation == "generate");
+        if self.stream
+            && (origin.is_some() || self.options.dspark || self.options.duration.is_none())
+        {
+            return Err("invalid streaming checkpoint".into());
+        }
+        let natural = origin.is_some_and(|o| o.operation == "generate")
+            || (self.stream
+                && self
+                    .options
+                    .arrangement
+                    .as_ref()
+                    .is_none_or(|a| a.sections.is_empty()));
         let total = if let Some(Origin {
             edit: Some(edit),
             parent,
@@ -230,6 +243,7 @@ impl Recovery {
             return Err("invalid take index".into());
         }
         let state = State {
+            stream: false,
             generation: 0,
             mirrored: false,
             origin,
@@ -244,6 +258,90 @@ impl Recovery {
         let checkpoint = Self::new(path, state, total);
         checkpoint.commit(true)?;
         Ok(checkpoint)
+    }
+
+    /// One draft candidate per path. Never attach a changed prompt or seed to
+    /// an earlier prefix. Keep the lease until the caller publishes the result.
+    pub fn open_stream(
+        path: &Path,
+        options: &SongOptions,
+        music_seed: u64,
+        nfe: usize,
+    ) -> Result<Self> {
+        if Self::exists(path) {
+            let checkpoint = Self::open(path)?;
+            {
+                let s = checkpoint.state.borrow();
+                if !s.stream || s.options != *options || s.music_seed != music_seed || s.nfe != nfe
+                {
+                    return Err("stream checkpoint does not match this candidate".into());
+                }
+            }
+            return Ok(checkpoint);
+        }
+        let state = State {
+            stream: true,
+            generation: 0,
+            mirrored: false,
+            origin: None,
+            audio_nonce: None,
+            options: options.clone(),
+            music_seed,
+            nfe,
+            plan: None,
+            codes: Vec::new(),
+        };
+        let total = state.validate()?;
+        let checkpoint = Self::new(path, state, total);
+        checkpoint.commit(true)?;
+        Ok(checkpoint)
+    }
+
+    /// Replay the durable prefix to a fresh PCM sink, then append new audio.
+    /// A graceful interruption also commits codes since the last periodic save.
+    pub fn stream(
+        &self,
+        session: &mut Session,
+        cancel: &Cancellation,
+        progress: impl Fn(usize),
+        on_tokens: impl FnOnce(&crate::engine::SongTokens) -> Result<()>,
+        on_pcm: impl FnMut(&[f32]) -> Result<()> + Send,
+    ) -> Result<Vec<f32>> {
+        use crate::pipeline::Selection;
+        if !self.state.borrow().stream {
+            return Err("expected a streaming checkpoint".into());
+        }
+        let job = self.state.borrow().composition();
+        let selection = if job
+            .options
+            .arrangement
+            .as_ref()
+            .is_some_and(|a| !a.sections.is_empty())
+        {
+            Selection::Song {
+                codes: self.total,
+                progress: &progress,
+                recovery: Some(self),
+            }
+        } else {
+            Selection::Generate(self, &progress)
+        };
+        let result = session.run_selection(
+            &job.options,
+            false,
+            job.nfe,
+            Some(job.first_music_seed),
+            Playback::Immediate,
+            cancel,
+            selection,
+            on_tokens,
+            on_pcm,
+        );
+        if let Err(e) = result {
+            self.commit(false).map_err(|err| format!("{e} ({err})"))?;
+            return Err(e);
+        }
+        result
     }
 
     // The primary remains compatible with ACE-R1/R2. Each auxiliary copy
@@ -722,6 +820,9 @@ impl Recovery {
         path: &Path,
         progress: impl Fn(SongProgress) + Sync,
     ) -> Result<()> {
+        if self.state.borrow().stream {
+            return Err("resume this checkpoint through stream".into());
+        }
         if self
             .origin()
             .is_some_and(|o| o.edit.is_some() || o.operation == "generate")
